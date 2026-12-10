@@ -309,9 +309,41 @@ impl AnswerSource for CustomModel {
         &self,
         prompt: &str,
         sink: AgentSink,
-        _permissions: Arc<dyn eb_api::PermissionPrompter>,
+        permissions: Arc<dyn eb_api::PermissionPrompter>,
         workspace: Option<PathBuf>,
     ) -> Box<dyn AnswerHandle> {
+        self.start_with_context(
+            prompt,
+            sink,
+            permissions,
+            workspace,
+            eb_api::TurnContext::default(),
+        )
+    }
+
+    fn start_in_context(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        permissions: Arc<dyn eb_api::PermissionPrompter>,
+        workspace: Option<PathBuf>,
+        _route: Option<&str>,
+        context: eb_api::TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        self.start_with_context(prompt, sink, permissions, workspace, context)
+    }
+}
+
+impl CustomModel {
+    fn start_with_context(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        _permissions: Arc<dyn eb_api::PermissionPrompter>,
+        workspace: Option<PathBuf>,
+        context: eb_api::TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        let allowed_tools = context.allowed_tools;
         if let Err(error) = validate(&self.config) {
             let _ = sink.send(AgentEvent::Failed { message: error });
             return Box::new(CustomHandle {
@@ -346,6 +378,13 @@ impl AnswerSource for CustomModel {
                 // arrives through the responder.
                 let mut consent = crate::tools::ToolConsent::default();
                 let mut jobs = crate::tools::exec::JobTable::default();
+                // An expert's capability tier narrows the function set. The
+                // model never sees a tool it is not allowed to call, and the
+                // dispatcher refuses one that arrives anyway.
+                let allowed_ref: Option<Vec<&str>> = allowed_tools
+                    .as_ref()
+                    .map(|names| names.iter().map(String::as_str).collect());
+                let tool_defs = crate::tools::tool_definitions_for(allowed_ref.as_deref());
                 let mut ask = |_class: &str, title: &str| -> PermissionDecision {
                     // The headless verification path answers before the card:
                     // EB_PERMISSION_AUTO=allow|reject short-circuits it.
@@ -426,7 +465,7 @@ impl AnswerSource for CustomModel {
                     if let Some(budget) = budget_tokens {
                         compact_messages(&mut messages, budget);
                     }
-                    let mut outcome = request(&messages, Some(crate::tools::tool_definitions()));
+                    let mut outcome = request(&messages, Some(tool_defs.clone()));
                     if !outcome.started {
                         // curl could not spawn; the failure is already out.
                         return;
@@ -440,7 +479,7 @@ impl AnswerSource for CustomModel {
                             compact_messages(&mut messages, compact_budget);
                             budget_tokens = Some(limit as f64 * COMPACTION_THRESHOLD);
                             healed = true;
-                            outcome = request(&messages, Some(crate::tools::tool_definitions()));
+                            outcome = request(&messages, Some(tool_defs.clone()));
                             if !outcome.started {
                                 return;
                             }
@@ -521,8 +560,15 @@ impl AnswerSource for CustomModel {
                         .collect::<Vec<_>>());
                     messages.push(assistant);
                     for call in &calls {
-                        let result =
-                            crate::tools::execute_tool(call, &root, &mut consent, &mut ask, &sink, &mut jobs);
+                        let result = crate::tools::execute_tool_gated(
+                            call,
+                            &root,
+                            &mut consent,
+                            &mut ask,
+                            &sink,
+                            &mut jobs,
+                            allowed_ref.as_deref(),
+                        );
                         messages.push(serde_json::json!({
                             "role": "tool",
                             "tool_call_id": call.id,

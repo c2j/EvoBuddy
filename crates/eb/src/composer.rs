@@ -50,6 +50,9 @@ pub struct Wiring {
     pub pick: Rc<dyn Fn(Picker, usize)>,
     /// Workspace menu labels: No workspace, every workspace name, Add.
     pub workspace_items: Rc<dyn Fn() -> Vec<String>>,
+    /// The context the next turn will inject, as (label, value) rows. Read at
+    /// click time so it follows expert/skill changes without a rebuild.
+    pub context: Rc<dyn Fn() -> Vec<(String, String)>>,
 }
 
 impl Wiring {
@@ -568,6 +571,37 @@ fn reset(view: &gtk::TextView, pristine: &Rc<Cell<bool>>, hint: &'static str) {
 
 // ----------------------------------------------------------------- toolbars
 
+/// A small button that lists what the next turn will inject: route, expert,
+/// skills and the tools the model may call.
+fn context_button(wiring: &Wiring) -> gtk::Button {
+    let button = icon_button("ⓘ", "eb-tool", "This turn's context");
+    let popover = gtk::Popover::new(Some(&button));
+    popover.set_position(gtk::PositionType::Top);
+    let column = vbox(6);
+    column.set_margin_top(12);
+    column.set_margin_bottom(12);
+    column.set_margin_start(12);
+    column.set_margin_end(12);
+    column.set_size_request(340, -1);
+    popover.add(&column);
+    let context = wiring.context.clone();
+    button.connect_clicked(move |_| {
+        while let Some(child) = column.children().first() {
+            column.remove(child);
+        }
+        column.pack_start(&text("This turn", "eb-usage-title"), false, false, 0);
+        for (label, value) in context() {
+            let line = text(&format!("{label}: {value}"), "eb-usage-detail");
+            line.set_line_wrap(true);
+            line.set_xalign(0.0);
+            column.pack_start(&line, false, false, 0);
+        }
+        column.show_all();
+        popover.popup();
+    });
+    button
+}
+
 /// Measured 798x56: `padding: 12px`, 8px gap, the add button on the left and the
 /// model selector plus send on the right.
 fn welcome_toolbar(
@@ -587,6 +621,7 @@ fn welcome_toolbar(
         false,
         0,
     );
+    left.pack_start(&context_button(wiring), false, false, 0);
     bar.pack_start(&left, true, true, 0);
 
     let right = hbox(4);
@@ -638,6 +673,7 @@ fn chat_toolbar(
         false,
         0,
     );
+    left.pack_start(&context_button(wiring), false, false, 0);
     bar.pack_start(&left, true, true, 0);
 
     let right = hbox(4);

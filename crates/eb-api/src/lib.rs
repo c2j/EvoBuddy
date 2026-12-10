@@ -255,6 +255,17 @@ impl AnswerHandle for NoopHandle {
     fn cancel(&self) {}
 }
 
+/// Per-turn context the host resolves before starting an answer.
+///
+/// Sources that do not route ignore it. The custom model uses `allowed_tools`
+/// to narrow the function set it offers, so an expert's capability tier is
+/// enforced in the request rather than only in the prompt text.
+#[derive(Clone, Debug, Default)]
+pub struct TurnContext {
+    /// Tool names the active expert allows; `None` means all built-ins.
+    pub allowed_tools: Option<Vec<String>>,
+}
+
 /// Who answers a submitted prompt.
 ///
 /// The built-in implementation is the demo agent (fixed placeholder turns that
@@ -292,6 +303,22 @@ pub trait AnswerSource: Send + Sync + 'static {
     ) -> Box<dyn AnswerHandle> {
         let _ = route;
         self.start_in(prompt, sink, permissions, workspace)
+    }
+
+    /// Start with the host's per-turn context (expert and allowed tools).
+    /// Sources that do not care keep the default, which drops the context and
+    /// behaves exactly like [`AnswerSource::start_in_route`].
+    fn start_in_context(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        permissions: std::sync::Arc<dyn PermissionPrompter>,
+        workspace: Option<std::path::PathBuf>,
+        route: Option<&str>,
+        context: TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        let _ = context;
+        self.start_in_route(prompt, sink, permissions, workspace, route)
     }
 
     /// Start with a host-provided permission prompt. Sources that never ask for
