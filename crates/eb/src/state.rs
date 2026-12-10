@@ -42,6 +42,9 @@ pub fn save(store: &Store) {
                 "workspace_id": task.workspace_id,
                 "agent_route": task.agent_route,
                 "last_route": task.last_route,
+                "expert": task.expert,
+                "skills": task.skills,
+                "context_seeded": task.context_seeded,
                 "updated_at": task.updated_at,
                 "pinned": task.pinned,
                 "archived": task.archived,
@@ -172,6 +175,14 @@ pub fn load() -> Loaded {
             workspace_id,
             agent_route: value["agent_route"].as_str().map(str::to_string),
             last_route: value["last_route"].as_str().map(str::to_string),
+            expert: value["expert"].as_str().map(str::to_string),
+            skills: value["skills"].as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            }),
+            context_seeded: value["context_seeded"].as_bool().unwrap_or(false),
             pending_permission: None,
             usage: None,
             started_at: None,

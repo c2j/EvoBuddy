@@ -1,9 +1,9 @@
 //! The one preview host the shell talks to.
 //!
 //! macOS embeds a `WKWebView` (`preview_panel`). Windows embeds WebView2
-//! (`preview_web`). Linux embeds nothing unless `EB_PREVIEW=webview`, in
-//! which case `preview_linux` adopts a helper plug. Callers present, move,
-//! and wake one host; they do not name the platform modules.
+//! (`preview_web`). Linux adopts a helper plug (`preview_linux`) unless
+//! `EB_PREVIEW=native`. Callers present, move, and wake one host; they do
+//! not name the platform modules.
 
 use crate::model::{App, PreviewMode, Route};
 use crate::preview_web_server::{FileId, PreviewText, ReadPreviewError};
@@ -58,7 +58,7 @@ pub fn attach(anchor: gtk::DrawingArea) {
     crate::preview_web::attach(anchor);
 }
 
-/// Keep the Linux socket. It exists only when `EB_PREVIEW=webview`.
+/// Keep the Linux socket. `EB_PREVIEW=native` does not create one.
 #[cfg(target_os = "linux")]
 pub fn attach_socket(socket: gtk::Socket) {
     crate::preview_linux::attach(socket);
