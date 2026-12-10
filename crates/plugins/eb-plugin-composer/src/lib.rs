@@ -25,7 +25,9 @@ const MENUS: &[(&str, &[&str])] = &[
     ("model", &["Auto", "Fast", "Deep"]),
     ("add", &["Add file", "Add folder", "Add screenshot", "Add web page"]),
     ("filter", &["All tasks", "Running", "Finished"]),
-    ("account", &["Settings", "Keyboard shortcuts", "Send feedback", "Sign out"]),
+    // Only Settings has a screen behind it; the capture's other account
+    // entries were removed rather than left as no-op rows.
+    ("account", &["Settings"]),
 ];
 
 /// Measured chip widths were 107.5 / 82.5 / 115.2 / 68.6 / 57.7 / 90.4 — i.e.

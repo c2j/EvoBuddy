@@ -487,7 +487,7 @@ fake streaming/cancel），macOS 跑 `packaging/macos/verify.sh`（藏 Homebrew 
 | 会话 | 顶栏分享 | notice popover |
 | 会话 | 顶栏面板开关 | 开→关 / 关→开右面板；tooltip 随状态在 `Open/Close right panel ⇧⌘B` 间切换；⇧⌘B 等价点击；无文件任务上点击无操作 |
 | 会话 | 消息复制 | tooltip/反馈出现 `Copied` | 宿主 |
-| 会话 | 侧栏用户行 | `Settings` / `Keyboard shortcuts` / `Send feedback` / `Sign out` | composer 插件 |
+| 会话 | 侧栏用户行 | `Settings`（唯一入口；其余账户项已移除） | composer 插件 |
 | Artifact | 展开 / 恢复 / 关闭 / 任务行重开 | 面板宽度与可见性变化；重开恢复面板 | 宿主 |
 | Artifact | `×` 关闭标签、`+` 新建标签 | 多文件时 `×` 只关那一个标签（关到空才收起面板）；`+` 弹 notice | 宿主 / notices |
 | 会话 | 点回答下的文件卡 / `View all artifacts` | 面板展开并选中该文件的标签；View all 选最新文件；流式期间无卡片 | 宿主 |
