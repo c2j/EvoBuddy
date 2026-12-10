@@ -253,13 +253,13 @@ pub(crate) fn detail_should_open(
 
 /// `EB_PREVIEW=native` forces the text view on every platform.
 ///
-/// Unset, macOS uses the embedded WKWebView and Windows uses WebView2 when
-/// the runtime is present. Linux stays on the text view. `EB_PREVIEW=webview`
-/// opts Linux into the system WebKitGTK 2.28 helper for this process; a
-/// failure sticks to the text view until exit.
+/// Unset, macOS uses the embedded WKWebView, Windows uses WebView2 when the
+/// runtime is present, and Linux uses the system WebKitGTK 2.28 helper.
+/// A failure on Linux or Windows sticks to the text view until exit.
+/// `EB_PREVIEW=webview` selects that same default explicitly.
 pub(crate) fn preview_defaults_to_webview() -> bool {
     webview_default_for(
-        cfg!(any(target_os = "macos", target_os = "windows")),
+        cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")),
         std::env::var("EB_PREVIEW").ok().as_deref(),
     )
 }

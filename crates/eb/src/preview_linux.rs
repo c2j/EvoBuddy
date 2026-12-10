@@ -1,4 +1,4 @@
-//! Opt-in XEmbed host for `EB_PREVIEW=webview` on Linux.
+//! XEmbed host for the Linux CodeMirror preview.
 //!
 //! The helper is compiled into this binary and extracted on first use. It
 //! dlopens the system WebKitGTK and accepts only 2.28. This process does not
@@ -92,7 +92,7 @@ pub fn present() {
     }
     if !display_is_x11() {
         request_fallback(
-            "Linux CodeMirror verification needs an X11 display (GDK_BACKEND=x11 EB_PREVIEW=webview). Showing the native view",
+            "Linux CodeMirror preview needs an X11 display (launch with GDK_BACKEND=x11). Showing the native view",
         );
         return;
     }
