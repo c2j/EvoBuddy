@@ -233,11 +233,16 @@ pub fn discover() -> Vec<Discovered> {
     let mut found: Vec<Discovered> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for base in roots {
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let dir = entry.path();
+        // A listed directory is either a plugin root itself or a container of
+        // plugin roots, so consider both readings.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if base.join("plugin.json").is_file() {
+            dirs.push(base.clone());
+        }
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            dirs.extend(entries.flatten().map(|e| e.path()));
+        }
+        for dir in dirs {
             if !dir.is_dir() {
                 continue;
             }
@@ -334,6 +339,35 @@ mod tests {
         let spec = workbench_spec(&found).unwrap();
         assert_eq!(spec.id, "demo-plugin");
         assert_eq!(spec.nav_label, "Demo");
+    }
+
+    #[test]
+    fn mount_accepts_root_and_container() {
+        let base = scratch_root("mount-styles");
+        let container = base.join("packs");
+        let root = container.join("demo-plugin");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("web").join("index.html"), "ok").unwrap();
+        std::fs::write(root.join("backend").join("plugin.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("plugin.json"), VALID).unwrap();
+
+        std::env::set_var("EVOBUDDY_PLUGIN_DIRS", &container);
+        let via_container: Vec<String> = discover()
+            .into_iter()
+            .map(|d| d.manifest.id)
+            .collect();
+        std::env::set_var("EVOBUDDY_PLUGIN_DIRS", &root);
+        let via_root: Vec<String> = discover()
+            .into_iter()
+            .map(|d| d.manifest.id)
+            .collect();
+        std::env::remove_var("EVOBUDDY_PLUGIN_DIRS");
+        assert!(via_container.contains(&"demo-plugin".to_string()));
+        assert!(
+            via_root.contains(&"demo-plugin".to_string()),
+            "doc comment promises a plugin root may be listed directly"
+        );
     }
 
     #[test]
