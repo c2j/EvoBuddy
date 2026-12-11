@@ -48,6 +48,7 @@ eb-plugin-notices = { path = "../plugins/eb-plugin-notices" }
 eb-plugin-composer = { path = "../plugins/eb-plugin-composer" }
 eb-plugin-demo-agent = { path = "../plugins/eb-plugin-demo-agent" }
 eb-plugin-acp-agent = { path = "../plugins/eb-plugin-acp-agent" }
+eb-plugin-ext-loader = { path = "../plugins/eb-plugin-ext-loader" }
 
 # Local daily times (scheduled plans) use `localtime_r` on Unix.
 [target.'cfg(unix)'.dependencies]
@@ -83,4 +84,4 @@ windows-core = "0.62"
 # Stable file identity. `std::os::windows::fs::MetadataExt::file_index` is
 # unstable (`windows_by_handle`), so the preview compares
 # `GetFileInformationByHandle` on both the register and the read.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }

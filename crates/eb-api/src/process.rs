@@ -33,6 +33,15 @@ pub struct SidecarSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ManagedPid(pub u64);
 
+/// A managed child plus the protocol pipes the caller owns. `stderr` is
+/// always drained by the supervisor itself (to the plugin log); it is never
+/// handed out, so a chatty child cannot deadlock on a full pipe.
+pub struct ManagedChild {
+    pub pid: ManagedPid,
+    pub stdin: Option<std::process::ChildStdin>,
+    pub stdout: Option<std::process::ChildStdout>,
+}
+
 /// One row of [`ProcessSupervisor::list_managed`].
 #[derive(Clone, Debug)]
 pub struct ManagedProcessInfo {
@@ -53,7 +62,16 @@ pub struct ManagedProcessInfo {
 ///   `kill_on_host_exit` is set, so `stop`/host-exit reaps the whole tree;
 /// * be safe to call from any thread.
 pub trait ProcessSupervisor: Send + Sync + 'static {
+    /// Spawn and forget the pipes: for children that speak over their own
+    /// socket (e.g. the rutis live bridge). `stderr` is still drained.
     fn spawn_managed(&self, plugin_id: &str, spec: SidecarSpec) -> Result<ManagedPid, String>;
+    /// Spawn and hand `stdin`/`stdout` to the caller: for stdio-protocol
+    /// plugins (the ext loader's NDJSON channel).
+    fn spawn_channel(
+        &self,
+        plugin_id: &str,
+        spec: SidecarSpec,
+    ) -> Result<ManagedChild, String>;
     fn stop_managed(&self, pid: ManagedPid) -> Result<(), String>;
     fn list_managed(&self, plugin_id: &str) -> Vec<ManagedProcessInfo>;
 }

@@ -1,0 +1,11 @@
+[package]
+name = "eb-plugin-ext-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Discovers and hosts out-of-process EvoBuddy plugins (plugin.json + stdio NDJSON)"
+
+[dependencies]
+eb-api = { path = "../../eb-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

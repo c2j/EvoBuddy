@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "fixture-plugin",
+  "version": "0.1.0",
+  "nav": { "glyph": "T", "label": "Fixture", "badge": "" },
+  "workbench": {
+    "web_dir": "web",
+    "entry_html": "index.html",
+    "layout_mode": "takeover_main"
+  },
+  "backend": {
+    "command": "backend/ndjson_plugin.sh",
+    "args": [],
+    "activation": "on_open"
+  }
+}

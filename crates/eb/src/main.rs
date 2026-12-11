@@ -49,6 +49,7 @@ mod model;
 mod models;
 mod plugin_panel;
 mod preview_host;
+mod process_supervisor;
 #[cfg(target_os = "linux")]
 mod preview_linux;
 mod preview_optin;
@@ -142,7 +143,13 @@ fn main() {
         load_app_icon();
     });
     application.connect_activate(build_ui);
-    application.connect_shutdown(|_| bridge::stop());
+    application.connect_shutdown(|_| {
+        // Graceful plugin shutdown first (system.shutdown + kill), then the
+        // supervisor reaps anything still registered.
+        eb_plugin_ext_loader::shutdown_all();
+        process_supervisor::shutdown_active();
+        bridge::stop();
+    });
     preview_server::ensure();
     application.run();
     bridge::stop();

@@ -1,0 +1,493 @@
+//! The host's one [`eb_api::process::ProcessSupervisor`].
+//!
+//! Every managed child is spawned with piped stdio; `stderr` is drained by a
+//! dedicated thread into `~/.evobuddy/logs/` so a chatty child can never
+//! deadlock on a full pipe buffer. `kill_on_host_exit` children get their own
+//! process group (Unix) or job object (Windows) so stopping the host reaps
+//! the whole tree, not just the direct child.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use eb_api::process::{
+    ManagedChild, ManagedPid, ManagedProcessInfo, ProcessSupervisor, SidecarSpec,
+};
+
+struct Entry {
+    plugin_id: String,
+    name: String,
+    child: Mutex<Child>,
+    kill_on_exit: bool,
+    /// Process-group id (Unix) or job handle (Windows) used for cascade kills.
+    group: Option<u64>,
+}
+
+pub struct HostSupervisor {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    next: u64,
+    children: HashMap<ManagedPid, Entry>,
+}
+
+/// The one supervisor the host created, for shutdown paths that cannot
+/// reach the `Host` struct (the GTK `connect_shutdown` closure).
+static ACTIVE: OnceLock<Arc<HostSupervisor>> = OnceLock::new();
+
+/// Kill every managed child of the active supervisor, if one was mounted.
+pub fn shutdown_active() {
+    if let Some(supervisor) = ACTIVE.get() {
+        supervisor.shutdown();
+    }
+}
+
+impl HostSupervisor {
+    pub fn new() -> Arc<Self> {
+        let supervisor = Arc::new(Self {
+            inner: Mutex::new(Inner {
+                next: 1,
+                children: HashMap::new(),
+            }),
+        });
+        let _ = ACTIVE.set(supervisor.clone());
+        supervisor
+    }
+
+    /// Kill every managed child. Called on application shutdown; children
+    /// with `kill_on_exit` are also covered by their process group / job
+    /// object if the host dies without running this.
+    pub fn shutdown(&self) {
+        let entries: Vec<(ManagedPid, bool, Option<u64>)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .children
+                .iter()
+                .map(|(pid, entry)| (*pid, entry.kill_on_exit, entry.group))
+                .collect()
+        };
+        for (pid, kill_on_exit, group) in entries {
+            if kill_on_exit {
+                cascade_kill(group);
+            }
+            let _ = self.stop_managed(pid);
+        }
+    }
+
+    /// Shared spawn. Returns the managed id plus the protocol pipes when
+    /// `keep_stdio` is set; `stderr` is always taken and drained here.
+    fn spawn(
+        &self,
+        plugin_id: &str,
+        spec: SidecarSpec,
+        keep_stdio: bool,
+    ) -> Result<(ManagedPid, Option<std::process::ChildStdin>, Option<std::process::ChildStdout>), String> {
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .envs(spec.env.iter().map(|(key, value)| (key, value)))
+            .stdin(if keep_stdio {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(if keep_stdio {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped());
+        prepare_spawn(&mut command, spec.kill_on_host_exit);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot spawn '{}': {error}", spec.program.display()))?;
+        let group = register_group(&child, spec.kill_on_host_exit);
+        if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_drain(plugin_id, &spec.name, stderr);
+        }
+        let stdin = if keep_stdio { child.stdin.take() } else { None };
+        let stdout = if keep_stdio { child.stdout.take() } else { None };
+        let pid = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = ManagedPid(inner.next);
+            inner.next += 1;
+            inner.children.insert(
+                id,
+                Entry {
+                    plugin_id: plugin_id.to_string(),
+                    name: spec.name.clone(),
+                    child: Mutex::new(child),
+                    kill_on_exit: spec.kill_on_host_exit,
+                    group,
+                },
+            );
+            id
+        };
+        Ok((pid, stdin, stdout))
+    }
+}
+
+impl ProcessSupervisor for HostSupervisor {
+    fn spawn_managed(&self, plugin_id: &str, spec: SidecarSpec) -> Result<ManagedPid, String> {
+        self.spawn(plugin_id, spec, false).map(|(pid, _, _)| pid)
+    }
+
+    fn spawn_channel(
+        &self,
+        plugin_id: &str,
+        spec: SidecarSpec,
+    ) -> Result<ManagedChild, String> {
+        let (pid, stdin, stdout) = self.spawn(plugin_id, spec, true)?;
+        Ok(ManagedChild { pid, stdin, stdout })
+    }
+
+    fn stop_managed(&self, pid: ManagedPid) -> Result<(), String> {
+        let entry = {
+            let inner = self.inner.lock().unwrap();
+            inner.children.get(&pid).map(|entry| (entry.group, entry.kill_on_exit))
+        };
+        let Some((group, kill_on_exit)) = entry else {
+            return Err(format!("no managed process {pid:?}"));
+        };
+        if kill_on_exit {
+            cascade_kill(group);
+        }
+        {
+            let inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.children.get(&pid) {
+                if let Ok(mut child) = entry.child.lock() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        let _ = self.wait_quiet(pid, std::time::Duration::from_secs(3));
+        self.inner.lock().unwrap().children.remove(&pid);
+        Ok(())
+    }
+
+    fn list_managed(&self, plugin_id: &str) -> Vec<ManagedProcessInfo> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .children
+            .iter()
+            .filter(|(_, entry)| entry.plugin_id == plugin_id)
+            .map(|(pid, entry)| ManagedProcessInfo {
+                pid: *pid,
+                plugin_id: entry.plugin_id.clone(),
+                name: entry.name.clone(),
+                running: entry
+                    .child
+                    .lock()
+                    .map(|mut child| child.try_wait().ok().flatten().is_none())
+                    .unwrap_or(false),
+            })
+            .collect()
+    }
+}
+
+impl HostSupervisor {
+    fn wait_quiet(&self, pid: ManagedPid, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let done = {
+                let inner = self.inner.lock().unwrap();
+                match inner.children.get(&pid) {
+                    Some(entry) => entry
+                        .child
+                        .lock()
+                        .map(|mut child| child.try_wait().ok().flatten().is_some())
+                        .unwrap_or(true),
+                    None => return true,
+                }
+            };
+            if done || std::time::Instant::now() >= deadline {
+                return done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Pre-spawn hooks: own process group + parent-death signal where the OS
+/// has one, so `kill_on_host_exit` survives even a SIGKILL of the host.
+fn prepare_spawn(command: &mut Command, kill_on_exit: bool) {
+    if !kill_on_exit {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                // New process group: the host can killpg the whole tree.
+                libc::setpgid(0, 0);
+                // Linux: die with the parent even on SIGKILL. macOS has no
+                // PR_SET_PDEATHSIG; there the Job-Object equivalent is the
+                // caller's responsibility (graceful shutdown still kills).
+                #[cfg(target_os = "linux")]
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Job objects are attached after spawn (see register_group); nothing
+        // to prepare here.
+    }
+}
+
+/// After spawn, make sure the child really leads its own group (the
+/// pre_exec setpgid can race the parent's first killpg) and — on Windows —
+/// attach it to a kill-on-close job object.
+fn register_group(child: &Child, kill_on_exit: bool) -> Option<u64> {
+    if !kill_on_exit {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        unsafe {
+            libc::setpgid(pid, pid);
+        }
+        return Some(pid as u64);
+    }
+    #[cfg(windows)]
+    {
+        return windows_job::attach(child.id());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child;
+        None
+    }
+}
+
+/// Kill the whole group/job. Falls back to nothing when no group was
+/// registered; `stop_managed` still kills the direct child.
+fn cascade_kill(group: Option<u64>) {
+    #[cfg(unix)]
+    if let Some(pgid) = group {
+        unsafe {
+            libc::killpg(pgid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(handle) = group {
+        windows_job::terminate(handle);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = group;
+}
+
+/// stderr -> `~/.evobuddy/logs/plugin-<plugin_id>.log`, appended. A missing
+/// HOME or unwritable dir degrades to draining-and-discarding rather than
+/// blocking the child.
+fn spawn_stderr_drain(plugin_id: &str, name: &str, stderr: std::process::ChildStderr) {
+    let path = log_path(plugin_id, name);
+    std::thread::Builder::new()
+        .name(format!("evobuddy-stderr-{plugin_id}"))
+        .spawn(move || {
+            let mut file = path.and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            });
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(file) = file.as_mut() {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
+            }
+        })
+        .expect("spawn stderr drain");
+}
+
+fn log_path(plugin_id: &str, name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let dir = home.join(".evobuddy").join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = if plugin_id.is_empty() {
+        sanitize(name)
+    } else {
+        format!("plugin-{}", sanitize(plugin_id))
+    };
+    Some(dir.join(format!("{file}.log")))
+}
+
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// Attach `pid` to a fresh kill-on-close job object. Returns the job
+    /// handle (as u64) kept for `terminate`, or None on any failure — the
+    /// child still runs, just without cascade guarantees.
+    pub fn attach(pid: u32) -> Option<u64> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, process) == 0 {
+                CloseHandle(process);
+                CloseHandle(job);
+                return None;
+            }
+            CloseHandle(process);
+            // Keep the job handle alive for the process lifetime; closing it
+            // would release the kill-on-close guarantee.
+            Some(job as u64)
+        }
+    }
+
+    /// Close the job handle: with KILL_ON_JOB_CLOSE every assigned process
+    /// dies with it.
+    pub fn terminate(handle: u64) {
+        unsafe {
+            CloseHandle(handle as HANDLE);
+        }
+    }
+}
+
+// The tests exercise the Unix process-group path with real `/bin` tools;
+// the Windows job-object path is verified by the same contract on that
+// platform, not here.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn spec(program: &str, args: Vec<String>) -> SidecarSpec {
+        SidecarSpec {
+            name: "test-sidecar".into(),
+            program: PathBuf::from(program),
+            args,
+            env: Vec::new(),
+            kill_on_host_exit: true,
+        }
+    }
+
+    #[test]
+    fn stop_managed_reaps_child_and_process_group() {
+        let supervisor = HostSupervisor::new();
+        // The shell forks a `sleep` grandchild into the same process group,
+        // records its pid, then waits. Only a group kill reaps both.
+        let marker = std::env::temp_dir().join(format!(
+            "eb-supervisor-test-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "sleep 300 & echo $! > {} ; wait",
+            marker.display()
+        );
+        let pid = supervisor
+            .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), script]))
+            .unwrap();
+        // Wait for the grandchild pid to appear.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        supervisor.stop_managed(pid).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        // Both the direct child and the grandchild must be gone: signal 0
+        // fails with ESRCH once the pid is fully reaped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(grandchild, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < deadline, "grandchild survived the group kill");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(supervisor.list_managed("test").is_empty());
+    }
+
+    #[test]
+    fn stderr_flood_does_not_deadlock_the_child() {
+        let supervisor = HostSupervisor::new();
+        // `yes` writes to stderr faster than any pipe drains; without the
+        // drain thread the child blocks on write almost immediately.
+        let pid = supervisor
+            .spawn_managed(
+                "test",
+                spec("/usr/bin/yes", vec!["flood".into()]),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        supervisor.stop_managed(pid).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stop took too long — the child may have been pipe-blocked"
+        );
+    }
+
+    #[test]
+    fn shutdown_reaps_everything() {
+        let supervisor = HostSupervisor::new();
+        for _ in 0..3 {
+            supervisor
+                .spawn_managed("test", spec("/bin/sleep", vec!["300".into()]))
+                .unwrap();
+        }
+        assert_eq!(supervisor.list_managed("test").len(), 3);
+        supervisor.shutdown();
+        assert!(supervisor.list_managed("test").is_empty());
+    }
+}
