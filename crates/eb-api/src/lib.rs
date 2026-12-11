@@ -23,6 +23,8 @@
 
 pub mod contrib;
 pub mod model;
+pub mod process;
+pub mod rpc;
 
 pub use rutis::CordisError;
 use rutis::Ctx;

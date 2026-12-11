@@ -600,6 +600,7 @@ version = "0.7.39"
 dependencies = [
  "rutis",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

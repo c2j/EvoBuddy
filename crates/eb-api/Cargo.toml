@@ -12,3 +12,6 @@ rutis = { path = "../../vendor/rutis" }
 # Task turns are persisted by the host; this is the only derived data format the
 # API surface owns.
 serde = { version = "1", features = ["derive"] }
+# RPC payloads cross the plugin boundary as JSON values; this is data, not a
+# framework dependency — external plugins never link this crate.
+serde_json = "1"

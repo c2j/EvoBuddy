@@ -42,11 +42,57 @@ pub struct ComposerCopy {
     pub chat_hint: &'static str,
 }
 
+/// How a contributed workbench shares the window with the chat panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// Collapses the conversation/detail panes (or shows the chat as a
+    /// narrow drawer) so the plugin view takes the main workspace full width.
+    TakeoverMain,
+    /// Sits beside the conversation in a right-hand split.
+    SplitRight,
+}
+
+/// Where a workbench's frontend assets come from.
+#[derive(Clone, Debug)]
+pub enum WebAssetBundle {
+    /// In-process built-in plugins: assets compiled into the binary.
+    Embedded {
+        entry_html: &'static str,
+        lookup_asset: fn(rel_path: &str) -> Option<(&'static str, &'static [u8])>,
+    },
+    /// Out-of-process plugins: static build output read from the plugin's
+    /// install directory. The host canonicalizes `root_dir` and refuses paths
+    /// that escape it.
+    Directory {
+        root_dir: std::path::PathBuf,
+        entry_html: String,
+    },
+}
+
+/// A plugin-declared workbench: a top-level screen the host mounts as a web
+/// surface. The plugin supplies only metadata and assets; the host owns every
+/// widget and the rendering policy.
+#[derive(Clone, Debug)]
+pub struct WorkbenchSpec {
+    /// Stable plugin id, e.g. "evo-qa". Doubles as the route key.
+    pub id: String,
+    pub nav_glyph: String,
+    pub nav_label: String,
+    pub nav_badge: String,
+    pub layout_mode: LayoutMode,
+    /// Whether the user may slide the chat pane out as a drawer over the
+    /// workbench.
+    pub allow_chat_drawer: bool,
+    pub assets: WebAssetBundle,
+}
+
 /// Everything the built-in plugins contribute. The host reads this after the
 /// mount and validates the parts it cannot render without.
 #[derive(Clone, Default)]
 pub struct Contribs {
     pub nav: Vec<NavRow>,
+    /// Plugin-declared workbenches, keyed by `WorkbenchSpec::id`.
+    pub workbenches: Vec<WorkbenchSpec>,
     /// "Not in this build" copy, keyed by an id the host looks up: it owns
     /// *where* a notice appears and *how* it opens; the plugin owns *what it
     /// says*.
@@ -110,4 +156,13 @@ pub fn composer_copy(ui: &Ui, copy: ComposerCopy) {
 /// Declare one scenario chip.
 pub fn chip(ui: &Ui, spec: ChipSpec) {
     ui.contribs.lock().unwrap().chips.push(spec);
+}
+
+/// Declare a workbench surface. Exactly one plugin may claim a given id.
+pub fn workbench(ui: &Ui, spec: WorkbenchSpec) {
+    let mut registries = ui.contribs.lock().unwrap();
+    if registries.workbenches.iter().any(|known| known.id == spec.id) {
+        panic!("two plugins contributed the '{}' workbench", spec.id);
+    }
+    registries.workbenches.push(spec);
 }
