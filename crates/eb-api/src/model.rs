@@ -37,6 +37,9 @@ pub enum Route {
     /// A nav row whose screen has not been built yet. Kept explicit so the UI
     /// can say so rather than silently showing the wrong thing.
     Unbuilt(&'static str),
+    /// A plugin-declared workbench (`Contribs::workbenches`), keyed by
+    /// `WorkbenchSpec::id`. The host mounts it as a web surface.
+    Workbench(String),
 }
 
 /// A file the agent produced, shown in the artifact panel.

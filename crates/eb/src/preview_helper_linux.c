@@ -1,6 +1,7 @@
 /* Opt-in Linux preview helper. Not used unless EB_PREVIEW=webview.
-   Links GTK only. WebKitGTK is dlopened from the system, and only 2.28
-   continues. The preview URL arrives on stdin and is never printed. */
+   Links GTK only. WebKitGTK is dlopened from the system; 2.28 and newer
+   continue (older 2.x releases are refused). The preview URL arrives on
+   stdin and is never printed. */
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 
@@ -43,7 +44,7 @@ static int read_line(int fd, char *buf, size_t cap) {
   return 0;
 }
 
-static int webkit_is_228(void) {
+static int webkit_is_supported(void) {
   VersionFn major = (VersionFn)dlsym(g_webkit, "webkit_get_major_version");
   VersionFn minor = (VersionFn)dlsym(g_webkit, "webkit_get_minor_version");
   VersionFn micro = (VersionFn)dlsym(g_webkit, "webkit_get_micro_version");
@@ -57,7 +58,8 @@ static int webkit_is_228(void) {
   maj = major();
   min = minor();
   mic = micro();
-  if (maj == 2 && min == 28) return 1;
+  /* 2.28 (Kylin's floor) and anything newer; 2.26 and below stay refused. */
+  if (maj > 2 || (maj == 2 && min >= 28)) return 1;
   printf("REFUSE webkit %u.%u.%u\n", maj, min, mic);
   fflush(stdout);
   return 0;
@@ -68,7 +70,7 @@ static int load_webkit(void) {
   g_webkit = dlopen("libwebkit2gtk-4.0.so.37", RTLD_NOW | RTLD_LOCAL);
   if (!g_webkit) g_webkit = dlopen("libwebkit2gtk-4.0.so.0", RTLD_NOW | RTLD_LOCAL);
   if (!g_webkit) return 0;
-  if (!webkit_is_228()) return 0;
+  if (!webkit_is_supported()) return 0;
   new_view = (NewViewFn)dlsym(g_webkit, "webkit_web_view_new");
   g_load_uri = (LoadUriFn)dlsym(g_webkit, "webkit_web_view_load_uri");
   g_run_js = (RunJsFn)dlsym(g_webkit, "webkit_web_view_run_javascript");

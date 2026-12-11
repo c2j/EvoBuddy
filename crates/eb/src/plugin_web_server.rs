@@ -120,6 +120,43 @@ const BRIDGE_JS: &str = r#"// EvoBuddy workbench bridge. Injected by plugin_web_
       body: JSON.stringify({ type: "draft_chat_prompt", prompt: prompt }),
     }).then(function (res) { return res.ok; });
   };
+
+  // `eb-action://workbench/<id>?...` links (§3.4): a click inside any plugin
+  // page is intercepted here and handed to the host, which validates the id
+  // and routes. The page never navigates to the foreign scheme itself.
+  bridge.openWorkbench = function (id, params) {
+    var query = "";
+    if (params) {
+      var parts = [];
+      for (var key in params) {
+        if (Object.prototype.hasOwnProperty.call(params, key)) {
+          parts.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(params[key])));
+        }
+      }
+      query = parts.length ? "?" + parts.join("&") : "";
+    }
+    return postAction({ type: "open_eb_action", uri: "eb-action://workbench/" + id + query });
+  };
+
+  function postAction(body) {
+    return fetch("./action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(function (res) { return res.ok; });
+  }
+
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    while (target && target !== document && !(target.tagName === "A" && target.href)) {
+      target = target.parentNode;
+    }
+    if (!target || target === document) return;
+    var href = target.getAttribute("href") || "";
+    if (href.indexOf("eb-action:") !== 0) return;
+    event.preventDefault();
+    postAction({ type: "open_eb_action", uri: href });
+  }, true);
 })();
 "#;
 
@@ -199,6 +236,12 @@ pub fn emit(plugin_id: &str, topic: &str, payload: Value) {
 type ActionFn = Arc<dyn Fn(&str, &str, &Value) + Send + Sync>;
 static ACTION_HANDLER: Mutex<Option<ActionFn>> = Mutex::new(None);
 static PENDING_DRAFTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Set when a draft was queued since the shell last looked; the eager apply
+/// drains `PENDING_DRAFTS` before `refresh` runs, so the drawer-reveal
+/// decision needs this separate signal (§3.4).
+static DRAFTS_PENDING: AtomicBool = AtomicBool::new(false);
+/// `eb-action://` URIs awaiting routing on the GTK main thread (§3.4).
+static PENDING_NAV: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn set_action_handler(handler: ActionFn) {
     if let Ok(mut slot) = ACTION_HANDLER.lock() {
@@ -215,12 +258,69 @@ pub fn take_pending_drafts() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Called (on the HTTP/plugin thread) whenever a draft is queued, so the
+/// shell can schedule a main-loop repaint. Must be `Send + Sync`; the shell
+/// marshals onto the GTK main context itself.
+type DraftNotifier = Arc<dyn Fn() + Send + Sync>;
+static DRAFT_NOTIFIER: Mutex<Option<DraftNotifier>> = Mutex::new(None);
+
+pub fn set_draft_notifier(notifier: DraftNotifier) {
+    if let Ok(mut slot) = DRAFT_NOTIFIER.lock() {
+        *slot = Some(notifier);
+    }
+}
+
+/// `eb-action:` URIs queued by `open_eb_action` actions, oldest first. The
+/// shell drains them, validates the target and routes — the web server never
+/// decides navigation itself.
+pub fn take_pending_nav_uris() -> Vec<String> {
+    PENDING_NAV
+        .lock()
+        .map(|mut uris| std::mem::take(&mut *uris))
+        .unwrap_or_default()
+}
+
+/// Called (on the HTTP/plugin thread) whenever a nav URI is queued.
+type NavNotifier = Arc<dyn Fn() + Send + Sync>;
+static NAV_NOTIFIER: Mutex<Option<NavNotifier>> = Mutex::new(None);
+
+pub fn set_nav_notifier(notifier: NavNotifier) {
+    if let Ok(mut slot) = NAV_NOTIFIER.lock() {
+        *slot = Some(notifier);
+    }
+}
+
+fn queue_nav(uri: &str) {
+    if uri.is_empty() || uri.len() > 4096 {
+        return;
+    }
+    if let Ok(mut uris) = PENDING_NAV.lock() {
+        uris.push(uri.to_string());
+    }
+    if let Ok(slot) = NAV_NOTIFIER.lock() {
+        if let Some(notify) = slot.as_ref() {
+            notify();
+        }
+    }
+}
+
+/// Whether drafts arrived since the last call. Consume-on-read.
+pub fn take_drafts_pending() -> bool {
+    DRAFTS_PENDING.swap(false, Ordering::AcqRel)
+}
+
 fn queue_draft(prompt: &str) {
     if prompt.is_empty() {
         return;
     }
+    DRAFTS_PENDING.store(true, Ordering::Release);
     if let Ok(mut drafts) = PENDING_DRAFTS.lock() {
         drafts.push(prompt.to_string());
+    }
+    if let Ok(slot) = DRAFT_NOTIFIER.lock() {
+        if let Some(notify) = slot.as_ref() {
+            notify();
+        }
     }
 }
 
@@ -630,6 +730,17 @@ fn action_response(plugin_id: &str, raw: &RawRequest) -> Response {
         "draft_chat_prompt" => {
             if let Some(prompt) = value.get("prompt").and_then(Value::as_str) {
                 queue_draft(prompt);
+            }
+            text(204, "")
+        }
+        // §3.4 cross-panel jump: the URI is queued verbatim; the shell
+        // parses `eb-action://workbench/<id>?…`, validates the id against
+        // the registered workbenches and emits `host.context_open`.
+        "open_eb_action" => {
+            if let Some(uri) = value.get("uri").and_then(Value::as_str) {
+                if uri.starts_with("eb-action:") {
+                    queue_nav(uri);
+                }
             }
             text(204, "")
         }

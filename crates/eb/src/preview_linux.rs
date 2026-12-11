@@ -195,6 +195,14 @@ fn display_is_x11() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the XEmbed path can work at all: the host must itself be on an
+/// X11 display (native X11 or XWayland). A pure-Wayland host cannot parent
+/// an X11 `gtk::Socket`, so callers should show the honest notice instead
+/// of packing a socket that can never adopt a plug (§4.4 strategy L1/L2).
+pub fn x11_display() -> bool {
+    display_is_x11()
+}
+
 fn arm_timeout(key: SurfaceKey) {
     let fresh = TIMEOUT_ARMED.with(|cell| cell.borrow_mut().insert(key.clone()));
     if !fresh {

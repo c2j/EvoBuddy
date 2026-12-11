@@ -65,6 +65,9 @@ pub struct Wiring {
     /// A tool row that acted on one file (`Read src/main.rs`) was clicked:
     /// open the artifact panel showing that file.
     pub open_tool_file: Rc<dyn Fn(String)>,
+    /// An `eb-action://…` URI found in an agent answer was clicked: the shell
+    /// validates the target and routes (§3.4 chat → workbench jump).
+    pub open_eb_action: Rc<dyn Fn(String)>,
 }
 
 /// The quick actions one painted turn can reach. Built per turn by
@@ -77,6 +80,8 @@ struct TurnActions {
     artifact: Rc<dyn Fn(usize)>,
     /// Opens the artifact panel on a file a tool acted on (`Read` rows).
     open_path: Rc<dyn Fn(String)>,
+    /// Routes an `eb-action:` URI found in the answer text.
+    open_uri: Rc<dyn Fn(String)>,
     /// The user text before an agent turn; `None` on the first turn.
     prompt: Option<String>,
 }
@@ -91,7 +96,8 @@ impl TurnActions {
             edit: noop.clone(),
             submit: noop.clone(),
             artifact: Rc::new(|_| {}),
-            open_path: noop,
+            open_path: noop.clone(),
+            open_uri: noop,
             prompt: None,
         }
     }
@@ -181,6 +187,8 @@ pub struct Conversation {
     open_artifact_at: Rc<dyn Fn(usize)>,
     /// `Read` tool rows bind to this: open the panel on the file they read.
     open_tool_file: Rc<dyn Fn(String)>,
+    /// `eb-action:` links in agent prose bind to this.
+    on_eb_action: Rc<dyn Fn(String)>,
 }
 
 pub fn build(wiring: &Wiring, composer: &Composer) -> Conversation {
@@ -635,6 +643,7 @@ pub fn build(wiring: &Wiring, composer: &Composer) -> Conversation {
         on_submit: wiring.submit.clone(),
         open_artifact_at: wiring.open_artifact_at.clone(),
         open_tool_file: wiring.open_tool_file.clone(),
+        on_eb_action: wiring.open_eb_action.clone(),
         permission_resolver: RefCell::new(Some(wiring.resolve_permission.clone())),
         permission_card: RefCell::new(None),
     }
@@ -969,6 +978,7 @@ fn build_turn(
         submit: conversation.on_submit.clone(),
         artifact: conversation.open_artifact_at.clone(),
         open_path: conversation.open_tool_file.clone(),
+        open_uri: conversation.on_eb_action.clone(),
         prompt,
     };
     match turn {
@@ -1841,6 +1851,27 @@ fn answer_text(blocks: &[Block]) -> String {
     out
 }
 
+/// First `eb-action:` URI in the answer's prose blocks, if any (§3.4).
+fn answer_eb_action_uri(blocks: &[Block]) -> Option<String> {
+    blocks.iter().find_map(|block| match block {
+        Block::Text(value) => find_eb_action_uri(value),
+        _ => None,
+    })
+}
+
+/// Extract an `eb-action:` URI from prose: from the scheme to the first
+/// whitespace or closing delimiter.
+fn find_eb_action_uri(text: &str) -> Option<String> {
+    let start = text.find("eb-action://")?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '<' | '>')
+        })
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
 /// Measured: 16px above the bubble, then a 28px toolbar in the frame's bottom
 /// padding. The bubble hugs short text and grows until it is
 /// `USER_BUBBLE_INSET` short of the message column (live: 99px and 720px
@@ -2083,6 +2114,19 @@ fn agent_turn(
             let prompt = prompt.clone();
             redo.connect_clicked(move |_| submit(prompt.clone()));
             toolbar.pack_start(&redo, false, false, 0);
+        }
+
+        // §3.4: an agent answer may carry an `eb-action:` jump URI. Markdown
+        // keeps links as plain text, so the host surfaces the jump as a
+        // button — the route only changes on this explicit click.
+        if let Some(uri) = answer_eb_action_uri(blocks) {
+            let jump = flat_button("eb-workbench-jump");
+            jump.add(&text("Open workbench", "eb-workbench-jump-label"));
+            jump.set_tooltip_text(Some("Open the linked plugin workbench"));
+            let route = actions.open_uri.clone();
+            let target = uri.clone();
+            jump.connect_clicked(move |_| route(target.clone()));
+            toolbar.pack_start(&jump, false, false, 0);
         }
 
         let mut stamp = None;
@@ -3163,6 +3207,7 @@ mod tests {
             submit: noop.clone(),
             artifact: Rc::new(|_| {}),
             open_path: noop,
+            open_uri: Rc::new(|_| {}),
             prompt: prompt.map(String::from),
         }
     }
