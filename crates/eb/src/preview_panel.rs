@@ -27,32 +27,42 @@ pub fn view_frame(parent_height: f64, ax: i32, ay: i32, width: i32, height: i32)
     }
 }
 
-pub fn present(anchor: &gtk::Widget) {
+use crate::preview_host::SurfaceKey;
+
+pub fn present(anchor: &gtk::Widget, key: &SurfaceKey) {
     #[cfg(target_os = "macos")]
-    macos::present(anchor);
+    macos::present(anchor, key);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = anchor;
+        let _ = (anchor, key);
     }
 }
 
-pub fn dismiss() {
+pub fn dismiss(key: &SurfaceKey) {
     #[cfg(target_os = "macos")]
-    macos::dismiss();
+    macos::dismiss(key);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+    }
 }
 
-pub fn reposition() {
+pub fn reposition(key: &SurfaceKey) {
     #[cfg(target_os = "macos")]
-    macos::reposition();
+    macos::reposition(key);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+    }
 }
 
 /// Create the host if an earlier `present` saw a zero-sized anchor.
-pub fn retry_present(anchor: &gtk::Widget) {
+pub fn retry_present(anchor: &gtk::Widget, key: &SurfaceKey) {
     #[cfg(target_os = "macos")]
-    macos::retry_present(anchor);
+    macos::retry_present(anchor, key);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = anchor;
+        let _ = (anchor, key);
     }
 }
 
@@ -74,25 +84,32 @@ fn origin_move(current_width: f64, current_height: f64, width: f64, height: f64)
 
 /// Ask the loaded page to pull `/session` now. The script carries no document
 /// bytes. A repeat of the same session version does nothing.
-pub fn wake() {
+pub fn wake(key: &SurfaceKey) {
     #[cfg(target_os = "macos")]
-    macos::wake();
+    macos::wake(key);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+    }
 }
 
 /// Hide the view while the main window is minimized, and show it again
 /// without taking key when the window returns.
-pub fn set_suspended(suspended: bool) {
+pub fn set_suspended(key: &SurfaceKey, suspended: bool) {
     #[cfg(target_os = "macos")]
-    macos::set_suspended(suspended);
+    macos::set_suspended(key, suspended);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = suspended;
+        let _ = (key, suspended);
     }
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, HashSet};
+
+    use crate::preview_host::{surface_url, SurfaceKey};
 
     use gtk::glib::translate::ToGlibPtr;
     use gtk::prelude::*;
@@ -133,10 +150,12 @@ mod macos {
     }
 
     thread_local! {
-        static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+        /// One host slot per surface: the artifact preview plus one slot per
+        /// workbench plugin.
+        static HOST: RefCell<HashMap<SurfaceKey, Host>> = RefCell::new(HashMap::new());
         static FILTER_INSTALLED: Cell<bool> = const { Cell::new(false) };
-        /// `present` ran while the anchor had no size. The next allocation retries.
-        static PRESENT_PENDING: Cell<bool> = const { Cell::new(false) };
+        /// `present` ran while an anchor had no size. The next allocation retries.
+        static PRESENT_PENDING: RefCell<HashSet<SurfaceKey>> = RefCell::new(HashSet::new());
     }
 
     pub fn follow(window: &gtk::Window) {
@@ -184,20 +203,19 @@ mod macos {
             let Ok(slot) = slot.try_borrow() else {
                 return false;
             };
-            let Some(host) = slot.as_ref() else {
-                return false;
-            };
-            if !host.visible || host.suspended || host.web.isHidden() {
-                return false;
-            }
             let kind = event.r#type();
-            if is_key(kind) {
-                return focus_is_in(&host.web);
-            }
-            if is_pointer(kind) {
-                return point_in_web(&host.web, event);
-            }
-            false
+            slot.values().any(|host| {
+                if !host.visible || host.suspended || host.web.isHidden() {
+                    return false;
+                }
+                if is_key(kind) {
+                    return focus_is_in(&host.web);
+                }
+                if is_pointer(kind) {
+                    return point_in_web(&host.web, event);
+                }
+                false
+            })
         })
     }
 
@@ -267,33 +285,32 @@ mod macos {
             && point.y <= frame.origin.y + frame.size.height
     }
 
-    pub fn present(anchor: &gtk::Widget) {
+    pub fn present(anchor: &gtk::Widget, key: &SurfaceKey) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let Some(url) = crate::preview_web_server::shared_preview_url() else {
+        let Some(url) = surface_url(key) else {
             return;
         };
         ensure_filter(anchor);
         let Some(parent) = content_view(anchor) else {
-            PRESENT_PENDING.with(|pending| pending.set(true));
+            PRESENT_PENDING.with(|pending| pending.borrow_mut().insert(key.clone()));
             return;
         };
         let Some(rect) = frame_for(anchor, &parent) else {
             // The panel was still hidden, so the body has no allocation.
             // `size-allocate` calls `retry_present` once the frame is real.
-            PRESENT_PENDING.with(|pending| pending.set(true));
+            PRESENT_PENDING.with(|pending| pending.borrow_mut().insert(key.clone()));
             return;
         };
-        PRESENT_PENDING.with(|pending| pending.set(false));
+        PRESENT_PENDING.with(|pending| {
+            pending.borrow_mut().remove(key);
+        });
         HOST.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(create(mtm, rect, anchor));
-            }
-            let Some(host) = slot.as_mut() else {
-                return;
-            };
+            let host = slot
+                .entry(key.clone())
+                .or_insert_with(|| create(mtm, rect, anchor));
             host.anchor = anchor.clone();
             show(&host.web, &parent, rect, host.suspended);
             if !host.loaded {
@@ -303,17 +320,20 @@ mod macos {
         });
     }
 
-    pub fn retry_present(anchor: &gtk::Widget) {
-        if PRESENT_PENDING.with(|pending| pending.get()) {
-            present(anchor);
+    pub fn retry_present(anchor: &gtk::Widget, key: &SurfaceKey) {
+        let pending = PRESENT_PENDING.with(|pending| pending.borrow().contains(key));
+        if pending {
+            present(anchor, key);
         }
     }
 
-    pub fn dismiss() {
-        PRESENT_PENDING.with(|pending| pending.set(false));
+    pub fn dismiss(key: &SurfaceKey) {
+        PRESENT_PENDING.with(|pending| {
+            pending.borrow_mut().remove(key);
+        });
         HOST.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(host) = slot.as_mut() else {
+            let Some(host) = slot.get_mut(key) else {
                 return;
             };
             if !host.visible {
@@ -329,7 +349,10 @@ mod macos {
         });
     }
 
-    pub fn wake() {
+    pub fn wake(key: &SurfaceKey) {
+        if *key != SurfaceKey::ArtifactPreview {
+            return;
+        }
         let Some(version) =
             crate::preview_web_server::session_view_shared().map(|view| view.version)
         else {
@@ -337,7 +360,7 @@ mod macos {
         };
         HOST.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(host) = slot.as_mut() else {
+            let Some(host) = slot.get_mut(key) else {
                 return;
             };
             if !host.loaded || !host.visible || host.suspended || host.woken == Some(version) {
@@ -348,11 +371,11 @@ mod macos {
         });
     }
 
-    pub fn set_suspended(suspended: bool) {
+    pub fn set_suspended(key: &SurfaceKey, suspended: bool) {
         let version = crate::preview_web_server::session_view_shared().map(|view| view.version);
         HOST.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(host) = slot.as_mut() else {
+            let Some(host) = slot.get_mut(key) else {
                 return;
             };
             if host.suspended == suspended {
@@ -378,10 +401,10 @@ mod macos {
         });
     }
 
-    pub fn reposition() {
+    pub fn reposition(key: &SurfaceKey) {
         HOST.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(host) = slot.as_mut() else {
+            let Some(host) = slot.get_mut(key) else {
                 return;
             };
             if !host.visible || host.suspended {

@@ -1,0 +1,1186 @@
+//! Localhost server for out-of-process plugin workbenches.
+//!
+//! Sibling of [`crate::preview_web_server`], not a replacement: that one
+//! serves the CodeMirror artifact preview on its own token; this one serves
+//! every discovered external plugin's `web_dir` under a **capability URL** —
+//! `/t/<32-hex-token>/plugins/<id>/...` — so multi-file Vite SPAs keep their
+//! token on every relative subresource (a `?token=` query would be dropped by
+//! `./assets/*.js`).
+//!
+//! Routes under the capability prefix:
+//!
+//! | path                              | method | purpose                          |
+//! |-----------------------------------|--------|----------------------------------|
+//! | `/` … static files                | GET    | `web_dir` contents, SPA fallback |
+//! | `/__eb_bridge.js`                 | GET    | generated bridge script          |
+//! | `/events`                         | GET    | SSE stream (1–2 per plugin)      |
+//! | `/rpc`                            | POST   | `{cmd,args}` → `rpc.invoke`      |
+//! | `/action`                         | POST   | host actions (draft prompt)      |
+//!
+//! The same Host-header whitelist and Origin / `Sec-Fetch-Site` checks as
+//! `preview_web_server` apply to every request, plus `canonicalize()`
+//! containment for static files and `nosniff` / `no-store` on every response.
+//! SSE streams live in their own pool: they never count against the 32
+//! short-connection slots.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::preview_session::random_16;
+
+const HEADER_LIMIT: usize = 16 * 1024;
+const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest an SSE stream may go without a frame before the `: ping` comment.
+const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
+/// Hard ceiling on concurrent SSE streams across all plugins.
+const MAX_SSE_STREAMS: usize = 32;
+/// Per-plugin SSE budget (§4.3.2): the bridge multiplexes topics on one stream.
+const MAX_SSE_PER_PLUGIN: usize = 2;
+
+/// The generated bridge. Served verbatim at `__eb_bridge.js`; relative URLs
+/// (`./rpc`, `./events`, `./action`) resolve inside the capability prefix.
+const BRIDGE_JS: &str = r#"// EvoBuddy workbench bridge. Injected by plugin_web_server; do not edit.
+(function () {
+  "use strict";
+  var bridge = (window.__EVOBUDDY_BRIDGE__ = {});
+  var source = null;
+  var topicHandlers = {};
+
+  function ensureStream() {
+    if (source && source.readyState !== 2 /* CLOSED */) return source;
+    source = new EventSource("./events");
+    // EventSource reconnects on its own; listeners registered below survive
+    // because they live on this object, and the server replays nothing — it
+    // simply resumes forwarding plugin frames.
+    return source;
+  }
+
+  function dispatch(event) {
+    var handlers = topicHandlers[event.type];
+    if (!handlers) return;
+    var data;
+    try { data = JSON.parse(event.data); } catch (e) { return; }
+    for (var i = 0; i < handlers.length; i++) {
+      try { handlers[i](data); } catch (e) { setTimeout(function () { throw e; }); }
+    }
+  }
+
+  bridge.invoke = function (cmd, args) {
+    return fetch("./rpc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: cmd, args: args === undefined ? {} : args }),
+    })
+      .then(function (res) { return res.json(); })
+      .then(function (body) {
+        if (body && body.error) {
+          var err = new Error(body.error.message || "plugin rpc failed");
+          err.code = body.error.code;
+          throw err;
+        }
+        return body && body.result !== undefined ? body.result : body;
+      });
+  };
+
+  bridge.subscribe = function (topic, callback) {
+    ensureStream();
+    if (!topicHandlers[topic]) {
+      topicHandlers[topic] = [];
+      source.addEventListener(topic, dispatch);
+    }
+    topicHandlers[topic].push(callback);
+    return function () {
+      var list = topicHandlers[topic];
+      if (!list) return;
+      var index = list.indexOf(callback);
+      if (index >= 0) list.splice(index, 1);
+    };
+  };
+
+  bridge.onContextOpen = function (callback) {
+    return bridge.subscribe("host.context_open", callback);
+  };
+
+  bridge.draftChatPrompt = function (prompt) {
+    return fetch("./action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "draft_chat_prompt", prompt: prompt }),
+    }).then(function (res) { return res.ok; });
+  };
+})();
+"#;
+
+/// One plugin's SSE subscriber list. The bridge holds at most
+/// [`MAX_SSE_PER_PLUGIN`] streams; each carries every topic the plugin emits.
+#[derive(Default)]
+struct PluginBus {
+    subs: Vec<SseSub>,
+}
+
+/// A subscriber is `(id, sender)` so disconnect cleanup never confuses two
+/// clones of the same channel type.
+struct SseSub {
+    id: u64,
+    tx: Sender<String>,
+}
+
+static NEXT_SUB_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Test hook: unit tests cannot reach the ext-loader registry, so roots may
+/// be registered directly. Empty in production.
+static ROOT_OVERRIDE: Mutex<Option<HashMap<String, (PathBuf, String)>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn register_root_override(plugin_id: &str, root: PathBuf, entry: &str) {
+    ROOT_OVERRIDE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(plugin_id.to_string(), (root, entry.to_string()));
+}
+
+fn resolve_web_root(plugin_id: &str) -> Option<(PathBuf, String)> {
+    if let Ok(map) = ROOT_OVERRIDE.lock() {
+        if let Some(found) = map.as_ref().and_then(|map| map.get(plugin_id)) {
+            return Some(found.clone());
+        }
+    }
+    eb_plugin_ext_loader::web_root(plugin_id)
+}
+
+static BUS: Mutex<Option<HashMap<String, PluginBus>>> = Mutex::new(None);
+
+fn bus_map() -> &'static Mutex<Option<HashMap<String, PluginBus>>> {
+    &BUS
+}
+
+/// Plugin id charset, mirrored from the manifest validator.
+fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Forward one plugin event to its SSE subscribers. Called from the
+/// ext-loader's event sink (backend `event.emit`) and from host code that
+/// needs to reach the page (`host.context_open`).
+pub fn emit(plugin_id: &str, topic: &str, payload: Value) {
+    if topic.contains('\n') || topic.contains('\r') {
+        return;
+    }
+    let frame = format!("event: {topic}\ndata: {}\n\n", payload);
+    let mut guard = match bus_map().lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    let Some(buses) = guard.as_mut() else { return };
+    let Some(bus) = buses.get_mut(plugin_id) else { return };
+    bus.subs.retain(|sub| sub.tx.send(frame.clone()).is_ok());
+}
+
+/// Host actions arriving over HTTP `/action`. The shell installs the real
+/// handler; the default below only knows `draft_chat_prompt`.
+type ActionFn = Arc<dyn Fn(&str, &str, &Value) + Send + Sync>;
+static ACTION_HANDLER: Mutex<Option<ActionFn>> = Mutex::new(None);
+static PENDING_DRAFTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_action_handler(handler: ActionFn) {
+    if let Ok(mut slot) = ACTION_HANDLER.lock() {
+        *slot = Some(handler);
+    }
+}
+
+/// Draft prompts queued by `draft_chat_prompt` (bridge or backend
+/// `host.action`), oldest first. The composer drains them on refresh.
+pub fn take_pending_drafts() -> Vec<String> {
+    PENDING_DRAFTS
+        .lock()
+        .map(|mut drafts| std::mem::take(&mut *drafts))
+        .unwrap_or_default()
+}
+
+fn queue_draft(prompt: &str) {
+    if prompt.is_empty() {
+        return;
+    }
+    if let Ok(mut drafts) = PENDING_DRAFTS.lock() {
+        drafts.push(prompt.to_string());
+    }
+}
+
+struct Ctx {
+    token: [u8; 16],
+    port: u16,
+    inflight: AtomicUsize,
+    sse_streams: AtomicUsize,
+}
+
+pub struct PluginServer {
+    port: u16,
+    token_hex: String,
+    inner: Arc<Ctx>,
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PluginServer {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token_hex
+    }
+
+    /// `http://127.0.0.1:{port}/t/{token}/plugins/{id}/{entry}` — the URL a
+    /// workbench WebView loads. `None` when the plugin or its web_dir is
+    /// unknown to the ext loader.
+    pub fn workbench_url(&self, plugin_id: &str) -> Option<String> {
+        let (_, entry) = resolve_web_root(plugin_id)?;
+        Some(format!(
+            "http://127.0.0.1:{}/t/{}/plugins/{}/{}",
+            self.port, self.token_hex, plugin_id, entry
+        ))
+    }
+}
+
+impl Drop for PluginServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static SHARED: Mutex<Option<Arc<PluginServer>>> = Mutex::new(None);
+
+/// Start the shared server and wire the ext-loader's event/action sinks.
+/// Idempotent; a failed bind leaves `None` and workbench URLs unavailable.
+pub fn ensure() {
+    let mut guard = match SHARED.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if guard.is_some() {
+        return;
+    }
+    // Route backend `event.emit` frames into the SSE buses. The sink is a
+    // process-wide slot; installing it here covers every discovered plugin.
+    eb_plugin_ext_loader::set_event_sink(Arc::new(|plugin, topic, payload| {
+        emit(plugin, topic, payload);
+    }));
+    // Backend `host.action` frames land in the same draft queue the bridge's
+    // `/action` endpoint uses.
+    eb_plugin_ext_loader::set_host_action_handler(Arc::new(|prompt| {
+        queue_draft(prompt);
+    }));
+    let Ok(server) = start() else {
+        eprintln!("[evobuddy] plugin web server failed to bind");
+        return;
+    };
+    *guard = Some(Arc::new(server));
+}
+
+/// The workbench URL for a plugin, starting the server on first use.
+pub fn workbench_url(plugin_id: &str) -> Option<String> {
+    ensure();
+    SHARED
+        .lock()
+        .ok()?
+        .as_ref()
+        .and_then(|server| server.workbench_url(plugin_id))
+}
+
+fn start() -> std::io::Result<PluginServer> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let token = random_16()?;
+    let ctx = Arc::new(Ctx {
+        token,
+        port,
+        inflight: AtomicUsize::new(0),
+        sse_streams: AtomicUsize::new(0),
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let accept_ctx = Arc::clone(&ctx);
+    let accept_shutdown = Arc::clone(&shutdown);
+    let thread = thread::spawn(move || accept_loop(listener, accept_ctx, accept_shutdown));
+    Ok(PluginServer {
+        port,
+        token_hex: encode_hex(&token),
+        inner: ctx,
+        shutdown,
+        thread: Some(thread),
+    })
+}
+
+fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if ctx.inflight.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    let _ = write_response(&mut stream, too_many());
+                    continue;
+                }
+                ctx.inflight.fetch_add(1, Ordering::SeqCst);
+                let ctx = Arc::clone(&ctx);
+                thread::spawn(move || {
+                    struct Guard {
+                        ctx: Arc<Ctx>,
+                        armed: bool,
+                    }
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    let mut guard = Guard {
+                        ctx: Arc::clone(&ctx),
+                        armed: true,
+                    };
+                    // An SSE connection moves to its own pool and releases the
+                    // short-connection slot itself.
+                    let sse = serve_connection(stream, &ctx).unwrap_or(false);
+                    guard.armed = !sse;
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Returns `Ok(true)` when the connection became an SSE stream (its slot was
+/// released inside), `Ok(false)`/`Err` for ordinary request/response.
+fn serve_connection(mut stream: TcpStream, ctx: &Ctx) -> std::io::Result<bool> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    let raw = match read_request(&mut stream) {
+        Ok(raw) => raw,
+        Err(ReadFail::Timeout) => return Ok(false),
+        Err(ReadFail::Io(_)) => return Ok(false),
+        Err(ReadFail::HeaderTooLarge) => {
+            return write_response(&mut stream, text(400, "header too large")).map(|()| false);
+        }
+        Err(ReadFail::BodyTooLarge) => {
+            return write_response(&mut stream, text(413, "body too large")).map(|()| false);
+        }
+    };
+    match route(ctx, &raw) {
+        Route::Sse { plugin_id } => {
+            // Hand the connection to the stream pool: it no longer occupies a
+            // short-connection slot.
+            ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+            serve_sse(stream, ctx, &plugin_id).map(|()| true)
+        }
+        Route::Http(response) => write_response(&mut stream, response).map(|()| false),
+    }
+}
+
+enum Route {
+    Http(Response),
+    Sse { plugin_id: String },
+}
+
+struct RawRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+enum ReadFail {
+    Timeout,
+    Io(std::io::Error),
+    HeaderTooLarge,
+    BodyTooLarge,
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if buf.len() > HEADER_LIMIT {
+            return Err(ReadFail::HeaderTooLarge);
+        }
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => {
+                return Err(ReadFail::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                )))
+            }
+            Ok(n) => n,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(ReadFail::Timeout);
+            }
+            Err(err) => return Err(ReadFail::Io(err)),
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (path, _) = target.split_once('?').unwrap_or((target, ""));
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    if method == "POST" {
+        let Some(length) = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return Ok(RawRequest {
+                method,
+                path: path.to_string(),
+                headers,
+                body,
+            });
+        };
+        if length > BODY_LIMIT {
+            return Err(ReadFail::BodyTooLarge);
+        }
+        while body.len() < length {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::TimedOut
+                        || err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return Err(ReadFail::Timeout);
+                }
+                Err(err) => return Err(ReadFail::Io(err)),
+            };
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(length);
+    }
+    Ok(RawRequest {
+        method,
+        path: path.to_string(),
+        headers,
+        body,
+    })
+}
+
+/// Everything under `/t/<token>/plugins/<id>/`. Returns the plugin id and the
+/// in-plugin remainder, or `None` for any other path.
+fn capability_path<'a>(path: &'a str, ctx: &Ctx) -> Option<(&'a str, &'a str)> {
+    let rest = path.strip_prefix("/t/")?;
+    let (token, rest) = rest.split_once('/')?;
+    if token.len() != 32 || decode_hex_16(token).is_none() {
+        return None;
+    }
+    if !same_bytes(&decode_hex_16(token).unwrap(), &ctx.token) {
+        return None;
+    }
+    let rest = rest.strip_prefix("plugins/")?;
+    let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if !valid_plugin_id(id) {
+        return None;
+    }
+    Some((id, tail))
+}
+
+fn route(ctx: &Ctx, raw: &RawRequest) -> Route {
+    // Host whitelist — identical semantics to preview_web_server.
+    let host = raw.headers.get("host").map(String::as_str).unwrap_or("");
+    if host != format!("127.0.0.1:{}", ctx.port) && host != format!("[::1]:{}", ctx.port) {
+        return Route::Http(text(400, "bad host"));
+    }
+    if let Some(origin) = raw.headers.get("origin") {
+        let own = format!("http://127.0.0.1:{}", ctx.port);
+        let own_v6 = format!("http://[::1]:{}", ctx.port);
+        if origin != &own && origin != &own_v6 {
+            return Route::Http(text(403, "bad origin"));
+        }
+    }
+    if raw
+        .headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
+    {
+        return Route::Http(text(403, "cross-site"));
+    }
+    let Some((plugin_id, tail)) = capability_path(&raw.path, ctx) else {
+        return Route::Http(text(404, "not found"));
+    };
+    match (raw.method.as_str(), tail) {
+        ("GET", "events") => {
+            if ctx.sse_streams.load(Ordering::SeqCst) >= MAX_SSE_STREAMS {
+                return Route::Http(too_many());
+            }
+            if sse_count_for(plugin_id) >= MAX_SSE_PER_PLUGIN {
+                return Route::Http(too_many());
+            }
+            Route::Sse {
+                plugin_id: plugin_id.to_string(),
+            }
+        }
+        ("POST", "rpc") => Route::Http(rpc_response(plugin_id, raw)),
+        ("POST", "action") => Route::Http(action_response(plugin_id, raw)),
+        ("GET", "__eb_bridge.js") => Route::Http(bytes(
+            200,
+            "text/javascript; charset=utf-8",
+            BRIDGE_JS.as_bytes().to_vec(),
+            vec![],
+        )),
+        ("GET", _) => Route::Http(static_response(plugin_id, tail)),
+        _ => Route::Http(text(405, "method not allowed")),
+    }
+}
+
+fn sse_count_for(plugin_id: &str) -> usize {
+    let guard = match bus_map().lock() {
+        Ok(guard) => guard,
+        Err(_) => return MAX_SSE_PER_PLUGIN,
+    };
+    guard
+        .as_ref()
+        .and_then(|buses| buses.get(plugin_id))
+        .map(|bus| bus.subs.len())
+        .unwrap_or(0)
+}
+
+fn rpc_response(plugin_id: &str, raw: &RawRequest) -> Response {
+    let content_type = raw
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    if !content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+    {
+        return text(415, "expected application/json");
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&raw.body) else {
+        return text(400, "bad json");
+    };
+    let cmd = value.get("cmd").and_then(Value::as_str).unwrap_or("");
+    if cmd.is_empty() {
+        return text(400, "missing cmd");
+    }
+    let args = value.get("args").cloned().unwrap_or(json!({}));
+    // Blocks this connection thread only; the GTK main loop is untouched.
+    match eb_plugin_ext_loader::invoke(plugin_id, cmd, args) {
+        Ok(result) => bytes(
+            200,
+            "application/json",
+            json!({ "result": result }).to_string().into_bytes(),
+            vec![],
+        ),
+        Err(failure) => bytes(
+            200,
+            "application/json",
+            json!({ "error": { "code": failure.code, "message": failure.message } })
+                .to_string()
+                .into_bytes(),
+            vec![],
+        ),
+    }
+}
+
+fn action_response(plugin_id: &str, raw: &RawRequest) -> Response {
+    let Ok(value) = serde_json::from_slice::<Value>(&raw.body) else {
+        return text(400, "bad json");
+    };
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "draft_chat_prompt" => {
+            if let Some(prompt) = value.get("prompt").and_then(Value::as_str) {
+                queue_draft(prompt);
+            }
+            text(204, "")
+        }
+        _ => {
+            let handler = ACTION_HANDLER
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(handler) = handler {
+                handler(plugin_id, kind, &value);
+                text(204, "")
+            } else {
+                text(400, "unknown action")
+            }
+        }
+    }
+}
+
+/// Serve one file from the plugin's canonical `web_dir`. `..` segments,
+/// absolute paths, and symlinks resolving outside the root all end at 404 —
+/// a Vite SPA's unknown client route falls back to `entry_html` instead.
+fn static_response(plugin_id: &str, tail: &str) -> Response {
+    let Some((root, entry)) = resolve_web_root(plugin_id) else {
+        return text(404, "not found");
+    };
+    let decoded = percent_decode(tail);
+    if decoded.contains("..") || decoded.starts_with('/') || decoded.contains('\\') {
+        return text(403, "forbidden");
+    }
+    let candidate = root.join(&decoded);
+    // A directory (or the bare entry URL) resolves to the entry document.
+    let file = if candidate.is_dir() {
+        candidate.join("index.html")
+    } else {
+        candidate
+    };
+    if file.is_file() {
+        // Prove the canonical path still lives under the canonical root —
+        // a symlink inside web_dir must not serve host files.
+        match file.canonicalize() {
+            Ok(canon) if canon.starts_with(&root) && canon.is_file() => {
+                return match File::open(&file) {
+                    Ok(mut handle) => {
+                        let mut body = Vec::new();
+                        if handle.read_to_end(&mut body).is_err() {
+                            return text(500, "read failed");
+                        }
+                        bytes(
+                            200,
+                            content_type(&file),
+                            body,
+                            vec![(
+                                "X-Content-Type-Options".to_string(),
+                                "nosniff".to_string(),
+                            )],
+                        )
+                    }
+                    Err(_) => text(404, "not found"),
+                };
+            }
+            // The file exists but its canonical target escapes web_dir.
+            Ok(_) => return text(403, "forbidden"),
+            Err(_) => return text(404, "not found"),
+        }
+    }
+    // SPA fallback: extensionless or .html misses render the entry document.
+    let looks_like_page = decoded.is_empty()
+        || decoded.ends_with('/')
+        || !decoded.rsplit('.').next().is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "js" | "mjs" | "css" | "map" | "json" | "png" | "jpg" | "jpeg" | "gif"
+                    | "svg" | "webp" | "ico" | "woff" | "woff2" | "ttf" | "otf" | "wasm"
+                    | "mp4" | "webm" | "mp3" | "wav" | "pdf" | "txt" | "xml"
+            )
+        });
+    if looks_like_page {
+        spa_fallback(&root, &entry)
+    } else {
+        text(404, "not found")
+    }
+}
+
+fn spa_fallback(root: &Path, entry: &str) -> Response {
+    let file = root.join(entry);
+    match File::open(&file) {
+        Ok(mut handle) => {
+            let mut body = Vec::new();
+            if handle.read_to_end(&mut body).is_err() {
+                return text(500, "read failed");
+            }
+            bytes(
+                200,
+                "text/html; charset=utf-8",
+                body,
+                vec![(
+                    "X-Content-Type-Options".to_string(),
+                    "nosniff".to_string(),
+                )],
+            )
+        }
+        Err(_) => text(404, "not found"),
+    }
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("wasm") => "application/wasm",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// One SSE connection: register, write the handshake, then pump bus frames
+/// with a heartbeat until the peer goes away.
+fn serve_sse(mut stream: TcpStream, ctx: &Ctx, plugin_id: &str) -> std::io::Result<()> {
+    let (tx, rx) = channel::<String>();
+    let sub_id = NEXT_SUB_ID.fetch_add(1, Ordering::SeqCst) as u64;
+    // Check-and-register under one lock: the per-plugin cap cannot be raced.
+    {
+        let mut guard = bus_map().lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "bus poisoned")
+        })?;
+        let buses = guard.get_or_insert_with(HashMap::new);
+        let bus = buses.entry(plugin_id.to_string()).or_default();
+        if bus.subs.len() >= MAX_SSE_PER_PLUGIN {
+            let _ = write_response(&mut stream, too_many());
+            return Ok(());
+        }
+        bus.subs.push(SseSub {
+            id: sub_id,
+            tx: tx.clone(),
+        });
+    }
+    ctx.sse_streams.fetch_add(1, Ordering::SeqCst);
+    struct SseGuard<'a> {
+        ctx: &'a Ctx,
+        plugin_id: String,
+        sub_id: u64,
+    }
+    impl Drop for SseGuard<'_> {
+        fn drop(&mut self) {
+            self.ctx.sse_streams.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(mut guard) = bus_map().lock() {
+                if let Some(buses) = guard.as_mut() {
+                    if let Some(bus) = buses.get_mut(&self.plugin_id) {
+                        bus.subs.retain(|sub| sub.id != self.sub_id);
+                    }
+                }
+            }
+        }
+    }
+    let _guard = SseGuard {
+        ctx,
+        plugin_id: plugin_id.to_string(),
+        sub_id,
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(None)?;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n: ok\n\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+    loop {
+        match rx.recv_timeout(SSE_HEARTBEAT) {
+            Ok(frame) => {
+                if stream.write_all(frame.as_bytes()).and_then(|()| stream.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").and_then(|()| stream.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn text(status: u16, body: &str) -> Response {
+    bytes(
+        status,
+        if status == 204 { "" } else { "text/plain; charset=utf-8" },
+        body.as_bytes().to_vec(),
+        vec![],
+    )
+}
+
+fn bytes(status: u16, content_type: &str, body: Vec<u8>, mut headers: Vec<(String, String)>) -> Response {
+    if !content_type.is_empty() {
+        headers.insert(0, ("Content-Type".to_string(), content_type.to_string()));
+    }
+    headers.push(("Cache-Control".to_string(), "no-store".to_string()));
+    headers.push((
+        "X-Content-Type-Options".to_string(),
+        "nosniff".to_string(),
+    ));
+    Response {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn too_many() -> Response {
+    let mut response = text(503, "too many connections");
+    response
+        .headers
+        .push(("Retry-After".to_string(), "1".to_string()));
+    response
+}
+
+fn write_response(stream: &mut TcpStream, response: Response) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+        response.status,
+        reason(response.status)
+    );
+    for (name, value) in &response.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if response.status != 204 {
+        head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if response.status != 204 {
+        stream.write_all(&response.body)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_16(value: &str) -> Option<[u8; 16]> {
+    if value.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for index in 0..16 {
+        out[index] = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn same_bytes(left: &[u8; 16], right: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for index in 0..16 {
+        diff |= left[index] ^ right[index];
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("eb-plugin-web-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    struct Http {
+        status: u16,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn exchange(port: u16, request: &str) -> Http {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let sep = buf
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response headers");
+        let head = std::str::from_utf8(&buf[..sep]).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        Http {
+            status,
+            headers,
+            body: buf[sep + 4..].to_vec(),
+        }
+    }
+
+    fn get(port: u16, path: &str, extra_headers: &str) -> Http {
+        exchange(
+            port,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra_headers}\r\n"
+            ),
+        )
+    }
+
+    /// A server plus one fake plugin root registered through the test-only
+    /// override the server consults before the ext-loader registry.
+    fn server_with_plugin(label: &str) -> (PluginServer, PathBuf, String) {
+        let dir = temp_dir(label);
+        write_file(&dir, "index.html", b"<html><body>SPA</body></html>");
+        write_file(&dir, "assets/app.js", b"console.log(1)");
+        write_file(&dir, "assets/app.css", b"body{}");
+        let server = start().unwrap();
+        register_root_override(
+            "fixture",
+            dir.canonicalize().unwrap(),
+            "index.html",
+        );
+        let token_hex = server.token_hex.clone();
+        (server, dir, token_hex)
+    }
+
+    /// Tests share the "fixture" root override and temp dirs; serialize them.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn spa_subresources_all_carry_the_token() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("spa");
+        let base = format!("/t/{token}/plugins/fixture");
+        for tail in ["", "/", "/index.html", "/assets/app.js", "/assets/app.css"] {
+            let path = if tail.is_empty() { base.clone() } else { format!("{base}{tail}") };
+            let res = get(server.port(), &path, "");
+            assert_eq!(res.status, 200, "{path}");
+        }
+        // SPA fallback: an unknown client route still renders index.html.
+        let res = get(server.port(), &format!("{base}/runs/42"), "");
+        assert_eq!(res.status, 200);
+        assert!(String::from_utf8_lossy(&res.body).contains("SPA"));
+        // Missing real assets are 404, not the SPA shell.
+        let res = get(server.port(), &format!("{base}/assets/missing.png"), "");
+        assert_eq!(res.status, 404);
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn wrong_token_bad_host_and_cross_origin_are_rejected() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("auth");
+        let base = format!("/t/{token}/plugins/fixture/index.html");
+        let bad = get(server.port(), &base.replacen(&token, &"0".repeat(32), 1), "");
+        assert_eq!(bad.status, 404);
+        let no_token = get(server.port(), "/t//plugins/fixture/index.html", "");
+        assert_eq!(no_token.status, 404);
+        let bad_host = exchange(
+            server.port(),
+            &format!("GET {base} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", server.port()),
+        );
+        assert_eq!(bad_host.status, 400);
+        let cross = get(server.port(), &base, "Origin: http://evil.example\r\n");
+        assert_eq!(cross.status, 403);
+        let fetch = get(
+            server.port(),
+            &base,
+            "Sec-Fetch-Site: cross-site\r\n",
+        );
+        assert_eq!(fetch.status, 403);
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn symlink_escape_and_dotdot_stay_inside_the_root() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, dir, token) = server_with_plugin("escape");
+        let outside = temp_dir("outside");
+        write_file(&outside, "secret.txt", b"host-secret");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+        }
+        let base = format!("/t/{token}/plugins/fixture");
+        let dotdot = get(server.port(), &format!("{base}/../secret.txt"), "");
+        assert_eq!(dotdot.status, 403);
+        // A normalized client would send %2e%2e; the decoded check catches it.
+        let encoded = get(server.port(), &format!("{base}/%2e%2e/secret.txt"), "");
+        assert_eq!(encoded.status, 403);
+        #[cfg(unix)]
+        {
+            let link = get(server.port(), &format!("{base}/link.txt"), "");
+            assert_eq!(link.status, 403);
+            assert_ne!(link.body, b"host-secret");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn bridge_js_is_served_and_events_stream_frames() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("sse");
+        let base = format!("/t/{token}/plugins/fixture");
+        let bridge = get(server.port(), &format!("{base}/__eb_bridge.js"), "");
+        assert_eq!(bridge.status, 200);
+        let js = String::from_utf8(bridge.body).unwrap();
+        assert!(js.contains("__EVOBUDDY_BRIDGE__"));
+        assert!(js.contains("EventSource"));
+        assert!(js.contains("./rpc"));
+
+        // SSE: open the stream on a thread, emit a frame, read it back.
+        let port = server.port();
+        let events_path = format!("{base}/events");
+        let (tx, rx) = channel::<Vec<u8>>();
+        thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = format!(
+                "GET {events_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut collected = Vec::new();
+            // Read until the emitted frame arrives (headers + : ok + frame).
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        collected.extend_from_slice(&buf[..n]);
+                        if collected.windows(11).any(|w| w == b"fixture.ping") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(collected);
+        });
+        // Give the stream a moment to register, then emit.
+        thread::sleep(Duration::from_millis(200));
+        emit("fixture", "fixture.ping", json!({ "n": 1 }));
+        let data = rx
+            .recv_timeout(Duration::from_secs(6))
+            .expect("sse stream timed out");
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.contains("text/event-stream"));
+        assert!(text.contains("event: fixture.ping"));
+        assert!(text.contains("\"n\":1"));
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+}

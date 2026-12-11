@@ -48,6 +48,7 @@ mod markdown;
 mod model;
 mod models;
 mod plugin_panel;
+mod plugin_web_server;
 mod preview_host;
 mod process_supervisor;
 #[cfg(target_os = "linux")]
@@ -151,6 +152,7 @@ fn main() {
         bridge::stop();
     });
     preview_server::ensure();
+    plugin_web_server::ensure();
     application.run();
     bridge::stop();
 }
