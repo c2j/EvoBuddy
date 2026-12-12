@@ -186,6 +186,9 @@ impl PluginRuntime {
                 program: backend.command.clone(),
                 args: backend.args.clone(),
                 env: Vec::new(),
+                // The manifest's `backend.command` is plugin-root relative, so
+                // the child must run there too rather than in the host's cwd.
+                cwd: Some(self.discovered.root.clone()),
                 kill_on_host_exit: true,
             },
         )?;

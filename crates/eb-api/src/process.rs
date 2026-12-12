@@ -24,6 +24,9 @@ pub struct SidecarSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Working directory for the child. `None` inherits the host's cwd, which
+    /// is unpredictable for a plugin — pass the plugin root instead.
+    pub cwd: Option<PathBuf>,
     /// Kill the whole process group / job object when the host exits or
     /// crashes, not just the direct child.
     pub kill_on_host_exit: bool,

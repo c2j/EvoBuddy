@@ -100,6 +100,9 @@ impl HostSupervisor {
                 Stdio::null()
             })
             .stderr(Stdio::piped());
+        if let Some(dir) = &spec.cwd {
+            command.current_dir(dir);
+        }
         prepare_spawn(&mut command, spec.kill_on_host_exit);
         let mut child = command
             .spawn()
@@ -407,8 +410,28 @@ mod tests {
             program: PathBuf::from(program),
             args,
             env: Vec::new(),
+            cwd: None,
             kill_on_host_exit: true,
         }
+    }
+
+    #[test]
+    fn spawn_channel_runs_in_the_requested_cwd() {
+        use std::io::Read;
+        let supervisor = HostSupervisor::new();
+        let dir = std::env::temp_dir().join(format!("eb-supervisor-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut wanted = spec("/bin/sh", vec!["-c".into(), "pwd".into()]);
+        wanted.cwd = Some(dir.clone());
+        let child = supervisor.spawn_channel("cwd-test", wanted).unwrap();
+        let mut printed = String::new();
+        child.stdout.unwrap().read_to_string(&mut printed).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(printed.trim()).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+        let _ = supervisor.stop_managed(child.pid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
