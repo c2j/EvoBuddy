@@ -662,9 +662,69 @@ fn route(ctx: &Ctx, raw: &RawRequest) -> Route {
             BRIDGE_JS.as_bytes().to_vec(),
             vec![],
         )),
-        ("GET", _) => Route::Http(static_response(plugin_id, tail)),
+        ("GET", _) => {
+            let mut response = static_response(plugin_id, tail);
+            if is_html(&response) {
+                attach_bridge(&mut response, &encode_hex(&ctx.token), plugin_id);
+            }
+            Route::Http(response)
+        }
         _ => Route::Http(text(405, "method not allowed")),
     }
+}
+
+/// Only documents are rewritten; a stylesheet or script body must stay verbatim.
+fn is_html(response: &Response) -> bool {
+    response.status == 200
+        && response.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type") && value.starts_with("text/html")
+        })
+}
+
+/// The host owns the bridge, so every document it serves gets the tag whether
+/// or not the plugin author remembered it. A page that already references the
+/// bridge is left untouched. The `src` is absolute because `./__eb_bridge.js`
+/// resolves against the plugin root only, which a nested SPA route is not.
+fn attach_bridge(response: &mut Response, token_hex: &str, plugin_id: &str) {
+    const MARKER: &[u8] = b"__eb_bridge.js";
+    if response
+        .body
+        .windows(MARKER.len())
+        .any(|window| window.eq_ignore_ascii_case(MARKER))
+    {
+        return;
+    }
+    let tag = format!("<script src=\"/t/{token_hex}/plugins/{plugin_id}/__eb_bridge.js\"></script>");
+    let at = bridge_insertion_point(&response.body);
+    response.body.splice(at..at, tag.as_bytes().iter().copied());
+}
+
+/// Just past the `<head>` start tag, else past `<html>`, else the very front,
+/// so the bridge is defined before a plugin's own classic scripts evaluate.
+fn bridge_insertion_point(html: &[u8]) -> usize {
+    let scan = &html[..html.len().min(64 * 1024)];
+    let lowered = scan.to_ascii_lowercase();
+    for name in [b"<head".as_slice(), b"<html".as_slice()] {
+        let mut from = 0usize;
+        while let Some(offset) = lowered[from..]
+            .windows(name.len())
+            .position(|window| window == name)
+        {
+            let at = from + offset;
+            from = at + name.len();
+            // `<head` must not match `<header`.
+            if !matches!(
+                lowered.get(at + name.len()).copied(),
+                Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
+            ) {
+                continue;
+            }
+            if let Some(gt) = scan[at..].iter().position(|&byte| byte == b'>') {
+                return at + gt + 1;
+            }
+        }
+    }
+    0
 }
 
 fn sse_count_for(plugin_id: &str) -> usize {
@@ -1185,6 +1245,48 @@ mod tests {
         let res = get(server.port(), &format!("{base}/assets/missing.png"), "");
         assert_eq!(res.status, 404);
         let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn every_served_document_carries_the_bridge() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("bridge");
+        let base = format!("/t/{token}/plugins/fixture");
+        let tag = format!("<script src=\"/t/{token}/plugins/fixture/__eb_bridge.js\"></script>");
+        for path in [format!("{base}/index.html"), format!("{base}/runs/42")] {
+            let res = get(server.port(), &path, "");
+            assert_eq!(res.status, 200, "{path}");
+            assert!(res.body.windows(tag.len()).any(|w| w == tag.as_bytes()), "{path}");
+        }
+        // Scripts and stylesheets stay byte-for-byte verbatim.
+        let js = get(server.port(), &format!("{base}/__eb_bridge.js"), "");
+        assert_eq!(js.body, BRIDGE_JS.as_bytes());
+        let asset = get(server.port(), &format!("{base}/assets/app.js"), "");
+        assert_eq!(asset.body, b"console.log(1)");
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn bridge_lands_after_the_head_tag_not_a_header_element() {
+        let head = b"<!doctype html><HEAD lang=x><body>";
+        let mut response = bytes(200, "text/html; charset=utf-8", head.to_vec(), vec![]);
+        attach_bridge(&mut response, "ab", "p");
+        assert_eq!(
+            String::from_utf8(response.body).unwrap(),
+            "<!doctype html><HEAD lang=x><script src=\"/t/ab/plugins/p/__eb_bridge.js\"></script><body>"
+        );
+        // A <header> element is not a head tag, so this falls through to <html>.
+        let only = b"<html><header>hi</header></html>".to_vec();
+        assert_eq!(bridge_insertion_point(&only), 6);
+        // A document that loads the bridge itself is left alone.
+        let mut own = bytes(
+            200,
+            "text/html; charset=utf-8",
+            b"<html><head><script src=\"./__eb_bridge.js\"></script></head></html>".to_vec(),
+            vec![],
+        );
+        attach_bridge(&mut own, "ab", "p");
+        assert_eq!(own.body, b"<html><head><script src=\"./__eb_bridge.js\"></script></head></html>");
     }
 
     #[test]
