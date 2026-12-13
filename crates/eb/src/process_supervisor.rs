@@ -12,7 +12,7 @@
 //! away hands the host's own plugin a SIGKILL seconds after a clean handshake.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -27,7 +27,8 @@ struct Entry {
     child: Mutex<Child>,
     kill_on_exit: bool,
     /// Process-group id (Unix) or job handle (Windows) used for cascade kills.
-    group: Option<u64>,
+    /// Taken out exactly once, so a handle is never closed twice.
+    group: Mutex<Option<u64>>,
     /// Which thread actually forked this child. See the module doc.
     spawned_on: std::thread::ThreadId,
 }
@@ -88,18 +89,13 @@ impl HostSupervisor {
     /// with `kill_on_exit` are also covered by their process group / job
     /// object if the host dies without running this.
     pub fn shutdown(&self) {
-        let entries: Vec<(ManagedPid, bool, Option<u64>)> = {
+        let pids: Vec<ManagedPid> = {
             let inner = self.inner.lock().unwrap();
-            inner
-                .children
-                .iter()
-                .map(|(pid, entry)| (*pid, entry.kill_on_exit, entry.group))
-                .collect()
+            inner.children.keys().copied().collect()
         };
-        for (pid, kill_on_exit, group) in entries {
-            if kill_on_exit {
-                cascade_kill(group);
-            }
+        for pid in pids {
+            // `stop_managed` owns the cascade kill and takes the group with it,
+            // so a job handle is closed exactly once.
             let _ = self.stop_managed(pid);
         }
     }
@@ -138,7 +134,7 @@ impl HostSupervisor {
                     name: spawned.name,
                     child: Mutex::new(spawned.child),
                     kill_on_exit: spawned.kill_on_exit,
-                    group: spawned.group,
+                    group: Mutex::new(spawned.group),
                     spawned_on: spawned.spawned_on,
                 },
             );
@@ -163,12 +159,16 @@ impl ProcessSupervisor for HostSupervisor {
     }
 
     fn stop_managed(&self, pid: ManagedPid) -> Result<(), String> {
-        let entry = {
+        let (group, kill_on_exit) = {
             let inner = self.inner.lock().unwrap();
-            inner.children.get(&pid).map(|entry| (entry.group, entry.kill_on_exit))
-        };
-        let Some((group, kill_on_exit)) = entry else {
-            return Err(format!("no managed process {pid:?}"));
+            let Some(entry) = inner.children.get(&pid) else {
+                return Err(format!("no managed process {pid:?}"));
+            };
+            // Take, never copy: a Windows job handle closed twice can hit an
+            // unrelated object once the value is recycled, and a group that was
+            // already used must not outlive its process.
+            let mut group = entry.group.lock().unwrap();
+            (group.take(), entry.kill_on_exit)
         };
         if kill_on_exit {
             cascade_kill(group);
@@ -188,21 +188,32 @@ impl ProcessSupervisor for HostSupervisor {
 
     fn list_managed(&self, plugin_id: &str) -> Vec<ManagedProcessInfo> {
         let inner = self.inner.lock().unwrap();
-        inner
-            .children
-            .iter()
-            .filter(|(_, entry)| entry.plugin_id == plugin_id)
-            .map(|(pid, entry)| ManagedProcessInfo {
+        let mut rows = Vec::new();
+        for (pid, entry) in inner.children.iter() {
+            if entry.plugin_id != plugin_id {
+                continue;
+            }
+            // `try_wait` reaps a finished child, which hands its pid back to the
+            // kernel. Drop the recorded group on that same lock so no later
+            // cascade can signal a recycled id.
+            let exited = entry
+                .child
+                .lock()
+                .map(|mut child| child.try_wait().ok().flatten().is_some())
+                .unwrap_or(true);
+            if exited {
+                if let Ok(mut group) = entry.group.lock() {
+                    *group = None;
+                }
+            }
+            rows.push(ManagedProcessInfo {
                 pid: *pid,
                 plugin_id: entry.plugin_id.clone(),
                 name: entry.name.clone(),
-                running: entry
-                    .child
-                    .lock()
-                    .map(|mut child| child.try_wait().ok().flatten().is_none())
-                    .unwrap_or(false),
-            })
-            .collect()
+                running: !exited,
+            });
+        }
+        rows
     }
 }
 
@@ -416,15 +427,37 @@ fn spawn_stderr_drain(plugin_id: &str, name: &str, stderr: ChildStderr) {
                     .open(path)
                     .ok()
             });
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(file) = file.as_mut() {
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
-                }
-            }
+            drain_stderr(stderr, &mut file);
         })
         .expect("spawn stderr drain");
+}
+
+/// Drains by *bytes*, never by `lines()`. A decoded line is a `String`, so
+/// `lines()` errors on the first non-UTF-8 byte — and an error ends the
+/// iteration, closes the pipe, and leaves the child blocked on a full 64 KiB
+/// stderr buffer forever. That is the deadlock this module exists to prevent,
+/// so undecodable bytes are logged lossily and the drain keeps going.
+fn drain_stderr<R: Read>(stderr: R, file: &mut Option<std::fs::File>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            // Any real read error means the pipe is finished; the child is gone
+            // or stderr was closed. Nothing decoded, so nothing can fail here.
+            Err(_) => break,
+        }
+        if let Some(file) = file.as_mut() {
+            let text = String::from_utf8_lossy(&buf);
+            let _ = file.write_all(text.as_bytes());
+            if !text.ends_with('\n') {
+                let _ = file.write_all(b"\n");
+            }
+            let _ = file.flush();
+        }
+    }
 }
 
 fn log_path(plugin_id: &str, name: &str) -> Option<PathBuf> {
@@ -660,12 +693,13 @@ mod tests {
         };
         supervisor.stop_managed(pid).unwrap();
         let _ = std::fs::remove_file(&marker);
-        // Both the direct child and the grandchild must be gone: signal 0
-        // fails with ESRCH once the pid is fully reaped.
+        // Both the direct child and the grandchild must be dead. The whole
+        // group is SIGKILLed together, so the shell is never around to reap
+        // its own child, and signal 0 keeps succeeding while the kernel holds
+        // that zombie; only its exit state proves the kill landed.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let alive = unsafe { libc::kill(grandchild, 0) } == 0;
-            if !alive {
+            if !grandchild_running(grandchild) {
                 break;
             }
             assert!(Instant::now() < deadline, "grandchild survived the group kill");
@@ -692,6 +726,131 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "stop took too long — the child may have been pipe-blocked"
         );
+    }
+
+    /// Whether a pid is still executing. Signal 0 fails once the pid is fully
+    /// gone, but a killed process that nobody has reaped yet still answers
+    /// signal 0, so `Z` in its task state counts as dead. Containers whose PID
+    /// 1 is not an init (the kit build image runs `sleep`) never reap orphans,
+    /// and a group-killed descendant stays a zombie there indefinitely.
+    fn grandchild_running(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                if let Some(line) = status.lines().find(|line| line.starts_with("State:")) {
+                    return !line.contains('Z');
+                }
+            }
+        }
+        true
+    }
+
+    fn recorded_group(supervisor: &HostSupervisor, pid: ManagedPid) -> Option<u64> {
+        supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .and_then(|entry| *entry.group.lock().unwrap())
+    }
+
+    /// On Windows the group is a job handle, and `CloseHandle` on a value that
+    /// has already been closed can hit whatever object recycles that value. So
+    /// a group is handed over once, by whoever cascade-kills it.
+    #[test]
+    fn the_first_stop_consumes_the_group() {
+        let supervisor = HostSupervisor::new();
+        let pid = supervisor
+            .spawn_managed("test", spec("/bin/sleep", vec!["30".into()]))
+            .unwrap();
+        let child_pid = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .and_then(|entry| entry.child.lock().ok().map(|child| child.id()))
+            .expect("registered");
+        assert_eq!(
+            recorded_group(&supervisor, pid),
+            Some(child_pid as u64),
+            "the group is the child's own id on Unix"
+        );
+        supervisor.stop_managed(pid).unwrap();
+        assert_eq!(recorded_group(&supervisor, pid), None, "consumed");
+        assert!(
+            supervisor.stop_managed(pid).is_err(),
+            "a stopped child must not be killable a second time"
+        );
+    }
+
+    /// `try_wait` inside `list_managed` reaps, which returns the pid to the
+    /// kernel. The recorded group has to go in the same critical section, or a
+    /// later `killpg` could signal an unrelated recycled process group.
+    #[test]
+    fn observing_an_exit_clears_its_group() {
+        let supervisor = HostSupervisor::new();
+        let pid = supervisor
+            .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), "exit 0".into()]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let rows = supervisor.list_managed("test");
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].running, "the child exited");
+        assert_eq!(
+            recorded_group(&supervisor, pid),
+            None,
+            "a reaped child must not leave a pgid behind"
+        );
+        let _ = supervisor.stop_managed(pid);
+    }
+
+    /// A single undecodable line must not end the drain: the thread owns the
+    /// only reader of the child's stderr, so quitting mid-stream lets the pipe
+    /// fill and blocks the child forever — the deadlock this module exists to
+    /// prevent, and the reason the drain reads bytes instead of `lines()`.
+    #[test]
+    fn undecodable_stderr_bytes_keep_draining() {
+        let mut source: Vec<u8> = Vec::new();
+        source.extend_from_slice(&[0xff, 0xfe, 0x80, b'\n']);
+        source.extend_from_slice(b"after the garbage\n");
+        source.extend_from_slice(&[0xc3, 0x28, b'x']);
+        let dir = std::env::temp_dir().join(format!(
+            "eb-stderr-lossy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugin-binary.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut file = Some(file);
+        drain_stderr(std::io::Cursor::new(source), &mut file);
+        drop(file);
+        let logged = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            logged.contains("after the garbage"),
+            "the drain stopped at the first undecodable byte: {logged:?}"
+        );
+        assert!(
+            logged.chars().any(|c| c == '\u{fffd}'),
+            "the garbage should still reach the log, lossily: {logged:?}"
+        );
+        assert!(
+            logged.contains('x'),
+            "the trailing partial line must be flushed too: {logged:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
