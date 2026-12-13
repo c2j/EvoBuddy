@@ -216,7 +216,8 @@ EVOBUDDY_PLUGIN_DIRS=<插件根> EB_PLUGIN_FLOW=<截图目录> cargo run
 `workbench:<id>`。每一步打印 loader 的登记、侧边栏行的可见性、页面上的提示，以及 **`ps` 看到的宿主子
 进程**，并把窗口拍进 `<截图目录>/<步骤>.png`。子进程是否回收以 `ps` 为准，而不是以
 loader 自己的记账为准。第九步额外打印 `host_expected=`（Linux 上是否本该有 XEmbed 宿主）与
-`helper_children=`（helper 进程是否在跑）。加 `EB_ASSERT=1` 时，工作台路由没变就是退出码 1。
+`helper_children=`（helper 进程是否在跑）；一个插件都没登记时打印 `plugin_absent=true` 并跳过断言，
+所以干净安装那条腿也能跑。加 `EB_ASSERT=1` 时，登记了插件却没能切到工作台路由就是退出码 1。
 **别用这些 PNG 判断页面有没有渲染**：它们是宿主侧的 GTK 快照，拍不到外来的 XEmbed 子窗口；
 要像素证据得抓 X11 根窗口（`import -window root`）。
 

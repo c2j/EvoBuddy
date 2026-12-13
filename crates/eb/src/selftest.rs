@@ -2078,6 +2078,11 @@ fn observe_workbench(views: &Views) -> String {
         .filter(|line| line.contains("eb-preview-helper"))
         .count();
     let host = workbench_host_expected();
+    if eb_plugin_ext_loader::list().is_empty() {
+        // A host with no plugin registered has nothing to open. That is the clean
+        // install leg, not a broken workbench route, so report and move on.
+        return format!("route={shown} want=<none> plugin_absent=true host_expected={host} helper_children={helpers}");
+    }
     match plugin_nav_button(views) {
         Some((_, id)) => {
             let want = format!("workbench:{id}");
@@ -2088,6 +2093,7 @@ fn observe_workbench(views: &Views) -> String {
             format!("route={shown} want={want} host_expected={host} helper_children={helpers}")
         }
         None => {
+            // Registered, enabled, no row: the sidebar and the loader disagree.
             eprintln!("plugin: ASSERT no enabled plugin row to open the workbench from");
             PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
             format!("route={shown} want=<none> host_expected={host} helper_children={helpers}")

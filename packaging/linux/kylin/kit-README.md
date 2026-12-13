@@ -118,7 +118,8 @@ tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz && cd evobuddy-0.7.39 && ./run
   `EB_PLUGIN_FLOW` 九步全部产出截图（`kylin/`），AppImage 版在 `kylin-appimage/`，
   十张（含欢迎页）**逐字节相同**——日志里那句 `identical: the AppImage behaves exactly like the tree` 就是它。
   末两步是：`8-rescan-back` 重扫回登记，`9-workbench` 点开插件自己的工作台行并断言 stack 子页是
-  `workbench:hello-workbench`（`EB_ASSERT=1`，两版都打印 `plugin: assertions passed (9 steps)`）。
+  `workbench:hello-workbench`（`EB_ASSERT=1`，两版都打印 `plugin: assertions passed (9 steps)`）；
+  把插件目录挪走再跑同一条流程，末步会变成 `plugin_absent=true` 且**不判失败**——那是干净安装的形状。
   原始输出在 `evidence/kylin-desktop-xvfb-9step.log`。
 - **麒麟桌面里的 XEmbed 像素**：`evidence/kylin-x11-frame-workbench.png` 是同一轮流程停在第九步时用
   `import -window root` 拍的 X11 根窗口（`evidence/kylin-x11-capture-flow.log` 是那一轮的流程日志）。
