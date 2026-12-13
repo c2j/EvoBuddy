@@ -5,12 +5,17 @@
 //! deadlock on a full pipe buffer. `kill_on_host_exit` children get their own
 //! process group (Unix) or job object (Windows) so stopping the host reaps
 //! the whole tree, not just the direct child.
+//!
+//! All `clone()` calls happen on one thread that never exits, because
+//! `PR_SET_PDEATHSIG` is armed against the *thread* that spawned the child,
+//! not against the process: a spawn from a helper thread that returns right
+//! away hands the host's own plugin a SIGKILL seconds after a clean handshake.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use eb_api::process::{
     ManagedChild, ManagedPid, ManagedProcessInfo, ProcessSupervisor, SidecarSpec,
@@ -23,6 +28,8 @@ struct Entry {
     kill_on_exit: bool,
     /// Process-group id (Unix) or job handle (Windows) used for cascade kills.
     group: Option<u64>,
+    /// Which thread actually forked this child. See the module doc.
+    spawned_on: std::thread::ThreadId,
 }
 
 pub struct HostSupervisor {
@@ -32,6 +39,24 @@ pub struct HostSupervisor {
 struct Inner {
     next: u64,
     children: HashMap<ManagedPid, Entry>,
+}
+
+/// A spawn request handed to the dedicated spawner thread.
+struct SpawnJob {
+    plugin_id: String,
+    spec: SidecarSpec,
+    keep_stdio: bool,
+    reply: mpsc::Sender<Result<Spawned, String>>,
+}
+
+struct Spawned {
+    child: Child,
+    name: String,
+    kill_on_exit: bool,
+    group: Option<u64>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    spawned_on: std::thread::ThreadId,
 }
 
 /// The one supervisor the host created, for shutdown paths that cannot
@@ -53,6 +78,8 @@ impl HostSupervisor {
                 children: HashMap::new(),
             }),
         });
+        // Started on first use so the thread outlives every supervisor.
+        let _ = spawner();
         let _ = ACTIVE.set(supervisor.clone());
         supervisor
     }
@@ -77,42 +104,29 @@ impl HostSupervisor {
         }
     }
 
-    /// Shared spawn. Returns the managed id plus the protocol pipes when
-    /// `keep_stdio` is set; `stderr` is always taken and drained here.
+    /// Forks on the calling thread, so every caller hands its job to
+    /// [`spawner_loop`] instead: see the module doc for why the identity of the
+    /// forking thread is load-bearing.
     fn spawn(
         &self,
         plugin_id: &str,
         spec: SidecarSpec,
         keep_stdio: bool,
-    ) -> Result<(ManagedPid, Option<std::process::ChildStdin>, Option<std::process::ChildStdout>), String> {
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .envs(spec.env.iter().map(|(key, value)| (key, value)))
-            .stdin(if keep_stdio {
-                Stdio::piped()
-            } else {
-                Stdio::null()
+    ) -> Result<(ManagedPid, Option<ChildStdin>, Option<ChildStdout>), String> {
+        let (reply, replies) = mpsc::channel();
+        spawner()
+            .send(SpawnJob {
+                plugin_id: plugin_id.to_string(),
+                spec,
+                keep_stdio,
+                reply,
             })
-            .stdout(if keep_stdio {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stderr(Stdio::piped());
-        if let Some(dir) = &spec.cwd {
-            command.current_dir(dir);
-        }
-        prepare_spawn(&mut command, spec.kill_on_host_exit);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("cannot spawn '{}': {error}", spec.program.display()))?;
-        let group = register_group(&child, spec.kill_on_host_exit);
-        if let Some(stderr) = child.stderr.take() {
-            spawn_stderr_drain(plugin_id, &spec.name, stderr);
-        }
-        let stdin = if keep_stdio { child.stdin.take() } else { None };
-        let stdout = if keep_stdio { child.stdout.take() } else { None };
+            .map_err(|_| "the process spawner thread is gone".to_string())?;
+        // No timeout here: a spawn that panics drops its reply sender, and
+        // `Disconnected` fails the call the same way.
+        let spawned = replies
+            .recv()
+            .map_err(|_| "the process spawner thread died mid-spawn")??;
         let pid = {
             let mut inner = self.inner.lock().unwrap();
             let id = ManagedPid(inner.next);
@@ -121,15 +135,16 @@ impl HostSupervisor {
                 id,
                 Entry {
                     plugin_id: plugin_id.to_string(),
-                    name: spec.name.clone(),
-                    child: Mutex::new(child),
-                    kill_on_exit: spec.kill_on_host_exit,
-                    group,
+                    name: spawned.name,
+                    child: Mutex::new(spawned.child),
+                    kill_on_exit: spawned.kill_on_exit,
+                    group: spawned.group,
+                    spawned_on: spawned.spawned_on,
                 },
             );
             id
         };
-        Ok((pid, stdin, stdout))
+        Ok((pid, spawned.stdin, spawned.stdout))
     }
 }
 
@@ -223,15 +238,30 @@ fn prepare_spawn(command: &mut Command, kill_on_exit: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let host_pid = std::process::id() as i32;
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 // New process group: the host can killpg the whole tree.
                 libc::setpgid(0, 0);
                 // Linux: die with the parent even on SIGKILL. macOS has no
                 // PR_SET_PDEATHSIG; there the Job-Object equivalent is the
                 // caller's responsibility (graceful shutdown still kills).
                 #[cfg(target_os = "linux")]
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    // A seccomp filter that drops prctl would otherwise remove
+                    // the guarantee in silence. stderr is already piped to the
+                    // plugin's log file, so that is where this belongs.
+                    warn_before_exec(
+                        b"evobuddy-host: PR_SET_PDEATHSIG failed, this child will not die with the host\n",
+                    );
+                }
+                // Window between fork and here: if the host process died in it,
+                // the death signal was never armed and we have been reparented.
+                // (A spawning *thread* exiting does not reparent, which is why
+                // the fix for that lives in `spawner_loop` instead.)
+                if libc::getppid() != host_pid {
+                    libc::_exit(127);
+                }
                 Ok(())
             });
         }
@@ -241,6 +271,91 @@ fn prepare_spawn(command: &mut Command, kill_on_exit: bool) {
         // Job objects are attached after spawn (see register_group); nothing
         // to prepare here.
     }
+}
+
+/// Only async-signal-safe calls belong in `pre_exec`; `write` to the inherited
+/// stderr is one, and the host is already draining that pipe into a log.
+#[cfg(target_os = "linux")]
+unsafe fn warn_before_exec(message: &[u8]) {
+    libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
+}
+
+/// Process-wide because the thread it owns must never exit while any child it
+/// forked is still alive.
+fn spawner() -> &'static mpsc::Sender<SpawnJob> {
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnJob>> = OnceLock::new();
+    SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnJob>();
+        // A leaked thread on purpose: it is the parent the plugins'
+        // `PR_SET_PDEATHSIG` points at, so it lives as long as the host.
+        std::thread::Builder::new()
+            .name("evobuddy-spawner".to_string())
+            .spawn(move || spawner_loop(&rx))
+            .expect("spawn the process spawner thread");
+        tx
+    })
+}
+
+/// The only thread that forks managed children, and it never returns. The
+/// plugin children are armed to die with the thread that created them, so that
+/// thread has to outlive all of them.
+fn spawner_loop(rx: &mpsc::Receiver<SpawnJob>) {
+    while let Ok(job) = rx.recv() {
+        let SpawnJob {
+            plugin_id,
+            spec,
+            keep_stdio,
+            reply,
+        } = job;
+        let outcome = spawn_here(&plugin_id, &spec, keep_stdio);
+        if let Err(refused) = reply.send(outcome) {
+            // The caller stopped listening; leave nothing running behind it.
+            if let Ok(mut spawned) = refused.0 {
+                let _ = spawned.child.kill();
+                let _ = spawned.child.wait();
+            }
+        }
+    }
+}
+
+fn spawn_here(plugin_id: &str, spec: &SidecarSpec, keep_stdio: bool) -> Result<Spawned, String> {
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .envs(spec.env.iter().map(|(key, value)| (key, value)))
+        .stdin(if keep_stdio {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if keep_stdio {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+    if let Some(dir) = &spec.cwd {
+        command.current_dir(dir);
+    }
+    prepare_spawn(&mut command, spec.kill_on_host_exit);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot spawn '{}': {error}", spec.program.display()))?;
+    let group = register_group(&child, spec.kill_on_host_exit);
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stderr_drain(plugin_id, &spec.name, stderr);
+    }
+    let stdin = if keep_stdio { child.stdin.take() } else { None };
+    let stdout = if keep_stdio { child.stdout.take() } else { None };
+    Ok(Spawned {
+        name: spec.name.clone(),
+        kill_on_exit: spec.kill_on_host_exit,
+        spawned_on: std::thread::current().id(),
+        child,
+        group,
+        stdin,
+        stdout,
+    })
 }
 
 /// After spawn, make sure the child really leads its own group (the
@@ -289,7 +404,7 @@ fn cascade_kill(group: Option<u64>) {
 /// stderr -> `~/.evobuddy/logs/plugin-<plugin_id>.log`, appended. A missing
 /// HOME or unwritable dir degrades to draining-and-discarding rather than
 /// blocking the child.
-fn spawn_stderr_drain(plugin_id: &str, name: &str, stderr: std::process::ChildStderr) {
+fn spawn_stderr_drain(plugin_id: &str, name: &str, stderr: ChildStderr) {
     let path = log_path(plugin_id, name);
     std::thread::Builder::new()
         .name(format!("evobuddy-stderr-{plugin_id}"))
@@ -413,6 +528,84 @@ mod tests {
             cwd: None,
             kill_on_host_exit: true,
         }
+    }
+
+    fn spawned_on(supervisor: &HostSupervisor, pid: ManagedPid) -> std::thread::ThreadId {
+        supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .map(|entry| entry.spawned_on)
+            .expect("the child is registered")
+    }
+
+    /// Which thread forked a managed child is a guarantee, not trivia: Linux
+    /// aims `PR_SET_PDEATHSIG` at the thread that called `clone`, so a child
+    /// forked by a helper thread takes a SIGKILL the moment that helper returns.
+    /// The asking thread has already been joined here, which makes this a real
+    /// regression test on Linux; on macOS, which has no such signal, it can only
+    /// assert the invariant the fix rests on.
+    #[test]
+    fn a_child_outlives_the_thread_that_asked_for_it() {
+        let supervisor = HostSupervisor::new();
+        let asking = supervisor.clone();
+        let pid = std::thread::spawn(move || {
+            asking
+                .spawn_managed("c1", spec("/bin/sleep", vec!["30".into()]))
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        let recorded = spawned_on(&supervisor, pid);
+        assert_ne!(
+            recorded,
+            std::thread::current().id(),
+            "the requesting thread must not be the one that forks"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let running = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .and_then(|entry| entry.child.lock().ok())
+            .map(|mut child| child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false);
+        assert!(
+            running,
+            "the child died when the thread that asked for it returned"
+        );
+        let _ = supervisor.stop_managed(pid);
+    }
+
+    /// One forking thread for the whole application, whatever the calling
+    /// thread and whatever the supervisor instance.
+    #[test]
+    fn every_child_shares_one_forking_thread() {
+        let supervisor = HostSupervisor::new();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let asking = supervisor.clone();
+            let pid = std::thread::spawn(move || {
+                asking
+                    .spawn_managed("c1", spec("/bin/sleep", vec!["30".into()]))
+                    .unwrap()
+            })
+            .join()
+            .unwrap();
+            ids.push(spawned_on(&supervisor, pid));
+        }
+        let another = HostSupervisor::new();
+        let pid = another
+            .spawn_managed("c1", spec("/bin/sleep", vec!["30".into()]))
+            .unwrap();
+        ids.push(spawned_on(&another, pid));
+        let all_same = ids.windows(2).all(|pair| pair[0] == pair[1]);
+        assert!(all_same, "every fork must happen on the one spawner: {ids:?}");
+        let _ = supervisor.stop_managed(pid);
     }
 
     #[test]
