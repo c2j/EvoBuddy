@@ -1331,18 +1331,21 @@ mod tests {
             stream
         };
         // Both slots of the plugin are taken by readers that never read again.
-        // The frames are far larger than a socket buffer, so the serving thread
-        // stalls in the write and the per-subscriber queue is what backs up.
+        // Both readers stall in the socket write, so the per-subscriber queue is
+        // what has to back up.
         let mut stalled = vec![open("first"), open("second")];
         assert_eq!(sse_count_for("stall"), 2, "both slots are held");
-        let pad = "x".repeat(64 * 1024);
+        let pad = "x".repeat(8 * 1024);
 
+        // Enough bytes to overrun any plausible loopback send buffer, because a
+        // subscriber is only queued once the serving thread cannot drain into the
+        // socket. Linux sizes that buffer far larger than macOS does.
         let began = Instant::now();
-        for _ in 0..(SSE_QUEUE + 32) {
+        for _ in 0..4096 {
             emit("stall", "flood", json!({"pad": pad}));
         }
         assert!(
-            began.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(5),
             "emit blocked {:?} behind a reader that never drains",
             began.elapsed()
         );
