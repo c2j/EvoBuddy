@@ -334,28 +334,13 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, shutdown: Arc<AtomicBool>) 
                     let _ = write_response(&mut stream, too_many());
                     continue;
                 }
-                ctx.inflight.fetch_add(1, Ordering::SeqCst);
-                let ctx = Arc::clone(&ctx);
+                let connection_ctx = Arc::clone(&ctx);
+                let mut slot = Slot::arm(Arc::clone(&connection_ctx));
                 thread::spawn(move || {
-                    struct Guard {
-                        ctx: Arc<Ctx>,
-                        armed: bool,
-                    }
-                    impl Drop for Guard {
-                        fn drop(&mut self) {
-                            if self.armed {
-                                self.ctx.inflight.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                    }
-                    let mut guard = Guard {
-                        ctx: Arc::clone(&ctx),
-                        armed: true,
-                    };
-                    // An SSE connection moves to its own pool and releases the
-                    // short-connection slot itself.
-                    let sse = serve_connection(stream, &ctx).unwrap_or(false);
-                    guard.armed = !sse;
+                    // Whether this connection ends as an ordinary response, an
+                    // error, or a long-lived stream, the slot is released once:
+                    // `serve_connection` hands it off or its drop does.
+                    let _ = serve_connection(stream, &connection_ctx, &mut slot);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -367,30 +352,73 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, shutdown: Arc<AtomicBool>) 
     }
 }
 
-/// Returns `Ok(true)` when the connection became an SSE stream (its slot was
-/// released inside), `Ok(false)`/`Err` for ordinary request/response.
-fn serve_connection(mut stream: TcpStream, ctx: &Ctx) -> std::io::Result<bool> {
+/// One short-connection slot: armed at accept, released exactly once.
+///
+/// Two independent releases used to be possible. The SSE hand-off subtracted
+/// inside `serve_connection`, and the accept-loop guard subtracted again
+/// whenever that stream then returned `Err` — which includes a client that
+/// resets the socket before the handshake reaches it. `inflight` is a `usize`,
+/// so the extra subtraction wrapped it, and `inflight >= MAX_CONNECTIONS` held
+/// forever after: one aborted stream was enough to make the whole server refuse
+/// every later connection until the host restarted.
+struct Slot {
+    ctx: Arc<Ctx>,
+    armed: bool,
+}
+
+impl Slot {
+    fn arm(ctx: Arc<Ctx>) -> Self {
+        ctx.inflight.fetch_add(1, Ordering::SeqCst);
+        Self { ctx, armed: true }
+    }
+
+    /// Releases the slot at an SSE hand-off. Only the first call does anything,
+    /// so a stream that fails after its hand-off cannot take the count down twice.
+    fn hand_off(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.armed = false;
+        self.ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+        true
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Handles one connection. The short-connection `slot` is released here only at
+/// the SSE hand-off, where the connection genuinely stops being a short one;
+/// every other path leaves it to the slot's `Drop`.
+fn serve_connection(
+    mut stream: TcpStream,
+    ctx: &Ctx,
+    slot: &mut Slot,
+) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     let raw = match read_request(&mut stream) {
         Ok(raw) => raw,
-        Err(ReadFail::Timeout) => return Ok(false),
-        Err(ReadFail::Io(_)) => return Ok(false),
+        Err(ReadFail::Timeout) => return Ok(()),
+        Err(ReadFail::Io(_)) => return Ok(()),
         Err(ReadFail::HeaderTooLarge) => {
-            return write_response(&mut stream, text(400, "header too large")).map(|()| false);
+            return write_response(&mut stream, text(400, "header too large")).map(|()| ());
         }
         Err(ReadFail::BodyTooLarge) => {
-            return write_response(&mut stream, text(413, "body too large")).map(|()| false);
+            return write_response(&mut stream, text(413, "body too large")).map(|()| ());
         }
     };
     match route(ctx, &raw) {
         Route::Sse { plugin_id } => {
-            // Hand the connection to the stream pool: it no longer occupies a
-            // short-connection slot.
-            ctx.inflight.fetch_sub(1, Ordering::SeqCst);
-            serve_sse(stream, ctx, &plugin_id).map(|()| true)
+            slot.hand_off();
+            serve_sse(stream, ctx, &plugin_id)
         }
-        Route::Http(response) => write_response(&mut stream, response).map(|()| false),
+        Route::Http(response) => write_response(&mut stream, response).map(|()| ()),
     }
 }
 
@@ -499,10 +527,10 @@ fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
 fn capability_path<'a>(path: &'a str, ctx: &Ctx) -> Option<(&'a str, &'a str)> {
     let rest = path.strip_prefix("/t/")?;
     let (token, rest) = rest.split_once('/')?;
-    if token.len() != 32 || decode_hex_16(token).is_none() {
-        return None;
-    }
-    if !same_bytes(&decode_hex_16(token).unwrap(), &ctx.token) {
+    // One decode, then a constant-time compare: a malformed token is simply not
+    // a capability URL, and must not be able to fail before the length check.
+    let token = decode_hex_16(token)?;
+    if !same_bytes(&token, &ctx.token) {
         return None;
     }
     let rest = rest.strip_prefix("plugins/")?;
@@ -1024,13 +1052,20 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Decodes a 32-hex-character token. Byte-indexed on purpose: the path is
+/// attacker-controlled and arrives *before* any authentication, and `str`
+/// slicing at `index * 2` panics when that offset lands inside a multi-byte
+/// character (`GET /t/0ßaaaa…/plugins/x/` used to abort the connection thread).
 fn decode_hex_16(value: &str) -> Option<[u8; 16]> {
-    if value.len() != 32 {
+    let bytes = value.as_bytes();
+    // `is_ascii` is what makes every slice below land on a char boundary.
+    if bytes.len() != 32 || !bytes.is_ascii() {
         return None;
     }
     let mut out = [0u8; 16];
     for index in 0..16 {
-        out[index] = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+        let pair = std::str::from_utf8(&bytes[index * 2..index * 2 + 2]).ok()?;
+        out[index] = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(out)
 }
@@ -1046,7 +1081,7 @@ fn same_bytes(left: &[u8; 16], right: &[u8; 16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::time::Instant;
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1248,6 +1283,132 @@ mod tests {
         );
         assert_eq!(fetch.status, 403);
         let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    /// The token segment is attacker-controlled and parsed before any
+    /// authentication. The old decoder sliced it as a `str` at odd byte offsets,
+    /// so one multi-byte character in the path panicked the connection thread —
+    /// remotely, with no token, and repeatable as a log-spam / availability
+    /// nuisance. Byte-indexed now, and a 404 like any other bad token.
+    #[test]
+    fn a_multi_byte_token_segment_is_refused_not_panicking() {
+        // 1 + 2 + 29 = 32 bytes, so it passes the length gate; the old decoder
+        // sliced [0..2], which ends inside 'ß' (0xC3 0x9F) — the reported panic.
+        let at_odd_offset = format!("0ß{}", "a".repeat(29));
+        assert_eq!(at_odd_offset.len(), 32);
+        assert_eq!(decode_hex_16(&at_odd_offset), None);
+        // Same shape one byte later: the multi-byte character sits across the
+        // [2..4] boundary.
+        let mid_string = format!("00fß{}", "0".repeat(27));
+        assert_eq!(mid_string.len(), 32);
+        assert_eq!(decode_hex_16(&mid_string), None);
+        assert_eq!(decode_hex_16(&"z".repeat(32)), None);
+        assert_eq!(decode_hex_16(&"0".repeat(31)), None);
+        assert_eq!(decode_hex_16(&"0".repeat(33)), None);
+        // Still decodes the form the server actually issues.
+        assert_eq!(
+            decode_hex_16("00ff102030405060708090a0b0c0d0e0"),
+            Some([
+                0x00, 0xff, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+                0xd0, 0xe0
+            ])
+        );
+
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, _token) = server_with_plugin("multibyte");
+        let answer = get(server.port(), &format!("/t/{at_odd_offset}/plugins/fixture/"), "");
+        assert_eq!(answer.status, 404, "a malformed token is simply not a capability URL");
+        // The server is alive and the honest paths still behave afterwards.
+        let still = get(server.port(), "/t//plugins/fixture/index.html", "");
+        assert_eq!(still.status, 404);
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    /// The short-connection counter is a `usize` and used to be released twice on
+    /// the SSE path: once at the hand-off and once by the accept-loop guard when
+    /// the stream then returned `Err` — which a client that resets before the
+    /// handshake reliably causes. One wrapped subtraction and
+    /// `inflight >= MAX_CONNECTIONS` holds forever, so the whole server refuses
+    /// every later connection until the host restarts.
+    #[test]
+    fn a_connection_slot_is_released_exactly_once() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("slots");
+        let base = server.inner.inflight.load(Ordering::SeqCst);
+        for _ in 0..200 {
+            let mut handed = Slot::arm(Arc::clone(&server.inner));
+            assert!(handed.hand_off(), "the first hand-off releases the slot");
+            assert!(!handed.hand_off(), "a repeat releases nothing");
+            drop(handed);
+        }
+        assert_eq!(
+            server.inner.inflight.load(Ordering::SeqCst),
+            base,
+            "the hand-off path gives back one"
+        );
+        for _ in 0..200 {
+            let plain = Slot::arm(Arc::clone(&server.inner));
+            drop(plain);
+        }
+        assert_eq!(
+            server.inner.inflight.load(Ordering::SeqCst),
+            base,
+            "the ordinary path gives back one"
+        );
+        // Real SSE traffic under its own plugin id, so the streams cannot starve
+        // the shared "fixture" bus the sibling tests subscribe to. Two is the
+        // per-plugin cap. `MAX_SSE_PER_PLUGIN` aside, the point is that every
+        // hand-off gives its short slot back exactly once, so the accounting
+        // lands on the baseline instead of drifting.
+        register_root_override("slots", _dir.canonicalize().unwrap(), "index.html");
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /t/{token}/plugins/slots/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+                        server.port()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            let mut head = [0u8; 5];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/", "the stream handshake reached us");
+            streams.push(stream);
+        }
+        // Ordinary traffic interleaved, then everything closes.
+        for _ in 0..20 {
+            let res = get(server.port(), &format!("/t/{token}/plugins/slots/index.html"), "");
+            assert_eq!(res.status, 200);
+        }
+        drop(streams);
+        // A stream only notices a gone peer when it writes, and the heartbeat is
+        // 15 s. Push frames at them instead of waiting out the interval.
+        let settle = Instant::now() + Duration::from_secs(10);
+        while server.inner.sse_streams.load(Ordering::SeqCst) > 0 {
+            emit("slots", "farewell", json!({}));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(settle.elapsed() < Duration::from_secs(10), "the streams never retired");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = server.inner.inflight.load(Ordering::SeqCst);
+            if now == base {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "inflight drifted to {now}, wanted {base} — a double release wrapped it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Still serving afterwards, which is what the wrap used to destroy.
+        let ok = get(server.port(), &format!("/t/{token}/plugins/fixture/index.html"), "");
+        assert_eq!(ok.status, 200);
+        let _ = std::fs::remove_dir_all(_dir);
     }
 
     #[test]
