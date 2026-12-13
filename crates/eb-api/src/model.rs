@@ -109,6 +109,15 @@ pub struct Task {
     pub agent_route: Option<String>,
     /// The concrete route used by the last turn, used to detect a migration.
     pub last_route: Option<String>,
+    /// Expert selected for this task. `None` means no expert; the task keeps
+    /// its own value so switching the catalog does not rewrite old sessions.
+    pub expert: Option<String>,
+    /// Skill names enabled for this task. `None` means none selected yet.
+    pub skills: Option<Vec<String>>,
+    /// True once `expert`/`skills` were seeded from the process defaults (or
+    /// changed by the user). Legacy tasks load false and are seeded on their
+    /// next turn, so an upgrade does not silently drop the global defaults.
+    pub context_seeded: bool,
     /// The last context-usage reading reported by the agent, if any.
     pub usage: Option<(u32, u32)>,
     /// When the current streaming turn began, for elapsed-time feedback.
@@ -247,6 +256,9 @@ pub struct App {
     pub nav: Option<usize>,
     pub scene: Scene,
     pub route: Route,
+    /// The last task the user opened. The catalog page applies expert/skill
+    /// changes to this task; `None` means they go to the process defaults.
+    pub active_task: Option<usize>,
     pub tasks: Vec<Task>,
     pub workspaces: Vec<Workspace>,
     pub sidebar_visible: bool,
@@ -309,6 +321,7 @@ impl App {
             nav: Some(0),
             scene: Scene::Work,
             route: Route::Welcome,
+            active_task: None,
             tasks: Vec::new(),
             workspaces: Vec::new(),
             sidebar_visible: true,
@@ -354,6 +367,7 @@ impl App {
     pub fn new_task(&mut self) {
         self.nav = Some(0);
         self.route = Route::Welcome;
+        self.active_task = None;
         self.detail_visible = false;
         self.artifact_dismissed = false;
         self.artifact_select = None;
@@ -367,6 +381,7 @@ impl App {
         }
         self.nav = None;
         self.route = Route::Task(index);
+        self.active_task = Some(index);
         self.artifact_dismissed = false;
         self.artifact_select = None;
         // The preview belonged to another task; a fresh task opens on its
@@ -416,6 +431,9 @@ impl App {
             workspace_id: None,
             agent_route: None,
             last_route: None,
+            expert: None,
+            skills: None,
+            context_seeded: false,
             pending_permission: None,
             usage: None,
             started_at: Some(std::time::Instant::now()),
@@ -432,6 +450,7 @@ impl App {
 
         self.nav = None;
         self.route = Route::Task(index);
+        self.active_task = Some(index);
         self.detail_visible = false;
         Some(index)
     }
@@ -467,6 +486,9 @@ impl App {
             workspace_id: None,
             agent_route: None,
             last_route: None,
+            expert: None,
+            skills: None,
+            context_seeded: false,
             pending_permission: None,
             usage: None,
             started_at: None,
@@ -510,6 +532,7 @@ impl App {
         task.updated_at = Some(unix_now());
         self.nav = None;
         self.route = Route::Task(index);
+        self.active_task = Some(index);
         Some(index)
     }
 
@@ -1121,6 +1144,9 @@ mod tests {
             workspace_id: None,
             agent_route: None,
             last_route: None,
+            expert: None,
+            skills: None,
+            context_seeded: false,
             usage: None,
             started_at: None,
             updated_at: None,
@@ -1144,6 +1170,19 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn opening_a_task_remembers_it_for_the_catalog() {
+        let mut app = App::new();
+        let index = app.begin_task("hello").unwrap();
+        assert_eq!(app.active_task, Some(index));
+        app.new_task();
+        assert_eq!(app.active_task, None);
+        let reopened = app.begin_background_task("later", "do it").unwrap();
+        app.open_task(0);
+        assert_eq!(app.active_task, Some(0));
+        assert_ne!(reopened, 0);
     }
 
     #[test]

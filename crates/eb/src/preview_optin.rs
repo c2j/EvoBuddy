@@ -1,9 +1,9 @@
-//! Linux CodeMirror verification switch.
+//! Which processes try the web preview.
 //!
-//! Unset, Linux stays on the text view. `EB_PREVIEW=webview` opts in for this
-//! process. `EB_PREVIEW=native` forces the text view on every platform.
-//! A failed opt-in sticks to the text view until the process exits; the next
-//! launch with the same variable tries again.
+//! A landed host (macOS, Windows, Linux) uses the web view unless
+//! `EB_PREVIEW=native`. `EB_PREVIEW=webview` selects it explicitly. Any other
+//! value follows the host. A Linux failure sticks to the text view until the
+//! process exits; the next launch tries the web view again.
 
 /// `true` when this process should try the web preview.
 pub(crate) fn webview_default_for(host_landed: bool, eb_preview: Option<&str>) -> bool {
@@ -78,7 +78,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_webview_is_opt_in() {
+    fn webview_follows_the_landed_host_unless_the_env_overrides_it() {
         assert!(webview_default_for(false, Some("webview")));
         assert!(!webview_default_for(false, None));
         assert!(!webview_default_for(false, Some("native")));

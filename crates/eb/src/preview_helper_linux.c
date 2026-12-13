@@ -1,6 +1,7 @@
-/* Opt-in Linux preview helper. Not used unless EB_PREVIEW=webview.
-   Links GTK only. WebKitGTK is dlopened from the system, and only 2.28
-   continues. The preview URL arrives on stdin and is never printed. */
+/* Linux preview helper. Spawned for the web preview, not for
+   EB_PREVIEW=native. Links GTK only. WebKitGTK is dlopened from the
+   system, and only 2.28 continues. The preview URL arrives on stdin
+   and is never printed. */
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 

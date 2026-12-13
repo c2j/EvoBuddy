@@ -276,7 +276,7 @@ fn expected_click(label: &str) -> &'static [&'static str] {
     match label {
         "chip[0]" => &["Help me plan and build a small desktop utility."],
         "segmented 'Code'" => &["active segments: [1]"],
-        "nav[1] (second row)" => &["route=unbuilt"],
+        "nav[1] (Experts)" => &["route=unbuilt"],
         "nav[0] (New Task)" => &["route=welcome"],
         "sidebar collapse" => &["sidebar visible=false", "reveal visible=true"],
         "sidebar reveal" => &["sidebar visible=true", "reveal visible=false"],
@@ -355,7 +355,7 @@ fn expected_click(label: &str) -> &'static [&'static str] {
         "rate answer" => &["notice=\"This UI-only"],
         "section label (Workspaces)" => &["GtkButton:hidden"],
         "section label (Workspaces expand again)" => &["GtkButton:shown"],
-        "user row menu" => &["4 of 4 menu rows visible"],
+        "user row menu" => &["1 of 1 menu rows visible"],
         "send button (empty input)" => &["route=conversation"],
         _ => &[],
     }
@@ -936,9 +936,19 @@ fn drive_schedule_smoke(
 }
 
 fn smoke_open(views: &Views) -> Result<(), String> {
-    let Some(button) = views.sidebar.nav.get(3) else {
-        return Err(format!("nav has {} rows", views.sidebar.nav.len()));
-    };
+    // Find the row by its label: nav indices shift whenever the plugin adds
+    // or removes a row, and this smoke test only cares which page opens.
+    let button = views
+        .sidebar
+        .nav
+        .iter()
+        .find(|button| widget_text(button.upcast_ref()).contains("Scheduled"))
+        .ok_or_else(|| {
+            format!(
+                "no Scheduled nav row among {} rows",
+                views.sidebar.nav.len()
+            )
+        })?;
     // Emit `clicked` directly. The repaint is queued on the next idle, so the
     // following step is what observes the Scheduled page.
     button.clicked();
@@ -1476,7 +1486,7 @@ fn build_steps() -> Vec<Step> {
         observe: Rc::new(observe_segment),
     });
     steps.push(Step {
-        label: "nav[1] (second row)".into(),
+        label: "nav[1] (Experts)".into(),
         activate: Rc::new(|views| {
             if let Some(row) = nth_class(views, "eb-nav", 1) {
                 click(&row, &views.window);
