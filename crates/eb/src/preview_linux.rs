@@ -36,7 +36,7 @@ thread_local! {
     static HOST: RefCell<HashMap<SurfaceKey, Host>> = RefCell::new(HashMap::new());
     static FALLBACK: RefCell<Option<String>> = const { RefCell::new(None) };
     static LATE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static TIMEOUT_ARMED: RefCell<HashSet<SurfaceKey>> = const { RefCell::new(HashSet::new()) };
+    static TIMEOUT_ARMED: RefCell<HashSet<SurfaceKey>> = RefCell::new(HashSet::new());
 }
 
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eb-preview-helper"));
