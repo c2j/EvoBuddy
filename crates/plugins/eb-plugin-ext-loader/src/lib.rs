@@ -93,6 +93,10 @@ struct Table {
     /// Registration order, so a rescan cannot reshuffle the sidebar.
     order: Vec<String>,
     disabled: BTreeSet<String>,
+    /// Runtimes that left the table but whose process is still running. Ending
+    /// a plugin can take its whole grace period, so the lock holder drains this
+    /// after releasing the registry lock instead of shutting down in place.
+    pending_shutdown: Vec<Arc<PluginRuntime>>,
 }
 
 impl Table {
@@ -102,6 +106,7 @@ impl Table {
             web_roots: HashMap::new(),
             order: Vec::new(),
             disabled,
+            pending_shutdown: Vec::new(),
         }
     }
 
@@ -126,12 +131,12 @@ impl Table {
         for found in discovered {
             let id = found.manifest.id.clone();
             seen.insert(id.clone());
-            let known = self.runtimes.get(&id);
+            let known = self.runtimes.get(&id).cloned();
             if let Some(current) = known {
-                if same_content(current, &found) {
+                if same_content(&current, &found) {
                     continue;
                 }
-                current.shutdown();
+                self.pending_shutdown.push(current);
                 changes.updated.push(id.clone());
             } else {
                 changes.added.push(id.clone());
@@ -174,7 +179,7 @@ impl Table {
     /// Drop one plugin from the table, reaping its process.
     fn retire(&mut self, id: &str, log: Option<&mut Vec<String>>) {
         if let Some(runtime) = self.runtimes.remove(id) {
-            runtime.shutdown();
+            self.pending_shutdown.push(runtime);
             if let Some(log) = log {
                 log.push(id.to_string());
             }
@@ -195,9 +200,15 @@ impl Table {
         } else {
             self.disabled.insert(id.to_string());
             // The switch ends the process, it does not merely block new calls.
-            runtime.shutdown();
+            self.pending_shutdown.push(runtime);
         }
         Ok(())
+    }
+
+    /// Hands over the processes the caller still has to end. Empty means the
+    /// table change spawned nothing to reap.
+    fn take_pending_shutdown(&mut self) -> Vec<Arc<PluginRuntime>> {
+        std::mem::take(&mut self.pending_shutdown)
     }
 
     fn enabled(&self) -> Vec<Arc<PluginRuntime>> {
@@ -371,7 +382,7 @@ impl EbPlugin for ExtLoaderPlugin {
 
     fn mount(&self, ui: &Ui) -> Result<(), CordisError> {
         let discovered = manifest::discover();
-        let runtimes = {
+        let (runtimes, stopping) = {
             let mut registry = registry().lock().unwrap();
             registry.supervisor = Some(self.supervisor.clone());
             let supervisor = self.supervisor.clone();
@@ -379,8 +390,12 @@ impl EbPlugin for ExtLoaderPlugin {
                 PluginRuntime::new(found, supervisor.clone())
             });
             settle_state(&mut registry);
-            registry.table.enabled()
+            (
+                registry.table.enabled(),
+                registry.table.take_pending_shutdown(),
+            )
         };
+        end_processes(stopping);
         // Contribute UI declarations for every enabled plugin.
         for runtime in runtimes {
             if let Some(row) = nav_row(&runtime.discovered) {
@@ -507,7 +522,7 @@ pub fn workbench_specs() -> Vec<WorkbenchSpec> {
 /// whose version moved, unload the ones that disappeared.
 pub fn rescan() -> Result<Changes, String> {
     let discovered = manifest::discover();
-    let changes = {
+    let (changes, stopping) = {
         let mut registry = registry().lock().unwrap();
         let supervisor = registry
             .supervisor
@@ -517,8 +532,9 @@ pub fn rescan() -> Result<Changes, String> {
             .table
             .sync(discovered, &move |found| PluginRuntime::new(found, supervisor.clone()));
         settle_state(&mut registry);
-        changes
+        (changes, registry.table.take_pending_shutdown())
     };
+    end_processes(stopping);
     for id in changes
         .added
         .iter()
@@ -542,11 +558,13 @@ pub fn disable(id: &str) -> Result<(), String> {
 }
 
 fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
-    {
+    let stopping = {
         let mut registry = registry().lock().unwrap();
         registry.table.set_enabled(id, enabled)?;
         persist(&mut registry);
-    }
+        registry.table.take_pending_shutdown()
+    };
+    end_processes(stopping);
     emit_event(
         id,
         if enabled { "plugin.enabled" } else { "plugin.disabled" },
@@ -558,14 +576,16 @@ fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
 /// Drop a plugin from this session's registry and reap its process. The files
 /// on disk stay, so a later [`rescan`] re-registers it.
 pub fn unload(id: &str) -> Result<(), String> {
-    {
+    let stopping = {
         let mut registry = registry().lock().unwrap();
         if !registry.table.runtimes.contains_key(id) {
             return Err(format!("no external plugin named '{id}'"));
         }
         registry.table.retire(id, None);
         persist(&mut registry);
-    }
+        registry.table.take_pending_shutdown()
+    };
+    end_processes(stopping);
     emit_event(id, "plugin.unloaded", json!({}));
     Ok(())
 }
@@ -573,6 +593,15 @@ pub fn unload(id: &str) -> Result<(), String> {
 /// Why the disabled set could not be read or written, for the management page.
 pub fn state_error() -> Option<String> {
     registry().lock().unwrap().state_error.clone()
+}
+
+/// Ends the processes a table change orphaned. Deliberately called with the
+/// registry lock released: one plugin that ignores `system.shutdown` costs its
+/// own grace period, not every other plugin's `invoke`/`list`/`web_root`.
+fn end_processes(stopping: Vec<Arc<PluginRuntime>>) {
+    for runtime in stopping {
+        runtime.shutdown();
+    }
 }
 
 /// Graceful `system.shutdown` + process-group kill for every plugin.
@@ -783,6 +812,16 @@ mod tests {
         assert!(table.entries().is_empty());
         assert!(table.web_roots.is_empty());
         assert!(table.nav_specs().is_empty());
+        // The table hands the process over instead of ending it under the lock,
+        // so a plugin that ignores `system.shutdown` cannot stall every caller.
+        let stale = table.take_pending_shutdown();
+        assert_eq!(stale.len(), 1, "退场的运行时必须交给调用者收尾");
+        assert_eq!(
+            supervisor.alive_pids(),
+            pids,
+            "交接时进程仍未被锁内收尾"
+        );
+        end_processes(stale);
         assert!(
             supervisor.alive_pids().is_empty(),
             "卸载后仍有子进程: {:?}",
@@ -802,7 +841,12 @@ mod tests {
         runtime.invoke("ping", json!({})).unwrap();
         assert_eq!(supervisor.alive_pids().len(), 1);
 
+        let pids = supervisor.alive_pids();
         table.set_enabled("table-plugin", false).unwrap();
+        let stale = table.take_pending_shutdown();
+        assert_eq!(stale.len(), 1, "开关必须交接进程，而不是在锁内等它退");
+        assert_eq!(supervisor.alive_pids(), pids, "锁内不得收尾");
+        end_processes(stale);
         assert!(supervisor.alive_pids().is_empty(), "禁用必须结束子进程");
         assert!(!table.entries()[0].enabled);
         assert!(table.nav_specs().is_empty());
@@ -843,6 +887,7 @@ mod tests {
         table.sync(vec![discovered("2.0.0")], &scratch.build(&supervisor));
         let fresh = table.runtimes["table-plugin"].clone();
         assert!(fresh.capabilities().is_empty(), "新运行时必须重新握手");
+        end_processes(table.take_pending_shutdown());
         assert!(
             matches!(old.phase(), Phase::Stopped | Phase::Dead(_)),
             "旧运行时应当被结束：{:?}",
