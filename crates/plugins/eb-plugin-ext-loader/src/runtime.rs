@@ -317,6 +317,40 @@ impl PluginRuntime {
         self.changed.notify_all();
     }
 
+    /// Ends a start, and only a start: the phase moves out of `Starting` exactly
+    /// once. A stop or a crash that landed while the handshake was in flight
+    /// owns the state, so the start thread reports `false` and must not publish
+    /// `Ready` (no transport behind it) or a `Dead` reason that blocks every
+    /// later restart.
+    fn finish_start(&self, next: Phase) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if !matches!(*phase, Phase::Starting) {
+            return false;
+        }
+        *phase = next;
+        drop(phase);
+        self.changed.notify_all();
+        true
+    }
+
+    /// `Ready` with no live process is the residue the pre-CAS start path left
+    /// behind, and it is permanent: every call fails "plugin is not running"
+    /// while nothing considers the plugin stopped. Both lock orderings here are
+    /// `phase` then `transport`, matching nowhere else a nested pair.
+    fn reclaim_wedged_ready(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if !matches!(*phase, Phase::Ready | Phase::Degraded(_)) {
+            return false;
+        }
+        if self.transport.lock().unwrap().is_some() {
+            return false;
+        }
+        *phase = Phase::Stopped;
+        drop(phase);
+        self.changed.notify_all();
+        true
+    }
+
     /// Non-blocking spawn+handshake on a helper thread; the first `invoke`
     /// or SSE connect waits for the result.
     pub fn warm(self: &Arc<Self>) {
@@ -337,7 +371,13 @@ impl PluginRuntime {
         loop {
             let phase = self.phase();
             match phase {
-                Phase::Ready | Phase::Degraded(_) => return Ok(()),
+                Phase::Ready | Phase::Degraded(_) => {
+                    if !self.reclaim_wedged_ready() {
+                        return Ok(());
+                    }
+                    // Bookkeeping said running, the transport says otherwise:
+                    // fall through so this pass restarts the plugin.
+                }
                 Phase::Dead(reason) => return Err(reason),
                 Phase::Stopped => {
                     if self.begin_start().is_err() {
@@ -388,25 +428,39 @@ impl PluginRuntime {
     fn do_start(&self) {
         let result = self.start_inner();
         match result {
-            Ok(None) => self.set_phase(Phase::Ready),
+            Ok(None) => {
+                if !self.finish_start(Phase::Ready) {
+                    // Stopped mid-start: this child belongs to nobody.
+                    self.kill_transport();
+                }
+            }
             Ok(Some(negotiated)) => {
                 let reason = degrade_reason(&negotiated);
-                self.set_phase(Phase::Degraded(reason.clone()));
-                crate::emit_event(
-                    &self.discovered.manifest.id,
-                    "plugin.degraded",
-                    json!({
-                        "reason": reason,
-                        "host_protocol": PROTOCOL_VERSION,
-                        "plugin_protocol": negotiated.protocol,
-                        "capabilities": negotiated.capabilities,
-                    }),
-                );
+                if self.finish_start(Phase::Degraded(reason.clone())) {
+                    crate::emit_event(
+                        &self.discovered.manifest.id,
+                        "plugin.degraded",
+                        json!({
+                            "reason": reason,
+                            "host_protocol": PROTOCOL_VERSION,
+                            "plugin_protocol": negotiated.protocol,
+                            "capabilities": negotiated.capabilities,
+                        }),
+                    );
+                } else {
+                    self.kill_transport();
+                }
             }
             Err(reason) => {
+                // A failed handshake can leave a live child behind, so the kill
+                // happens whether or not this start still owns the phase.
                 self.kill_transport();
-                self.set_phase(Phase::Dead(reason.clone()));
-                crate::emit_event(&self.discovered.manifest.id, "plugin.crashed", json!({ "reason": reason }));
+                // Only a start that is still authoritative may report a crash:
+                // a plugin the user stopped on purpose is not a crash, and a
+                // `Dead` reason also blocks every later `ensure_started`.
+                if self.finish_start(Phase::Dead(reason.clone())) {
+                    crate::emit_event(&self.discovered.manifest.id, "plugin.crashed", json!({ "reason": reason }));
+                }
             }
         }
     }
@@ -1180,6 +1234,50 @@ mod tests {
         }
         let failure = invoke(&runtime, "ping").unwrap_err();
         assert_eq!(failure.code, -32000);
+    }
+
+    /// A stop that lands while a start is in flight used to be overwritten: the
+    /// start thread published its own phase unconditionally, so the plugin came
+    /// back `Ready` with nothing behind it — or `Dead`, with a `plugin.crashed`
+    /// event for a plugin the user stopped on purpose, and `Dead` refuses every
+    /// later start. Only a phase still `Starting` may be finished.
+    #[test]
+    fn a_finished_start_cannot_overwrite_a_stop() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        runtime.set_phase(Phase::Starting);
+        runtime.shutdown();
+        assert!(matches!(runtime.phase(), Phase::Stopped));
+        assert!(
+            !runtime.finish_start(Phase::Ready),
+            "a superseded start must not publish Ready"
+        );
+        assert!(
+            !runtime.finish_start(Phase::Dead("stale reason".to_string())),
+            "and must not publish a dead reason either"
+        );
+        assert!(matches!(runtime.phase(), Phase::Stopped), "the stop stands");
+        // The slot is reusable, which is what `Dead` would have blocked.
+        invoke(&runtime, "ping").expect("restart after a superseded start");
+        assert!(matches!(runtime.phase(), Phase::Ready));
+        finish(&runtime);
+    }
+
+    /// The other half: the shape the old race left behind must not be a dead
+    /// end. `Ready` with no transport restarts instead of failing every call
+    /// with "plugin is not running" forever.
+    #[test]
+    fn a_ready_runtime_with_no_transport_starts_again() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        runtime.set_phase(Phase::Ready);
+        invoke(&runtime, "ping").expect("a Ready with no child must restart, not stall");
+        assert!(matches!(runtime.phase(), Phase::Ready));
+        assert!(
+            invoke(&runtime, "ping").is_ok(),
+            "and the restarted channel keeps working"
+        );
+        finish(&runtime);
     }
 
     /// A plugin that never reads its stdin used to be able to stop the host:
