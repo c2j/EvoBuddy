@@ -378,11 +378,24 @@ mod tests {
             .map(|d| d.manifest.id)
             .collect();
         std::env::remove_var("EVOBUDDY_PLUGIN_DIRS");
-        assert!(via_container.contains(&"demo-plugin".to_string()));
-        assert!(
-            via_root.contains(&"demo-plugin".to_string()),
-            "doc comment promises a plugin root may be listed directly"
-        );
+        let claims = |ids: &[String]| ids.iter().any(|id| id == "demo-plugin");
+        #[cfg(debug_assertions)]
+        {
+            assert!(claims(&via_container), "a container dir must yield its plugins");
+            assert!(
+                claims(&via_root),
+                "doc comment promises a plugin root may be listed directly"
+            );
+        }
+        // The same variable is a privilege-escalation surface once the binary is
+        // shipped, so the release build has to ignore it rather than half-read it.
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                !claims(&via_container) && !claims(&via_root),
+                "release builds must not honour EVOBUDDY_PLUGIN_DIRS"
+            );
+        }
     }
 
     #[test]
