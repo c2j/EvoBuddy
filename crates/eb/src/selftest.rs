@@ -64,6 +64,7 @@ pub fn requested() -> bool {
         "EB_SCHEDULE_SMOKE",
         "EB_SCHEDULE_SHOTS",
         "EB_SCHEDULE_FLOW",
+        "EB_PLUGIN_FLOW",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
@@ -141,6 +142,14 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
                 }
                 if let Some(dir) = std::env::var_os("EB_SCHEDULE_FLOW") {
                     start_schedule_flow(
+                        &views,
+                        &application,
+                        std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
+                    );
+                    return;
+                }
+                if let Some(dir) = std::env::var_os("EB_PLUGIN_FLOW") {
+                    start_plugin_flow(
                         &views,
                         &application,
                         std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
@@ -1827,6 +1836,267 @@ fn build_steps() -> Vec<Step> {
     });
 
     steps
+}
+
+// ------------------------------------------------------- the plugin page flow
+//
+// `EB_PLUGIN_FLOW=<dir>` walks the 插件 page the way the M1.8 gate asks it to:
+// open it, start the plugin, switch it off, rescan, switch it back on, unload.
+// The host is never restarted, so a step that only works on paper shows up here
+// as a row that will not move. Each step photographs the window and prints what
+// the loader, the sidebar and `ps` agree on; `ps` is the only one of the three
+// that can see a child process the loader has forgotten about.
+
+struct PluginFlow {
+    label: &'static str,
+    /// How long to wait after acting before reading the page back. Starting and
+    /// reaping a child are both asynchronous.
+    settle: u64,
+    act: Rc<dyn Fn(&Views)>,
+    observe: Rc<dyn Fn(&Views) -> String>,
+}
+
+fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std::path::PathBuf) {
+    views.window.present();
+    let steps: Vec<PluginFlow> = vec![
+        PluginFlow {
+            label: "1-open",
+            settle: 400,
+            act: Rc::new(|views| {
+                if let Some(row) = nav_row(views, "插件") {
+                    click(&row.upcast(), &views.window);
+                } else {
+                    eprintln!("plugin: no 插件 nav row");
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "2-warm",
+            settle: 3000,
+            act: Rc::new(|_| {
+                if let Some(entry) = plugin_with_backend() {
+                    eb_plugin_ext_loader::warm(&entry.id);
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "3-switch-off",
+            settle: 3000,
+            act: Rc::new(|views| {
+                if let Some(switch) = switches(views).into_iter().next() {
+                    click(&switch.upcast(), &views.window);
+                } else {
+                    eprintln!("plugin: no switch on the page");
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "4-rescan",
+            settle: 600,
+            act: Rc::new(|views| {
+                if let Some(button) = button(views, "重新扫描") {
+                    click(&button, &views.window);
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "5-switch-on",
+            settle: 1500,
+            act: Rc::new(|views| {
+                if let Some(switch) = switches(views).into_iter().next() {
+                    click(&switch.upcast(), &views.window);
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "6-warm-again",
+            settle: 3000,
+            act: Rc::new(|_| {
+                if let Some(entry) = plugin_with_backend() {
+                    eb_plugin_ext_loader::warm(&entry.id);
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        PluginFlow {
+            label: "7-unload",
+            settle: 3000,
+            act: Rc::new(|views| {
+                if let Some(button) = button(views, "卸载") {
+                    click(&button, &views.window);
+                } else {
+                    eprintln!("plugin: no 卸载 button on the page");
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+        // The notice promised a rescan would re-register it, so check that the
+        // way back in is the same button rather than a restart.
+        PluginFlow {
+            label: "8-rescan-back",
+            settle: 800,
+            act: Rc::new(|views| {
+                if let Some(rescan) = button(views, "重新扫描") {
+                    click(&rescan, &views.window);
+                }
+            }),
+            observe: Rc::new(observe_plugins),
+        },
+    ];
+    drive_plugin_flow(
+        views.clone(),
+        Rc::new(steps),
+        Rc::new(Cell::new(0)),
+        application.clone(),
+        dir,
+    );
+}
+
+fn drive_plugin_flow(
+    views: Rc<Views>,
+    steps: Rc<Vec<PluginFlow>>,
+    index: Rc<Cell<usize>>,
+    application: gtk::Application,
+    dir: std::path::PathBuf,
+) {
+    let position = index.get();
+    if position >= steps.len() {
+        println!("plugin: --- end ---");
+        application.quit();
+        return;
+    }
+    let step = &steps[position];
+    (step.act)(&views);
+    let label = step.label;
+    let observe = step.observe.clone();
+    let views_after = views.clone();
+    let steps_after = steps.clone();
+    let index_after = index.clone();
+    let dir_after = dir.clone();
+    gtk::glib::timeout_add_local_once(
+        std::time::Duration::from_millis(step.settle),
+        move || {
+            let observed = observe(&views_after);
+            println!("plugin: {label:<12} {observed}");
+            let path = dir_after.join(format!("{label}.png"));
+            snapshot(&views_after, &path.to_string_lossy());
+            index_after.set(position + 1);
+            drive_plugin_flow(views_after, steps_after, index_after, application, dir_after);
+        },
+    );
+}
+
+/// Everything the page and the runtime should agree on after a management step.
+fn observe_plugins(views: &Views) -> String {
+    let entries: Vec<String> = eb_plugin_ext_loader::list()
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "{}:v{}={}={:?}",
+                entry.id, entry.version, entry.enabled, entry.phase
+            )
+        })
+        .collect();
+    let rows = widgets(views)
+        .into_iter()
+        .filter(|widget| widget.style_context().has_class("eb-plugin-row"))
+        .count();
+    let notes: Vec<String> = widgets(views)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+        .filter(|label| label.style_context().has_class("eb-plugin-note"))
+        .map(|label| label.text().to_string())
+        .collect();
+    let nav: Vec<String> = views
+        .sidebar
+        .plugin_rows
+        .iter()
+        .filter_map(|(index, id)| {
+            views
+                .sidebar
+                .nav
+                .get(*index)
+                .map(|button| format!("{id}={}", button.is_visible()))
+        })
+        .collect();
+    let children = host_children();
+    let shown = switches(views)
+        .first()
+        .map(|switch| switch.is_active())
+        .unwrap_or(false);
+    format!(
+        "route={} rows={rows} switch={shown} entries=[{}] pluginNav=[{}] notes={notes:?} children={children:?}",
+        views
+            .stack
+            .visible_child_name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| "<none>".into()),
+        entries.join(", "),
+        nav.join(", "),
+    )
+}
+
+fn plugin_with_backend() -> Option<eb_plugin_ext_loader::PluginEntry> {
+    eb_plugin_ext_loader::list()
+        .into_iter()
+        .find(|entry| entry.has_backend)
+}
+
+fn switches(views: &Views) -> Vec<gtk::Switch> {
+    widgets(views)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Switch>().ok())
+        .filter(|switch| switch.is_visible())
+        .collect()
+}
+
+fn button(views: &Views, label: &str) -> Option<gtk::Widget> {
+    widgets(views).into_iter().find(|widget| {
+        widget
+            .downcast_ref::<gtk::Button>()
+            .map(|button| button.label().map(|text| text.as_str() == label).unwrap_or(false))
+            .unwrap_or(false)
+    })
+}
+
+fn nav_row(views: &Views, label: &str) -> Option<gtk::Button> {
+    views.sidebar.nav.iter().find_map(|row| {
+        let mut found = Vec::new();
+        walk(&row.clone().upcast(), &mut found);
+        let matched = found.iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .map(|text| text.text().as_str() == label)
+                .unwrap_or(false)
+        });
+        matched.then(|| row.clone())
+    })
+}
+/// Direct children of the host, read off the process table. A leaked plugin
+/// child shows up here even when the loader's own registry has forgotten it.
+fn host_children() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let me = std::process::id();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _pid = fields.next()?;
+            (fields.next()?.parse::<u32>().ok()? == me)
+                .then(|| fields.collect::<Vec<_>>().join(" "))
+                .filter(|command| !command.starts_with("ps -axo"))
+        })
+        .collect()
 }
 
 fn widgets(views: &Views) -> Vec<gtk::Widget> {

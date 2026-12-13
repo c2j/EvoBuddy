@@ -279,10 +279,11 @@ pub fn ensure() {
     eb_plugin_ext_loader::set_event_sink(Arc::new(|plugin, topic, payload| {
         emit(plugin, topic, payload);
     }));
-    // Backend `host.action` frames land in the same draft queue the bridge's
-    // `/action` endpoint uses.
-    eb_plugin_ext_loader::set_host_action_handler(Arc::new(|prompt| {
-        queue_draft(prompt);
+    // Backend `host.action` frames reuse the page action routing, so a draft or
+    // an `eb-action://` jump behaves identically whichever side sent it. The
+    // loader has already narrowed these to the built-in types.
+    eb_plugin_ext_loader::set_host_action_handler(Arc::new(|_plugin, kind, params| {
+        apply_action(kind, params);
     }));
     let Ok(server) = start() else {
         eprintln!("[evobuddy] plugin web server failed to bind");
@@ -675,16 +676,41 @@ fn rpc_response(plugin_id: &str, raw: &RawRequest) -> Response {
 }
 
 fn action_response(plugin_id: &str, raw: &RawRequest) -> Response {
+    // Reachable page, reachable action: disabling or unloading a plugin drops
+    // its web root, and with it its say in the shell (§2.7).
+    if resolve_web_root(plugin_id).is_none() {
+        return text(404, "plugin unavailable");
+    }
     let Ok(value) = serde_json::from_slice::<Value>(&raw.body) else {
         return text(400, "bad json");
     };
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if apply_action(kind, &value) {
+        return text(204, "");
+    }
+    let handler = ACTION_HANDLER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(handler) = handler {
+        handler(plugin_id, kind, &value);
+        text(204, "")
+    } else {
+        text(400, "unknown action")
+    }
+}
+
+/// Route one of the two built-in actions through the same queues whether it
+/// arrived from the page's `/action` endpoint or a backend `host.action` frame
+/// — the shell drains one queue and cannot tell the origins apart (§3.4).
+/// `false` means the type is not built-in.
+fn apply_action(kind: &str, value: &Value) -> bool {
     match kind {
         "draft_chat_prompt" => {
             if let Some(prompt) = value.get("prompt").and_then(Value::as_str) {
                 queue_draft(prompt);
             }
-            text(204, "")
+            true
         }
         // §3.4 cross-panel jump: the URI is queued verbatim; the shell
         // parses `eb-action://workbench/<id>?…`, validates the id against
@@ -695,20 +721,9 @@ fn action_response(plugin_id: &str, raw: &RawRequest) -> Response {
                     queue_nav(uri);
                 }
             }
-            text(204, "")
+            true
         }
-        _ => {
-            let handler = ACTION_HANDLER
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-            if let Some(handler) = handler {
-                handler(plugin_id, kind, &value);
-                text(204, "")
-            } else {
-                text(400, "unknown action")
-            }
-        }
+        _ => false,
     }
 }
 
@@ -1159,6 +1174,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&_dir);
     }
 
+    /// `/action` follows the plugin's reachability: with no web root — disabled
+    /// or unloaded — the page cannot move the shell (§2.7).
+    #[test]
+    fn an_unreachable_plugin_cannot_post_actions() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, _dir, token) = server_with_plugin("action-gate");
+        let body = r#"{"type":"draft_chat_prompt","prompt":"来自页面"}"#;
+        let post = |plugin: &str| {
+            let port = server.port();
+            exchange(
+                port,
+                &format!(
+                    "POST /t/{token}/plugins/{plugin}/action HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        assert_eq!(post("fixture").status, 204, "a reachable page may act");
+        assert_eq!(
+            post("retired-plugin").status,
+            404,
+            "no web root means no action either"
+        );
+        let _ = std::fs::remove_dir_all(&_dir);
+    }
+
     #[test]
     fn bridge_lands_after_the_head_tag_not_a_header_element() {
         let head = b"<!doctype html><HEAD lang=x><body>";
@@ -1288,5 +1331,33 @@ mod tests {
         assert!(text.contains("event: fixture.ping"));
         assert!(text.contains("\"n\":1"));
         let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    #[test]
+    fn a_backend_action_and_a_page_action_queue_the_same_way() {
+        // Both origins hand the shell one shape to drain, so a plugin cannot
+        // tell — and cannot reach — a queue the other one fills (§3.4).
+        assert!(apply_action(
+            "draft_chat_prompt",
+            &json!({ "prompt": "后端预填" })
+        ));
+        assert!(apply_action(
+            "open_eb_action",
+            &json!({ "uri": "eb-action://workbench/fixture?job=1" })
+        ));
+        assert_eq!(take_pending_drafts(), vec!["后端预填".to_string()]);
+        assert_eq!(
+            take_pending_nav_uris(),
+            vec!["eb-action://workbench/fixture?job=1".to_string()]
+        );
+        assert!(
+            !apply_action("open_url", &json!({ "uri": "https://example.com" })),
+            "an unannounced type stays the shell's business"
+        );
+        apply_action("open_eb_action", &json!({ "uri": "https://example.com" }));
+        assert!(
+            take_pending_nav_uris().is_empty(),
+            "only an eb-action: URI may navigate"
+        );
     }
 }

@@ -12,7 +12,7 @@ pub struct NavPlugin;
 /// The capture's rows, in capture order. `unbuilt_route` is the name the UI
 /// shows for a row whose screen has not been built (the host derives its
 /// "not in this build" behaviour from the route, not from the row).
-const ROWS: [NavRow; 5] = [
+const ROWS: [NavRow; 6] = [
     NavRow { glyph: "+", label: "New Task", badge: "", unbuilt_route: "" },
     NavRow { glyph: "◆", label: "Assistant", badge: "BETA", unbuilt_route: "Assistant" },
     NavRow {
@@ -23,6 +23,8 @@ const ROWS: [NavRow; 5] = [
     },
     NavRow { glyph: "◻", label: "Scheduled", badge: "", unbuilt_route: "Scheduled" },
     NavRow { glyph: "▤", label: "Library", badge: "", unbuilt_route: "Library" },
+    // The out-of-process plugin page: enable/disable, rescan, unload (spec §2.7).
+    NavRow { glyph: "▧", label: "插件", badge: "", unbuilt_route: "Plugins" },
 ];
 
 impl EbPlugin for NavPlugin {

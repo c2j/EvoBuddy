@@ -1652,6 +1652,32 @@ button.eb-filter-reset .eb-filter-label {
   padding: 2px 5px;
   margin-bottom: 3px;
 }
+/* The 插件 page: one row per out-of-process plugin (spec §2.7). */
+.eb-plugin-row {
+  border-bottom: 1px solid @border_strong;
+  padding: 8px 0;
+  min-height: 44px;
+}
+.eb-plugin-name {
+  color: @eb_text_primary;
+  font-size: 13px;
+  font-weight: 600;
+}
+.eb-plugin-phase {
+  background: @bg_hover_light;
+  border-radius: 4px;
+  color: @eb_text_secondary;
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.eb-plugin-phase-warn {
+  color: #b04a2f;
+  font-weight: 600;
+}
+.eb-plugin-note {
+  color: @eb_text_tertiary;
+  font-size: 11px;
+}
 .eb-expert-hero {
   border-radius: 12px;
   padding: 14px;
