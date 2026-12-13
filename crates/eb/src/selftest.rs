@@ -2135,10 +2135,19 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .visible_child_name()
         .map(|name| name.to_string())
         .unwrap_or_else(|| "<none>".into());
+    let children = host_children();
+    let helper = children
+        .iter()
+        .filter(|line| line.contains("eb-preview-helper"))
+        .count();
+    let backend = children
+        .iter()
+        .filter(|line| line.contains("evobuddy-ext-workbench-example"))
+        .count();
     format!(
-        "id={:?} row={row:?} visible={visible} surface={surface} stack={shown} on_disk={on_disk} helpers={}",
+        "id={:?} row={row:?} visible={visible} surface={surface} stack={shown} on_disk={on_disk} \
+         helper_children={helper} backend_children={backend}",
         id.unwrap_or_default(),
-        host_children().len()
     )
 }
 

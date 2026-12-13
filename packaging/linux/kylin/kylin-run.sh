@@ -56,6 +56,52 @@ echo "== plugin flow under Xvfb (tree) =="
 xvfb-run -a --server-args="-screen 0 1920x1080x24" \
   env EB_PLUGIN_FLOW="$shots" EB_ASSERT=1 "$prefix/run" 2>&1 | sed 's/^/  /'
 
+echo "== a plugin that arrives mid-run (tree) =="
+# The Step 2 gate: this home starts with no plugin at all, the harness copies one in
+# while the host runs, and a single 重新扫描 click must yield the row, the stack
+# child and the live route. The leg deletes what it installed, so it needs a home of
+# its own rather than the one the flow above filled.
+shots_mount=$kit/kylin-mount
+rm -rf "$shots_mount"; mkdir -p "$shots_mount"
+mhome=/tmp/kylin-mount-home
+rm -rf "$mhome"; mkdir -p "$mhome"
+msrc=$(mktemp -d)
+cp -R "$kit/plugins/hello-workbench" "$msrc/"
+chmod +x "$msrc/hello-workbench/bin/"*
+# A GTK window snapshot cannot see the pixels inside the XEmbed helper, so this leg
+# runs on a display the script owns while a root grab records the page as drawn.
+disp=:99
+rm -f /tmp/.X99-lock
+Xvfb $disp -screen 0 1920x1080x24 >/dev/null 2>&1 &
+xpid=$!
+sleep 2
+frames=$shots_mount/x11-frames
+mkdir -p "$frames"
+(
+  export DISPLAY=$disp
+  for i in $(seq -w 1 60); do import -window root "$frames/$i.png" 2>/dev/null; sleep 0.3; done
+) &
+grab=$!
+# The leg's own report goes to a file, not through a pipe: an orphaned
+# eb-preview-helper inherits the pipeline's write end, and a reader such as sed then
+# waits for an EOF that never arrives. timeout bounds the same inheritance from the
+# other side, and the log is echoed once the leg is done.
+leg_log=$shots_mount/leg.log
+timeout 300 env DISPLAY=$disp HOME="$mhome" EB_PLUGIN_MOUNT="$msrc/hello-workbench" \
+  EB_PLUGIN_SHOTS="$shots_mount" EB_ASSERT=1 "$prefix/run" >"$leg_log" 2>&1
+echo "  leg exit: $? (124 = the host never finished the seven steps)"
+sed 's/^/  /' "$leg_log"
+kill $grab 2>/dev/null; kill $xpid 2>/dev/null; wait $grab 2>/dev/null
+pkill -f eb-preview-helper 2>/dev/null; rm -f /tmp/.X99-lock
+distinct=$shots_mount/x11-distinct
+mkdir -p "$distinct"
+md5sum "$frames"/*.png 2>/dev/null | awk '!seen[$1]++ {print $2}' | while read -r f; do
+  cp "$f" "$distinct/$(basename "$f")"
+done
+echo "  frames $(ls "$frames" | wc -l | tr -d ' '), distinct renders $(ls "$distinct" | wc -l | tr -d ' ') $(ls "$distinct" | tr '\n' ' ')"
+echo "  plugin root after the leg: '$(ls "$mhome/.evobuddy/plugins" 2>/dev/null | tr '\n' ' ')' — empty means the leg cleaned up"
+rm -rf "$msrc" "$mhome"
+
 if [ -n "$appimage" ] && [ -f "$appimage" ]; then
   magic=$(head -c 10 "$appimage" | od -An -tx1 | tr -d ' \n')
   echo "== $(basename "$appimage"): magic $magic, $(stat -c %s "$appimage") bytes =="
