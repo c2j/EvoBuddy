@@ -72,35 +72,51 @@ pub fn set_late_fallback(handler: std::rc::Rc<dyn Fn()>) {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn attach(anchor: gtk::DrawingArea) {
+pub fn attach(key: crate::preview_host::SurfaceKey, anchor: gtk::DrawingArea) {
     #[cfg(windows)]
-    host::attach(anchor);
+    host::attach(key, anchor);
     #[cfg(not(windows))]
     {
-        let _ = anchor;
+        let _ = (key, anchor);
     }
 }
 
-pub fn present() {
+pub fn present(key: &crate::preview_host::SurfaceKey) {
     #[cfg(windows)]
-    host::present();
+    host::present(key);
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+    }
 }
 
-pub fn dismiss() {
+pub fn dismiss(key: &crate::preview_host::SurfaceKey) {
     #[cfg(windows)]
-    host::dismiss();
+    host::dismiss(key);
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+    }
 }
 
-pub fn reposition() {
+pub fn reposition(key: &crate::preview_host::SurfaceKey) {
     #[cfg(windows)]
-    host::reposition();
+    host::reposition(key);
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+    }
 }
 
 /// Ask the loaded page to pull `/session` now. The script carries no document
 /// bytes. A repeat of the same session version does nothing.
-pub fn wake() {
+pub fn wake(key: &crate::preview_host::SurfaceKey) {
     #[cfg(windows)]
-    host::wake();
+    host::wake(key);
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+    }
 }
 
 #[cfg(windows)]
@@ -114,6 +130,7 @@ mod host {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 
     use super::{logical_child_bounds, runtime_install_hint, runtime_version_present};
+    use crate::preview_host::{surface_url, SurfaceKey, SurfaceKey::*};
 
     #[link(name = "gdk-3")]
     extern "C" {
@@ -147,7 +164,10 @@ mod host {
     }
 
     thread_local! {
-        static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+        /// One host slot per surface: the artifact preview plus one slot per
+        /// workbench plugin.
+        static HOST: RefCell<std::collections::HashMap<SurfaceKey, Host>> =
+            RefCell::new(std::collections::HashMap::new());
         static FALLBACK: RefCell<Option<String>> = const { RefCell::new(None) };
         static RUNTIME: Cell<Option<bool>> = const { Cell::new(None) };
         static LATE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
@@ -161,50 +181,53 @@ mod host {
         FALLBACK.with(|slot| slot.borrow_mut().take())
     }
 
-    pub fn attach(anchor: gtk::DrawingArea) {
-        anchor.connect_size_allocate(|anchor, allocation| {
+    pub fn attach(key: SurfaceKey, anchor: gtk::DrawingArea) {
+        anchor.connect_size_allocate(move |anchor, allocation| {
             if logical_child_bounds(allocation.width(), allocation.height()).is_none() {
                 return;
             }
-            if !visible_web() {
+            if !visible_web(&key) {
                 return;
             }
-            apply_bounds_of(anchor);
+            apply_bounds_of(&key, anchor);
         });
         HOST.with(|slot| {
-            *slot.borrow_mut() = Some(Host {
-                anchor,
-                web: None,
-                visible: false,
-                woken: None,
-                realize_hooked: false,
-            });
+            slot.borrow_mut().insert(
+                key,
+                Host {
+                    anchor,
+                    web: None,
+                    visible: false,
+                    woken: None,
+                    realize_hooked: false,
+                },
+            );
         });
     }
 
-    pub fn present() {
-        let Some(anchor) = anchor() else {
+    pub fn present(key: &SurfaceKey) {
+        let Some(anchor) = anchor(key) else {
             return;
         };
         HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
+            if let Some(host) = slot.borrow_mut().get_mut(key) {
                 host.visible = true;
             }
         });
         if !runtime_ready() {
-            request_fallback(runtime_install_hint());
+            fail(key, runtime_install_hint());
             return;
         }
-        if has_web() {
-            show_existing(&anchor);
+        if has_web(key) {
+            show_existing(key, &anchor);
             return;
         }
-        let Some(url) = crate::preview_web_server::shared_preview_url() else {
-            request_fallback("preview server did not start; showing the native view");
+        let Some(url) = surface_url(key) else {
+            fail(key, "preview server did not start; showing the native view");
             return;
         };
         let Some(hwnd) = hwnd_of(&anchor) else {
-            hook_realize(&anchor);
+            hook_realize(key, &anchor);
             return;
         };
         let bounds = current_bounds(&anchor);
@@ -221,23 +244,33 @@ mod host {
                 }
                 let _ = web.set_visible(true);
                 HOST.with(|slot| {
-                    if let Some(host) = slot.borrow_mut().as_mut() {
+                    if let Some(host) = slot.borrow_mut().get_mut(key) {
                         host.web = Some(web);
                         host.visible = true;
                     }
                 });
             }
             Err(error) => {
-                request_fallback(&format!(
-                    "preview webview did not start ({error}); showing the native view"
-                ));
+                fail(
+                    key,
+                    &format!("preview webview did not start ({error}); showing the native view"),
+                );
             }
         }
     }
 
-    pub fn dismiss() {
+    /// Workbenches have no native fallback; failures go to stderr only.
+    fn fail(key: &SurfaceKey, message: &str) {
+        if *key == ArtifactPreview {
+            request_fallback(message);
+        } else {
+            eprintln!("[evobuddy] {message}");
+        }
+    }
+
+    pub fn dismiss(key: &SurfaceKey) {
         HOST.with(|slot| {
-            let Some(host) = slot.borrow_mut().as_mut() else {
+            let Some(host) = slot.borrow_mut().get_mut(key) else {
                 return;
             };
             host.visible = false;
@@ -247,24 +280,27 @@ mod host {
         });
     }
 
-    pub fn reposition() {
-        let Some(anchor) = anchor() else {
+    pub fn reposition(key: &SurfaceKey) {
+        let Some(anchor) = anchor(key) else {
             return;
         };
-        if !visible_web() {
+        if !visible_web(key) {
             return;
         }
-        apply_bounds_of(&anchor);
+        apply_bounds_of(key, &anchor);
     }
 
-    pub fn wake() {
+    pub fn wake(key: &SurfaceKey) {
+        if *key != ArtifactPreview {
+            return;
+        }
         let Some(version) =
             crate::preview_web_server::session_view_shared().map(|view| view.version)
         else {
             return;
         };
         HOST.with(|slot| {
-            let Some(host) = slot.borrow_mut().as_mut() else {
+            let Some(host) = slot.borrow_mut().get_mut(key) else {
                 return;
             };
             if host.web.is_none() || !host.visible || host.woken == Some(version) {
@@ -277,29 +313,33 @@ mod host {
         });
     }
 
-    fn anchor() -> Option<gtk::DrawingArea> {
-        HOST.with(|slot| slot.borrow().as_ref().map(|host| host.anchor.clone()))
-    }
-
-    fn has_web() -> bool {
+    fn anchor(key: &SurfaceKey) -> Option<gtk::DrawingArea> {
         HOST.with(|slot| {
             slot.borrow()
-                .as_ref()
+                .get(key)
+                .map(|host| host.anchor.clone())
+        })
+    }
+
+    fn has_web(key: &SurfaceKey) -> bool {
+        HOST.with(|slot| {
+            slot.borrow()
+                .get(key)
                 .is_some_and(|host| host.web.is_some())
         })
     }
 
-    fn visible_web() -> bool {
+    fn visible_web(key: &SurfaceKey) -> bool {
         HOST.with(|slot| {
             slot.borrow()
-                .as_ref()
+                .get(key)
                 .is_some_and(|host| host.visible && host.web.is_some())
         })
     }
 
-    fn show_existing(anchor: &gtk::DrawingArea) {
+    fn show_existing(key: &SurfaceKey, anchor: &gtk::DrawingArea) {
         HOST.with(|slot| {
-            let Some(host) = slot.borrow().as_ref() else {
+            let Some(host) = slot.borrow().get(key) else {
                 return;
             };
             let Some(web) = host.web.as_ref() else {
@@ -312,12 +352,12 @@ mod host {
         });
     }
 
-    fn apply_bounds_of(anchor: &gtk::DrawingArea) {
+    fn apply_bounds_of(key: &SurfaceKey, anchor: &gtk::DrawingArea) {
         let Some(bounds) = current_bounds(anchor) else {
             return;
         };
         HOST.with(|slot| {
-            let Some(host) = slot.borrow().as_ref() else {
+            let Some(host) = slot.borrow().get(key) else {
                 return;
             };
             if !host.visible {
@@ -357,21 +397,22 @@ mod host {
         NonZeroIsize::new(raw as isize)
     }
 
-    fn hook_realize(anchor: &gtk::DrawingArea) {
+    fn hook_realize(key: &SurfaceKey, anchor: &gtk::DrawingArea) {
         let hooked = HOST.with(|slot| {
             slot.borrow()
-                .as_ref()
+                .get(key)
                 .is_some_and(|host| host.realize_hooked)
         });
         if hooked {
             return;
         }
         HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
+            if let Some(host) = slot.borrow_mut().get_mut(key) {
                 host.realize_hooked = true;
             }
         });
-        anchor.connect_realize(|_| present());
+        let key = key.clone();
+        anchor.connect_realize(move |_| present(&key));
     }
 
     fn runtime_ready() -> bool {

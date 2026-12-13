@@ -13,6 +13,7 @@
 //!      changes into a single repaint.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use crate::sidebar::{self, Sidebar, TaskRow};
 use crate::spec;
 use crate::welcome::{self, Welcome};
 use crate::widgets::*;
-use eb_api::contrib::Contribs;
+use eb_api::contrib::{Contribs, LayoutMode, WorkbenchSpec};
 use eb_api::AnswerSource;
 
 /// Widgets worth measuring in the smoke test, addressed by CSS class.
@@ -116,6 +117,16 @@ pub struct Views {
     unbuilt_note: gtk::Label,
     unbuilt_info: gtk::Box,
     unbuilt_body: gtk::Box,
+    /// Plugin workbenches by `WorkbenchSpec::id`.
+    workbenches: HashMap<String, WorkbenchPane>,
+    /// The specs, kept for `layout_mode` / `allow_chat_drawer` lookups.
+    workbench_specs: HashMap<String, WorkbenchSpec>,
+    /// Whether the chat drawer is slid out over the active workbench.
+    chat_drawer: Rc<Cell<bool>>,
+    /// Which workbench id's drawer currently parents `conversation.root`.
+    drawer_owner: RefCell<Option<String>>,
+    /// The workbench surface currently presented, if any.
+    presented_workbench: RefCell<Option<String>>,
     pub welcome_composer: Rc<Composer>,
     pub chat_composer: Rc<Composer>,
     /// Every "show sidebar" button: one per route's topbar, since only the
@@ -150,6 +161,19 @@ struct Unbuilt {
     note: gtk::Label,
     info: gtk::Box,
     body: gtk::Box,
+    reveal: gtk::Button,
+}
+
+/// A plugin-declared workbench: a topbar plus the web surface, with an
+/// optional right-hand slot that hosts the conversation view as a drawer.
+/// The surface widget itself is platform-specific (WKWebView overlay,
+/// WebView2 child, or the XEmbed socket); `surface` is the GTK widget the
+/// host aligns to.
+struct WorkbenchPane {
+    root: gtk::Box,
+    surface: gtk::Widget,
+    drawer: gtk::Box,
+    chat_toggle: Option<gtk::Button>,
     reveal: gtk::Button,
 }
 
@@ -270,6 +294,160 @@ pub(crate) fn webview_default_for(host_landed: bool, eb_preview: Option<&str>) -
 
 thread_local! {
     static PREVIEW_APPLY: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static DRAFT_APPLY: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static NAV_APPLY: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Workbench `draft_chat_prompt` actions (bridge `/action` and backend
+/// `host.action`) land in `plugin_web_server`'s draft queue on an HTTP or
+/// plugin thread. The notifier below hops to the main context, where the
+/// apply drains the queue into the chat composer — draft only, never sent.
+fn install_draft_bridge(chat_composer: Rc<Composer>, refresher: Refresher) {
+    DRAFT_APPLY.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(move || {
+            let drafts = crate::plugin_web_server::take_pending_drafts();
+            if !drafts.is_empty() {
+                chat_composer.fill(&drafts.join("\n"));
+            }
+            // A workbench-initiated draft also reveals the chat drawer (§3.4:
+            // switch drawer + prefill, still user-confirmed before send).
+            // Runs on the main thread inside the idle hop.
+            refresher.request();
+        }));
+    });
+    static WAKE: AtomicBool = AtomicBool::new(false);
+    crate::plugin_web_server::set_draft_notifier(Arc::new(|| {
+        if WAKE.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        gtk::glib::idle_add_once(|| {
+            WAKE.store(false, Ordering::Release);
+            DRAFT_APPLY.with(|slot| {
+                if let Some(apply) = slot.borrow().as_ref().cloned() {
+                    apply();
+                }
+            });
+        });
+    }));
+}
+
+/// Percent-decode one query component (`%XX` and `+` → space).
+fn pct_decode(input: &str) -> String {
+    fn hex_val(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(high), Some(low)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push(high * 16 + low);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse `eb-action://workbench/<id>?<query>` into `(id, params)`. Query
+/// pairs become a JSON object of decoded strings; anything outside the
+/// workbench grammar returns `None`.
+fn parse_eb_action_uri(uri: &str) -> Option<(String, serde_json::Value)> {
+    let rest = uri.strip_prefix("eb-action://workbench/")?;
+    let (id, query) = match rest.split_once('?') {
+        Some((id, query)) => (id, Some(query)),
+        None => (rest, None),
+    };
+    if id.is_empty() || id.contains('/') || id.contains('?') {
+        return None;
+    }
+    let mut params = serde_json::Map::new();
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            params.insert(pct_decode(key), serde_json::Value::String(pct_decode(value)));
+        }
+    }
+    Some((id.to_string(), serde_json::Value::Object(params)))
+}
+
+/// Route one parsed `eb-action:` URI: switch to the target workbench and
+/// deliver the query params to its page as a `host.context_open` SSE event.
+/// Returns whether the URI named a registered workbench.
+fn route_eb_action_uri(
+    app: &mut eb_api::model::App,
+    workbench_ids: &std::collections::HashSet<String>,
+    uri: &str,
+) -> bool {
+    let Some((id, params)) = parse_eb_action_uri(uri) else {
+        return false;
+    };
+    if !workbench_ids.contains(&id) {
+        return false;
+    }
+    app.route = Route::Workbench(id.clone());
+    crate::plugin_web_server::emit(&id, "host.context_open", params);
+    true
+}
+
+/// `eb-action:` URIs queued by plugin pages (`/action open_eb_action`) hop to
+/// the main loop here, where the route switch and the `host.context_open`
+/// emit happen on the GTK thread.
+fn install_nav_bridge(
+    store: Store,
+    refresher: Refresher,
+    workbench_ids: Rc<std::collections::HashSet<String>>,
+) {
+    NAV_APPLY.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(move || {
+            let uris = crate::plugin_web_server::take_pending_nav_uris();
+            if uris.is_empty() {
+                return;
+            }
+            let mut app = store.borrow_mut();
+            for uri in &uris {
+                route_eb_action_uri(&mut app, &workbench_ids, uri);
+            }
+            drop(app);
+            refresher.request();
+        }));
+    });
+    static WAKE: AtomicBool = AtomicBool::new(false);
+    crate::plugin_web_server::set_nav_notifier(Arc::new(|| {
+        if WAKE.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        gtk::glib::idle_add_once(|| {
+            WAKE.store(false, Ordering::Release);
+            NAV_APPLY.with(|slot| {
+                if let Some(apply) = slot.borrow().as_ref().cloned() {
+                    apply();
+                }
+            });
+        });
+    }));
 }
 
 fn install_preview_bridge(store: Store, refresher: Refresher) {
@@ -408,9 +586,27 @@ pub fn build(
     // The nav rows come from the nav plugin; their route names are copied into
     // the handler because GTK handlers are 'static.
     let routes: Vec<&'static str> = contribs.nav.iter().map(|row| row.unbuilt_route).collect();
+    let workbench_ids: Vec<String> = contribs
+        .workbenches
+        .iter()
+        .map(|spec| spec.id.clone())
+        .collect();
+    let workbench_id_set: Rc<std::collections::HashSet<String>> = Rc::new(
+        contribs
+            .workbenches
+            .iter()
+            .map(|spec| spec.id.clone())
+            .collect(),
+    );
     let nav = act1(store, &refresher, move |app, index: usize| {
         let route = routes.get(index).copied().unwrap_or("");
         app.select_nav(index, route);
+        // A nav row backed by a workbench spec routes to the web surface,
+        // not the "not built" pane. `warm` is a no-op for built-in plugins.
+        if workbench_ids.iter().any(|id| id == route) {
+            app.route = Route::Workbench(route.to_string());
+            eb_plugin_ext_loader::warm(route);
+        }
         if index == 0 {
             crate::preview_web_server::clear_stack();
         }
@@ -949,6 +1145,8 @@ pub fn build(
         contribs,
     ));
     agent.set_permission_anchor(chat_composer.root.clone().upcast());
+    install_draft_bridge(chat_composer.clone(), refresher.clone());
+    install_nav_bridge(store.clone(), refresher.clone(), workbench_id_set.clone());
 
     let chip = {
         let composer = welcome_composer.clone();
@@ -1228,6 +1426,21 @@ pub fn build(
                     refresher.request();
                 })
             },
+            // An `eb-action:` URI in an agent answer: route to the named
+            // workbench and hand the query params to its page (§3.4). The
+            // id is validated against the registered specs; unknown targets
+            // are ignored.
+            open_eb_action: {
+                let store = store.clone();
+                let refresher = refresher.clone();
+                let workbench_ids = workbench_id_set.clone();
+                Rc::new(move |uri: String| {
+                    let mut app = store.borrow_mut();
+                    route_eb_action_uri(&mut app, &workbench_ids, &uri);
+                    drop(app);
+                    refresher.request();
+                })
+            },
         },
         &chat_composer,
     );
@@ -1301,12 +1514,27 @@ pub fn build(
 
     let unbuilt = unbuilt_pane(&reveal);
 
+    // ---- plugin workbenches --------------------------------------------
+    // One stack child per contributed spec. The web surface is created once
+    // and only shown/hidden afterwards — `Views::refresh` never rebuilds it.
+    let chat_drawer = Rc::new(Cell::new(false));
+    let mut workbenches = HashMap::new();
+    let mut workbench_specs = HashMap::new();
+    for spec in &contribs.workbenches {
+        let pane = workbench_pane(spec, &reveal, &chat_drawer, &refresher);
+        workbenches.insert(spec.id.clone(), pane);
+        workbench_specs.insert(spec.id.clone(), spec.clone());
+    }
+
     // ---- stack ----------------------------------------------------------
     let stack = gtk::Stack::new();
     stack.set_transition_type(gtk::StackTransitionType::None);
     stack.add_named(&welcome.root, "welcome");
     stack.add_named(&conversation.root, "conversation");
     stack.add_named(&unbuilt.root, "unbuilt");
+    for (id, pane) in &workbenches {
+        stack.add_named(&pane.root, &format!("workbench:{id}"));
+    }
 
     // ---- paned shell ----------------------------------------------------
     // Nesting matters: the outer sash spans the full height (as the capture
@@ -1334,11 +1562,12 @@ pub fn build(
     window.add(&outer);
 
     // Collected before the view structs are moved into `Views`.
-    let reveals = vec![
+    let mut reveals = vec![
         welcome.reveal.clone(),
         conversation.reveal.clone(),
         unbuilt.reveal.clone(),
     ];
+    reveals.extend(workbenches.values().map(|pane| pane.reveal.clone()));
 
     let views = Views {
         window,
@@ -1354,6 +1583,11 @@ pub fn build(
         unbuilt_note: unbuilt.note,
         unbuilt_info: unbuilt.info,
         unbuilt_body: unbuilt.body,
+        workbenches,
+        workbench_specs,
+        chat_drawer,
+        drawer_owner: RefCell::new(None),
+        presented_workbench: RefCell::new(None),
         welcome_composer,
         chat_composer,
         reveals,
@@ -1663,6 +1897,42 @@ impl Views {
             eprintln!("refresh: begin tasks={}", app.tasks.len());
         }
 
+        // The active plugin workbench, if the route is one and its pane was
+        // actually registered (a stale id degrades to the landing page).
+        let active_workbench = match &app.route {
+            Route::Workbench(id) if self.workbenches.contains_key(id) => Some(id.clone()),
+            _ => None,
+        };
+        // `TakeoverMain` collapses the artifact panel so the workbench gets
+        // the full width; `SplitRight` leaves the normal detail logic alone.
+        let workbench_takeover = active_workbench
+            .as_ref()
+            .and_then(|id| self.workbench_specs.get(id))
+            .is_some_and(|spec| spec.layout_mode == LayoutMode::TakeoverMain);
+
+        // Draft prompts queued by plugin `host.action` / bridge `/action`
+        // prefill the chat composer — draft only, never auto-sent. The idle
+        // notifier fills eagerly and drains the queue, so `drafts_pending`
+        // (not the queue itself) is what tells this refresh a draft arrived:
+        // a draft while a workbench is showing also slides the chat drawer
+        // out (§3.4 reverse direction) — prefill visible, send needs user.
+        let drafts = crate::plugin_web_server::take_pending_drafts();
+        let drafts_pending = crate::plugin_web_server::take_drafts_pending();
+        if !drafts.is_empty() {
+            self.chat_composer.fill(&drafts.join("\n"));
+        }
+        if drafts_pending {
+            if let Some(id) = &active_workbench {
+                if self
+                    .workbench_specs
+                    .get(id)
+                    .is_some_and(|spec| spec.allow_chat_drawer)
+                {
+                    self.chat_drawer.set(true);
+                }
+            }
+        }
+
         // ---- the send button becomes stop while an answer streams -------
         let streaming = match &app.route {
             Route::Task(index) => app
@@ -1787,6 +2057,9 @@ impl Views {
             &app.workspace_folded,
             &self.workspace_fold_toggle,
         );
+        // Plugin switches move the sidebar rows before anything else reads them
+        // (spec §2.7), so this stays inside the same repaint.
+        sidebar::sync_plugin_rows(&self.sidebar);
         let sidebar_ms = if debug {
             Some(stage.elapsed().as_secs_f64() * 1000.0)
         } else {
@@ -1804,7 +2077,7 @@ impl Views {
         // slack, so a resized window cannot hand the panel 1000+ pixels.
         let width = self.window.size().0.max(spec::SIDEBAR_WIDTH + 360);
         let mut artifact = None;
-        let mut shown = "welcome";
+        let mut shown = "welcome".to_string();
         let mut conversation_ms: Option<f64> = None;
         let mut detail_ms: Option<f64> = None;
         // Which task the message list should be showing, so arriving from the
@@ -1824,7 +2097,8 @@ impl Views {
                 clear_children(&self.unbuilt_info);
                 let specialized = *name == "Experts · Skills · Connectors"
                     || *name == "Scheduled"
-                    || *name == "Library";
+                    || *name == "Library"
+                    || *name == "Plugins";
                 self.unbuilt_note.set_visible(!specialized);
                 self.unbuilt_title.set_visible(!specialized);
                 self.unbuilt_body.set_valign(if specialized {
@@ -1877,9 +2151,22 @@ impl Views {
                     );
                 } else if *name == "Library" {
                     fill_library(&self.unbuilt_info, &self.refresher, store);
+                } else if *name == "Plugins" {
+                    fill_plugins(&self.unbuilt_info, &self.refresher);
                 }
                 self.unbuilt_info.show_all();
-                shown = "unbuilt";
+                shown = "unbuilt".to_string();
+            }
+            Route::Workbench(id) => {
+                // An id with no registered pane (stale route, plugin
+                // unloaded) falls back to the landing page rather than
+                // asking the stack for a child that does not exist.
+                if self.workbenches.contains_key(id) {
+                    // `on_open` activation: the first visit spawns the plugin
+                    // process; later visits are no-ops inside the runtime.
+                    eb_plugin_ext_loader::warm(id);
+                    shown = format!("workbench:{id}");
+                }
             }
             Route::Task(index) => match app.tasks.get(*index) {
                 Some(task) => {
@@ -1891,7 +2178,7 @@ impl Views {
                     conversation::fill_messages(&self.conversation, task, opened);
                     conversation_ms = Some(paint_started.elapsed().as_secs_f64() * 1000.0);
                     artifact = task.artifact.as_ref();
-                    shown = "conversation";
+                    shown = "conversation".to_string();
                 }
                 // A stale index falls back to the landing page rather than
                 // panicking on a refresh racing a deletion.
@@ -1904,13 +2191,82 @@ impl Views {
         // switch moves them into the off-screen cache, and the landing page or
         // an unbuilt pane leaves them where they are.
 
+        // ---- workbench surfaces & chat drawer -----------------------------
+        // Present the active workbench's web surface and dismiss the rest.
+        // `present_for` runs once per activation; later refreshes only
+        // re-apply bounds, so the page never reloads.
+        for (id, pane) in &self.workbenches {
+            let key = crate::preview_host::SurfaceKey::workbench(id);
+            if active_workbench.as_deref() == Some(id.as_str()) {
+                if self.presented_workbench.borrow().as_deref() != Some(id.as_str()) {
+                    crate::preview_host::present_for(&key, &pane.surface);
+                    *self.presented_workbench.borrow_mut() = Some(id.clone());
+                } else {
+                    crate::preview_host::reposition_for(&key);
+                }
+            } else {
+                crate::preview_host::dismiss_for(&key);
+            }
+        }
+        if active_workbench.is_none() {
+            *self.presented_workbench.borrow_mut() = None;
+        }
+
+        // The chat drawer reparents `conversation.root` into the active
+        // workbench's 400px slot — the view itself is never rebuilt.
+        let want_drawer = self.chat_drawer.get()
+            && active_workbench.as_ref().is_some_and(|id| {
+                self.workbenches.contains_key(id)
+                    && self
+                        .workbench_specs
+                        .get(id)
+                        .is_some_and(|spec| spec.allow_chat_drawer)
+            });
+        let conv = self.conversation.root.clone();
+        let drawer_owner = self.drawer_owner.borrow().clone();
+        if want_drawer {
+            if drawer_owner.as_deref() != active_workbench.as_deref() {
+                if let Some(old) = drawer_owner {
+                    if let Some(pane) = self.workbenches.get(&old) {
+                        pane.drawer.remove(&conv);
+                        pane.drawer.set_visible(false);
+                    }
+                } else {
+                    // First opening: the conversation still lives in the stack.
+                    self.stack.remove(&conv);
+                }
+                if let Some(pane) = active_workbench
+                    .as_ref()
+                    .and_then(|id| self.workbenches.get(id))
+                {
+                    pane.drawer.pack_start(&conv, true, true, 0);
+                    pane.drawer.set_visible(true);
+                }
+                *self.drawer_owner.borrow_mut() = active_workbench.clone();
+            }
+            conv.set_visible(true);
+        } else if let Some(old) = drawer_owner {
+            if let Some(pane) = self.workbenches.get(&old) {
+                pane.drawer.remove(&conv);
+                pane.drawer.set_visible(false);
+            }
+            self.stack.add_named(&conv, "conversation");
+            conv.set_size_request(-1, -1);
+            conv.set_halign(gtk::Align::Fill);
+            *self.drawer_owner.borrow_mut() = None;
+        }
+        let conv_in_drawer = self.drawer_owner.borrow().is_some();
+
         // GtkStack measures every *visible* child, so leaving the landing
         // column's 800px minimum on screen would stop the conversation pane
         // shrinking to its measured 580. Only the current route stays visible.
         self.welcome.root.set_visible(shown == "welcome");
-        self.conversation.root.set_visible(shown == "conversation");
+        self.conversation.root.set_visible(shown == "conversation" || conv_in_drawer);
         self.unbuilt_root.set_visible(shown == "unbuilt");
-        self.stack.set_visible_child_name(shown);
+        for (id, pane) in &self.workbenches {
+            pane.root.set_visible(shown == format!("workbench:{id}"));
+        }
+        self.stack.set_visible_child_name(shown.as_str());
         if std::env::var_os("EB_DEBUG").is_some() {
             eprintln!(
                 "refresh: stack={:?}",
@@ -1943,7 +2299,7 @@ impl Views {
             current_task.is_some(),
             has_docs,
             preview.is_some(),
-        );
+        ) && !workbench_takeover;
         let was_open = self.detail.root.is_visible();
         if open && !was_open {
             // present() reads the body allocation. A hidden panel reports
@@ -1974,7 +2330,7 @@ impl Views {
                     current_task.is_some(),
                     has_docs,
                     preview.is_some(),
-                );
+                ) && !workbench_takeover;
             } else {
                 if let Some(settings) = gtk::Settings::default() {
                     crate::preview_web_server::set_theme_dark_shared(
@@ -2294,6 +2650,126 @@ fn unbuilt_pane(reveal: &Rc<dyn Fn()>) -> Unbuilt {
         note,
         info,
         body,
+        reveal: button,
+    }
+}
+
+/// One stack child per `WorkbenchSpec`: a slim topbar (sidebar reveal,
+/// plugin title, optional chat-drawer toggle) over the web surface, plus a
+/// 400px drawer slot the conversation view can move into.
+///
+/// The surface host is created once here. macOS overlays a `WKWebView` on
+/// `surface`; Windows parents a WebView2 to a `DrawingArea`; Linux packs an
+/// XEmbed `Socket` unless the web preview is off (`EB_PREVIEW=native`) or the
+/// session has no X11 — anything else gets an honest notice instead of a
+/// silently dead pane.
+fn workbench_pane(
+    spec: &WorkbenchSpec,
+    reveal: &Rc<dyn Fn()>,
+    chat_drawer: &Rc<Cell<bool>>,
+    refresher: &Refresher,
+) -> WorkbenchPane {
+    let root = vbox(0);
+    class(&root, "eb-content");
+
+    let button = icon_button("▶", "eb-icon", "Show sidebar");
+    hide_from_show_all(&button);
+    button.connect_clicked({
+        let reveal = reveal.clone();
+        move |_| reveal()
+    });
+
+    let topbar = hbox(0);
+    class(&topbar, "eb-content-topbar");
+    topbar.pack_start(&button, false, false, 0);
+    let title = gtk::Label::new(Some(&spec.nav_label));
+    class(&title, "eb-workbench-title");
+    topbar.pack_start(&title, false, false, 8);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    topbar.pack_start(&spacer, true, true, 0);
+
+    let chat_toggle = if spec.allow_chat_drawer {
+        let toggle = gtk::Button::with_label("Chat");
+        toggle.set_tooltip_text(Some("Toggle the chat drawer"));
+        toggle.style_context().add_class("eb-workbench-chat");
+        toggle.connect_clicked({
+            let chat_drawer = chat_drawer.clone();
+            let refresher = refresher.clone();
+            move |_| {
+                chat_drawer.set(!chat_drawer.get());
+                refresher.request();
+            }
+        });
+        topbar.pack_end(&toggle, false, false, 0);
+        Some(toggle)
+    } else {
+        None
+    };
+    root.pack_start(&topbar, false, false, 0);
+
+    let body = hbox(0);
+    body.set_vexpand(true);
+
+    let surface = vbox(0);
+    surface.set_hexpand(true);
+    surface.set_vexpand(true);
+    let key = crate::preview_host::SurfaceKey::workbench(&spec.id);
+    #[cfg(windows)]
+    {
+        let anchor = gtk::DrawingArea::new();
+        anchor.set_hexpand(true);
+        anchor.set_vexpand(true);
+        surface.pack_start(&anchor, true, true, 0);
+        crate::preview_host::attach_for(key.clone(), anchor);
+    }
+    #[cfg(target_os = "linux")]
+    // XEmbed needs the host itself on X11/XWayland (design §1.2). A pure-Wayland
+    // session gets the honest notice (the L2 managed-window fallback is a
+    // later milestone), never a socket that cannot adopt a plug.
+    if preview_defaults_to_webview() && crate::preview_linux::x11_display() {
+        let anchor = gtk::Socket::new();
+        anchor.set_hexpand(true);
+        anchor.set_vexpand(true);
+        anchor.set_can_focus(true);
+        surface.pack_start(&anchor, true, true, 0);
+        crate::preview_host::attach_socket_for(key.clone(), anchor);
+    } else {
+        let note = gtk::Label::new(Some(
+            "This workbench needs the XEmbed preview host.\n\
+             Run EvoBuddy on an X11 session (GDK_BACKEND=x11); EB_PREVIEW=native turns it off.",
+        ));
+        note.set_line_wrap(true);
+        note.set_justify(gtk::Justification::Center);
+        surface.pack_start(&note, true, true, 0);
+    }
+    body.pack_start(&surface, true, true, 0);
+
+    let surface_widget = surface.upcast::<gtk::Widget>();
+    // Keep the web surface glued to the pane: retry a present that ran before
+    // the pane had a size, and re-apply bounds on every allocation.
+    {
+        let key = key.clone();
+        let anchor = surface_widget.clone();
+        surface_widget.connect_size_allocate(move |_, _| {
+            crate::preview_host::retry_present_for(&key, &anchor);
+            crate::preview_host::reposition_for(&key);
+        });
+    }
+
+    let drawer = vbox(0);
+    drawer.set_size_request(400, -1);
+    drawer.set_hexpand(false);
+    drawer.set_visible(false);
+    body.pack_start(&drawer.clone(), false, false, 0);
+
+    root.pack_start(&body, true, true, 0);
+
+    WorkbenchPane {
+        root,
+        surface: surface_widget,
+        drawer,
+        chat_toggle,
         reveal: button,
     }
 }
@@ -3462,6 +3938,209 @@ fn open_add_skill(store: &Store, refresher: &Refresher) {
         }
     });
     window.show_all();
+}
+
+// What the page last showed: the outcome of the last management action, and the
+// runtime phases it was drawn with. Both survive the repaint they trigger.
+thread_local! {
+    static PLUGIN_NOTICE: RefCell<String> = const { RefCell::new(String::new()) };
+    static PLUGIN_SIGNATURE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn plugin_notice(message: String) {
+    PLUGIN_NOTICE.with(|notice| *notice.borrow_mut() = message);
+}
+
+/// One runtime phase, said out loud. The detail is the degrade or dead reason.
+fn plugin_phase(phase: &eb_plugin_ext_loader::Phase) -> (&'static str, String) {
+    use eb_plugin_ext_loader::Phase;
+    match phase {
+        Phase::Stopped => ("未运行", String::new()),
+        Phase::Starting => ("启动中", String::new()),
+        Phase::Ready => ("就绪", String::new()),
+        Phase::Degraded(reason) => ("降级", reason.clone()),
+        Phase::Dead(reason) => ("已退出", reason.clone()),
+    }
+}
+
+/// What the page would draw right now, as one comparable string.
+fn plugin_signature() -> String {
+    eb_plugin_ext_loader::list()
+        .into_iter()
+        .map(|entry| format!("{}:{}:{:?}", entry.id, entry.enabled, entry.phase))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// A plugin's phase moves on its own — it starts when a workbench opens it and
+/// dies when it crashes — so the badge would otherwise be a photo of the last
+/// click. Tick while the page is on screen, and repaint only when the runtime
+/// actually differs from what was drawn.
+fn watch_plugins(container: gtk::Box, refresher: Refresher) {
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1000), move || {
+        if !container.is_visible() {
+            return;
+        }
+        let seen = plugin_signature();
+        if PLUGIN_SIGNATURE.with(|slot| slot.replace(seen.clone())) != seen {
+            refresher.request();
+        } else {
+            watch_plugins(container.clone(), refresher.clone());
+        }
+    });
+}
+
+/// The 插件 page (spec §2.7): what is installed, whether it is switched on, and
+/// what its process is doing. Each control calls the loader and repaints, so
+/// enabling, disabling, rescanning and unloading need no host restart.
+fn fill_plugins(container: &gtk::Box, refresher: &Refresher) {
+    let head = hbox(10);
+    head.pack_start(&text("插件", "eb-page-title"), false, false, 0);
+    let rescan = gtk::Button::with_label("重新扫描");
+    rescan.set_valign(gtk::Align::Center);
+    let for_rescan = refresher.clone();
+    rescan.connect_clicked(move |_| {
+        let message = match eb_plugin_ext_loader::rescan() {
+            Ok(changes) => format!("扫描：{}", changes.summary()),
+            Err(reason) => format!("扫描失败：{reason}"),
+        };
+        plugin_notice(message);
+        for_rescan.request();
+    });
+    head.pack_end(&rescan, false, false, 0);
+    container.pack_start(&head, false, false, 0);
+
+    for note in [
+        eb_plugin_ext_loader::state_error(),
+        {
+            let seen = PLUGIN_NOTICE.with(|notice| notice.borrow().clone());
+            (!seen.is_empty()).then_some(seen)
+        },
+    ]
+    .into_iter()
+    .flatten()
+    {
+        container.pack_start(&text(&note, "eb-plugin-note"), false, false, 0);
+    }
+
+    let entries = eb_plugin_ext_loader::list();
+    PLUGIN_SIGNATURE.with(|slot| slot.replace(plugin_signature()));
+    watch_plugins(container.clone(), refresher.clone());
+    if entries.is_empty() {
+        container.pack_start(
+            &text(
+                "没有发现外部插件。把插件目录放进 ~/.evobuddy/plugins，然后点“重新扫描”。",
+                "eb-skill-source",
+            ),
+            false,
+            false,
+            0,
+        );
+        return;
+    }
+
+    let header = hbox(12);
+    for (label, width) in [("插件", 260), ("状态", 90), ("能力", 220), ("开关", 60)] {
+        let label = text(label, "eb-skill-stats");
+        label.set_size_request(width, -1);
+        header.pack_start(&label, false, false, 0);
+    }
+    container.pack_start(&header, false, false, 0);
+    container.pack_start(
+        &gtk::Separator::new(gtk::Orientation::Horizontal),
+        false,
+        false,
+        0,
+    );
+
+    for entry in entries {
+        let row = hbox(12);
+        class(&row, "eb-plugin-row");
+        let left = vbox(2);
+        let name = if entry.nav_label.is_empty() {
+            entry.id.clone()
+        } else {
+            format!("{} · {}", entry.nav_label, entry.id)
+        };
+        left.pack_start(&ellipsized(&name, "eb-plugin-name"), false, false, 0);
+        left.pack_start(
+            &ellipsized(
+                &format!("v{} · {}", entry.version, entry.root.display()),
+                "eb-skill-source",
+            ),
+            false,
+            false,
+            0,
+        );
+        let name_box = vbox(0);
+        name_box.set_size_request(260, -1);
+        name_box.pack_start(&left, false, false, 0);
+        row.pack_start(&name_box, false, false, 0);
+
+        let (word, detail) = plugin_phase(&entry.phase);
+        let phase_box = vbox(0);
+        phase_box.set_size_request(90, -1);
+        let badge = text(word, "eb-plugin-phase");
+        if !detail.is_empty() {
+            class(&badge, "eb-plugin-phase-warn");
+            badge.set_tooltip_text(Some(&detail));
+        }
+        badge.set_valign(gtk::Align::Center);
+        phase_box.pack_start(&badge, false, false, 0);
+        row.pack_start(&phase_box, false, false, 0);
+
+        let caps = if entry.capabilities.is_empty() {
+            "未握手".to_string()
+        } else {
+            entry.capabilities.join(" / ")
+        };
+        let caps_box = vbox(0);
+        caps_box.set_size_request(220, -1);
+        let caps_label = ellipsized(&caps, "eb-skill-source");
+        caps_label.set_valign(gtk::Align::Center);
+        caps_box.pack_start(&caps_label, false, false, 0);
+        row.pack_start(&caps_box, false, false, 0);
+
+        let actions = hbox(6);
+        actions.set_size_request(170, -1);
+        let switch = gtk::Switch::new();
+        switch.set_active(entry.enabled);
+        switch.set_valign(gtk::Align::Center);
+        switch.set_tooltip_text(Some("禁用会立刻结束该插件的子进程"));
+        let id_for_switch = entry.id.clone();
+        let for_switch = refresher.clone();
+        switch.connect_state_set(move |_switch, want| {
+            let id = id_for_switch.clone();
+            let result = if want {
+                eb_plugin_ext_loader::enable(&id)
+            } else {
+                eb_plugin_ext_loader::disable(&id)
+            };
+            plugin_notice(match result {
+                Ok(()) => format!("'{id}' 已{}", if want { "启用" } else { "禁用" }),
+                Err(reason) => format!("操作失败：{reason}"),
+            });
+            for_switch.request();
+            gtk::glib::Propagation::Proceed
+        });
+        actions.pack_start(&switch, false, false, 0);
+
+        let id_for_unload = entry.id.clone();
+        let for_unload = refresher.clone();
+        let unload = gtk::Button::with_label("卸载");
+        unload.connect_clicked(move |_| {
+            let id = id_for_unload.clone();
+            plugin_notice(match eb_plugin_ext_loader::unload(&id) {
+                Ok(()) => format!("'{id}' 已卸载；磁盘上的目录仍在，重新扫描会再登记"),
+                Err(reason) => format!("卸载失败：{reason}"),
+            });
+            for_unload.request();
+        });
+        actions.pack_start(&unload, false, false, 0);
+        row.pack_start(&actions, false, false, 0);
+
+        container.pack_start(&row, false, false, 0);
+    }
 }
 
 /// Open a task from a page that only holds the store (Library, search):

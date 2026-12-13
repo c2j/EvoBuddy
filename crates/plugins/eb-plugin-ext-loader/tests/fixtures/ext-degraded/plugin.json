@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "degraded-plugin",
+  "version": "0.9.0",
+  "nav": { "glyph": "D", "label": "Degraded", "badge": "" },
+  "workbench": {
+    "web_dir": "web",
+    "entry_html": "index.html",
+    "layout_mode": "takeover_main"
+  },
+  "backend": {
+    "command": "backend/ndjson_plugin.sh",
+    "args": [],
+    "activation": "on_open"
+  }
+}

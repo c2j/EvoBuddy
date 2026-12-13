@@ -600,6 +600,7 @@ version = "0.7.39"
 dependencies = [
  "rutis",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -624,6 +625,15 @@ name = "eb-plugin-demo-agent"
 version = "0.7.39"
 dependencies = [
  "eb-api",
+]
+
+[[package]]
+name = "eb-plugin-ext-loader"
+version = "0.7.39"
+dependencies = [
+ "eb-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -681,6 +691,7 @@ dependencies = [
  "eb-plugin-acp-agent",
  "eb-plugin-composer",
  "eb-plugin-demo-agent",
+ "eb-plugin-ext-loader",
  "eb-plugin-nav",
  "eb-plugin-notices",
  "glib",

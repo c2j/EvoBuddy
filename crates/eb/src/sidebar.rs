@@ -71,6 +71,11 @@ pub struct Sidebar {
     pub content: gtk::Box,
     pub footer: gtk::Box,
     pub nav: Vec<gtk::Button>,
+    /// Which nav rows belong to an out-of-process plugin, as `(row index, plugin
+    /// id)`. The shell hides a row whose plugin is switched off or unloaded, so
+    /// enabling and disabling need no restart (spec §2.7). The index stays
+    /// stable, which is what keeps the route table in step with the rows.
+    pub plugin_rows: Vec<(usize, String)>,
 }
 
 /// One row of the task list, flattened from application state.
@@ -140,6 +145,44 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
         content,
         footer,
         nav,
+        plugin_rows: plugin_rows(contribs),
+    }
+}
+
+/// The nav rows that belong to an out-of-process plugin, by plugin id. A
+/// manifest id is `[A-Za-z0-9_-]`, so it could match a built-in route by case;
+/// the loader refuses ids that name a built-in route, which is what keeps the
+/// built-in rows out of this list.
+fn plugin_rows(contribs: &Contribs) -> Vec<(usize, String)> {
+    let known: Vec<String> = eb_plugin_ext_loader::list()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    contribs
+        .nav
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            known
+                .iter()
+                .find(|id| *id == row.unbuilt_route)
+                .map(|id| (index, id.clone()))
+        })
+        .collect()
+}
+
+/// Follow the loader's switches (spec §2.7): a disabled or unloaded plugin loses
+/// its sidebar row, and switching it back on brings the row to the same slot.
+/// Hiding rather than removing keeps every row's index, which is how the shell
+/// maps a click to a route.
+pub fn sync_plugin_rows(sidebar: &Sidebar) {
+    for (index, id) in &sidebar.plugin_rows {
+        let Some(button) = sidebar.nav.get(*index) else {
+            continue;
+        };
+        let visible = eb_plugin_ext_loader::is_enabled(id);
+        button.set_no_show_all(!visible);
+        button.set_visible(visible);
     }
 }
 

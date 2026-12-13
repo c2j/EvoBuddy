@@ -74,6 +74,11 @@ pub struct Host {
     pub contribs: Contribs,
     /// Owns the dedicated agent thread and its tokio runtime.
     pub agent_runtime: Arc<AgentRuntime>,
+    /// The one process supervisor: external plugins and sidecars are its
+    /// managed children. Shutdown also runs through `process_supervisor::
+    /// shutdown_active`, which the GTK shutdown hook can reach.
+    #[allow(dead_code)]
+    pub process_supervisor: Arc<crate::process_supervisor::HostSupervisor>,
 }
 
 impl Host {
@@ -107,10 +112,18 @@ impl Host {
             Ordering::SeqCst,
         );
         let _ = crate::dsh_agent::enabled();
+        // The single process supervisor, provided before any plugin mounts so
+        // the ext loader (and any future sidecar user) shares it.
+        let process_supervisor = crate::process_supervisor::HostSupervisor::new();
+        eb_api::process::provide_supervisor(&ctx, process_supervisor.clone())
+            .expect("provide the process supervisor");
         let builtins: Vec<Arc<dyn EbPlugin>> = vec![
             Arc::new(eb_plugin_nav::NavPlugin),
             Arc::new(eb_plugin_notices::NoticesPlugin),
             Arc::new(eb_plugin_composer::ComposerPlugin),
+            Arc::new(eb_plugin_ext_loader::ExtLoaderPlugin::new(
+                process_supervisor.clone(),
+            )),
         ];
 
         let mut fibers = Vec::new();
@@ -140,6 +153,7 @@ impl Host {
             ctx,
             contribs,
             agent_runtime,
+            process_supervisor,
         };
         host.validate();
         host

@@ -8,38 +8,83 @@
 use crate::model::{App, PreviewMode, Route};
 use crate::preview_web_server::{FileId, PreviewText, ReadPreviewError};
 
-/// Show the web view over `anchor` (the artifact body).
-pub fn present(anchor: &gtk::Widget) {
-    crate::preview_panel::present(anchor);
-    crate::preview_web::present();
+/// Which web surface a platform host slot belongs to. `ArtifactPreview` is
+/// the CodeMirror detail panel; `Workbench(id)` is an external plugin's
+/// workbench page served by `plugin_web_server`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceKey {
+    ArtifactPreview,
+    Workbench(String),
+}
+
+impl SurfaceKey {
+    pub fn workbench(plugin_id: &str) -> Self {
+        SurfaceKey::Workbench(plugin_id.to_string())
+    }
+}
+
+/// The URL a surface loads. The artifact preview keeps its own token server;
+/// a workbench resolves through `plugin_web_server`'s capability URL.
+pub(crate) fn surface_url(key: &SurfaceKey) -> Option<String> {
+    match key {
+        SurfaceKey::ArtifactPreview => crate::preview_web_server::shared_preview_url(),
+        SurfaceKey::Workbench(id) => crate::plugin_web_server::workbench_url(id),
+    }
+}
+
+/// Show the web view for `key` over `anchor`.
+pub fn present_for(key: &SurfaceKey, anchor: &gtk::Widget) {
+    crate::preview_panel::present(anchor, key);
+    crate::preview_web::present(key);
     #[cfg(target_os = "linux")]
-    crate::preview_linux::present();
+    crate::preview_linux::present(key);
+}
+
+/// Show the artifact preview over `anchor` (the artifact body).
+pub fn present(anchor: &gtk::Widget) {
+    present_for(&SurfaceKey::ArtifactPreview, anchor);
+}
+
+pub fn dismiss_for(key: &SurfaceKey) {
+    crate::preview_panel::dismiss(key);
+    crate::preview_web::dismiss(key);
+    #[cfg(target_os = "linux")]
+    crate::preview_linux::dismiss(key);
 }
 
 pub fn dismiss() {
-    crate::preview_panel::dismiss();
-    crate::preview_web::dismiss();
-    #[cfg(target_os = "linux")]
-    crate::preview_linux::dismiss();
+    dismiss_for(&SurfaceKey::ArtifactPreview);
+}
+
+pub fn reposition_for(key: &SurfaceKey) {
+    crate::preview_panel::reposition(key);
+    crate::preview_web::reposition(key);
 }
 
 pub fn reposition() {
-    crate::preview_panel::reposition();
-    crate::preview_web::reposition();
+    reposition_for(&SurfaceKey::ArtifactPreview);
 }
 
 /// Finish a present that returned before the anchor had a size.
-pub fn retry_present(anchor: &gtk::Widget) {
-    crate::preview_panel::retry_present(anchor);
+pub fn retry_present_for(key: &SurfaceKey, anchor: &gtk::Widget) {
+    crate::preview_panel::retry_present(anchor, key);
     #[cfg(target_os = "linux")]
-    crate::preview_linux::retry_present();
+    crate::preview_linux::retry_present(key);
+}
+
+pub fn retry_present(anchor: &gtk::Widget) {
+    retry_present_for(&SurfaceKey::ArtifactPreview, anchor);
+}
+
+pub fn wake_for(key: &SurfaceKey) {
+    crate::preview_panel::wake(key);
+    crate::preview_web::wake(key);
+    #[cfg(target_os = "linux")]
+    crate::preview_linux::wake(key);
 }
 
 pub fn wake() {
-    crate::preview_panel::wake();
-    crate::preview_web::wake();
-    #[cfg(target_os = "linux")]
-    crate::preview_linux::wake();
+    wake_for(&SurfaceKey::ArtifactPreview);
 }
 
 /// Install the macOS click filter on the main window. A no-op elsewhere.
@@ -47,21 +92,38 @@ pub fn follow(window: &gtk::Window) {
     crate::preview_panel::follow(window);
 }
 
-/// Hide the macOS view while the main window is minimized.
-pub fn set_suspended(suspended: bool) {
-    crate::preview_panel::set_suspended(suspended);
+/// Hide the macOS views while the main window is minimized.
+pub fn set_suspended_for(key: &SurfaceKey, suspended: bool) {
+    crate::preview_panel::set_suspended(key, suspended);
 }
 
-/// Keep the Windows drawing area. A no-op off Windows.
+/// Hide the artifact views while the main window is minimized.
+pub fn set_suspended(suspended: bool) {
+    set_suspended_for(&SurfaceKey::ArtifactPreview, suspended);
+}
+
+/// Keep the Windows drawing area for `key`. A no-op off Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn attach_for(key: SurfaceKey, anchor: gtk::DrawingArea) {
+    crate::preview_web::attach(key, anchor);
+}
+
+/// Keep the artifact preview drawing area. A no-op off Windows.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn attach(anchor: gtk::DrawingArea) {
-    crate::preview_web::attach(anchor);
+    attach_for(SurfaceKey::ArtifactPreview, anchor);
 }
 
-/// Keep the Linux socket. `EB_PREVIEW=native` does not create one.
+/// Keep the Linux socket for `key`. `EB_PREVIEW=native` does not create one.
+#[cfg(target_os = "linux")]
+pub fn attach_socket_for(key: SurfaceKey, socket: gtk::Socket) {
+    crate::preview_linux::attach(key, socket);
+}
+
+/// Keep the artifact preview socket. `EB_PREVIEW=native` does not create one.
 #[cfg(target_os = "linux")]
 pub fn attach_socket(socket: gtk::Socket) {
-    crate::preview_linux::attach(socket);
+    attach_socket_for(SurfaceKey::ArtifactPreview, socket);
 }
 
 /// Runs when an embed failure is noticed after `refresh` has returned.

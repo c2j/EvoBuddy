@@ -772,6 +772,18 @@
    "version": "1.0.20"
   },
   {
+   "bom-ref": "pkg:cargo/eb-plugin-ext-loader@0.7.39",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "name": "eb-plugin-ext-loader",
+   "purl": "pkg:cargo/eb-plugin-ext-loader@0.7.39",
+   "type": "library",
+   "version": "0.7.39"
+  },
+  {
    "bom-ref": "pkg:cargo/encoding_rs@0.8.44",
    "licenses": [
     {
