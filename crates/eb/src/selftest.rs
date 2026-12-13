@@ -16,9 +16,10 @@
 //! be photographed too.
 //!
 //! `EB_ASSERT=1` turns the printed geometry report into an exit-code check (the
-//! CI verify scripts use it), and `EB_CLICK_ASSERT=1` does the same for the
-//! click audit's stable observations. Both skip values that move with the window
-//! server, fonts or layout timing.
+//! CI verify scripts use it) and does the same for the plugin flow's route
+//! check; `EB_CLICK_ASSERT=1` does it for the click audit's stable observations.
+//! All of them skip values that move with the window server, fonts or layout
+//! timing.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -273,6 +274,10 @@ struct Step {
 /// Counted across the audit; `EB_CLICK_ASSERT=1` turns a non-zero count into a
 /// failing exit status at the end.
 static CLICK_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Counted by the plugin flow's own assertions (`EB_ASSERT=1` turns the count
+/// into a failing exit status), kept apart from the click audit's counter.
+static PLUGIN_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// The observations that must hold for each step. Deliberately *not* the whole
 /// line: toplevel counts, popover coordinates and the code pane's measured
@@ -1855,7 +1860,11 @@ fn build_steps() -> Vec<Step> {
 // The host is never restarted, so a step that only works on paper shows up here
 // as a row that will not move. Each step photographs the window and prints what
 // the loader, the sidebar and `ps` agree on; `ps` is the only one of the three
-// that can see a child process the loader has forgotten about.
+// that can see a child process the loader has forgotten about. The last step
+// leaves the management page and opens the plugin's own workbench, because the
+// management page lives inside the `unbuilt` placeholder pane and its route name
+// says nothing about the web host. With `EB_ASSERT=1` a workbench route that does
+// not move is an exit status, not a line of output.
 
 struct PluginFlow {
     label: &'static str,
@@ -1957,6 +1966,18 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             }),
             observe: Rc::new(observe_plugins),
         },
+        // The step before this one never opens the page it manages: the 插件 page is
+        // painted inside the `unbuilt` placeholder pane, so its route name proves nothing
+        // about the web host. Click the plugin's own row and read back the shell's answer.
+        PluginFlow {
+            label: "9-workbench",
+            settle: 2500,
+            act: Rc::new(|views| match plugin_nav_button(views) {
+                Some((button, _)) => click(&button.upcast(), &views.window),
+                None => eprintln!("plugin: no plugin nav row is showing"),
+            }),
+            observe: Rc::new(observe_workbench),
+        },
     ];
     drive_plugin_flow(
         views.clone(),
@@ -1977,6 +1998,16 @@ fn drive_plugin_flow(
     let position = index.get();
     if position >= steps.len() {
         println!("plugin: --- end ---");
+        let failures = PLUGIN_FAILURES.load(Ordering::SeqCst);
+        if assert_requested() {
+            if failures == 0 {
+                println!("plugin: assertions passed ({} steps)", steps.len());
+            } else {
+                eprintln!("plugin: {failures} assertion(s) failed");
+                application.quit();
+                std::process::exit(1);
+            }
+        }
         application.quit();
         return;
     }
@@ -1999,6 +2030,75 @@ fn drive_plugin_flow(
             drive_plugin_flow(views_after, steps_after, index_after, application, dir_after);
         },
     );
+}
+
+/// The sidebar row belonging to an enabled out-of-process plugin, with its id.
+/// The row list keeps the nav index, so a disabled row is skipped: only a visible
+/// row can be clicked into a route.
+fn plugin_nav_button(views: &Views) -> Option<(gtk::Button, String)> {
+    views
+        .sidebar
+        .plugin_rows
+        .iter()
+        .find(|(_, id)| eb_plugin_ext_loader::is_enabled(id))
+        .and_then(|(index, id)| {
+            views
+                .sidebar
+                .nav
+                .get(*index)
+                .map(|button| (button.clone(), id.clone()))
+        })
+}
+
+/// Whether the shell should have handed a Linux workbench pane a real web host.
+/// Off Linux the host is in-process, so the answer is always yes.
+fn workbench_host_expected() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::shell::preview_defaults_to_webview() && crate::preview_linux::x11_display()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// The workbench route plus the host signal: the stack child name, and whether an
+/// XEmbed helper process is a child of this host. Only the route is asserted; a
+/// desktop without WebKitGTK legitimately has no helper, so the two columns after it
+/// are for whoever reads the log.
+fn observe_workbench(views: &Views) -> String {
+    let shown = views
+        .stack
+        .visible_child_name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "<none>".into());
+    let helpers = host_children()
+        .into_iter()
+        .filter(|line| line.contains("eb-preview-helper"))
+        .count();
+    let host = workbench_host_expected();
+    if eb_plugin_ext_loader::list().is_empty() {
+        // A host with no plugin registered has nothing to open. That is the clean
+        // install leg, not a broken workbench route, so report and move on.
+        return format!("route={shown} want=<none> plugin_absent=true host_expected={host} helper_children={helpers}");
+    }
+    match plugin_nav_button(views) {
+        Some((_, id)) => {
+            let want = format!("workbench:{id}");
+            if shown != want {
+                eprintln!("plugin: ASSERT open '{id}' shows stack child '{shown}', want '{want}'");
+                PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
+            }
+            format!("route={shown} want={want} host_expected={host} helper_children={helpers}")
+        }
+        None => {
+            // Registered, enabled, no row: the sidebar and the loader disagree.
+            eprintln!("plugin: ASSERT no enabled plugin row to open the workbench from");
+            PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
+            format!("route={shown} want=<none> host_expected={host} helper_children={helpers}")
+        }
+    }
 }
 
 /// Everything the page and the runtime should agree on after a management step.

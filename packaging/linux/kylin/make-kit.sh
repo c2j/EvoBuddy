@@ -1,7 +1,7 @@
 #!/bin/bash
 # Assemble a self-contained Kylin verification kit out of what the repository
 # already produced: the Debian 10 bundle in dist/, the reference plugin example,
-# and the two on-machine check scripts. The result is a directory you can tar,
+# and the three on-machine check scripts. The result is a directory you can tar,
 # scp to a Phytium/Kunpeng Kylin box, and run scripts without any network.
 #
 #   bash make-kit.sh [kit-dir]              # default: <repo>/../evobuddy-kylin-kit
@@ -35,9 +35,21 @@ mkdir -p "$kit"/{app,plugins/hello-workbench,scripts,evidence}
 rm -rf "$kit/app"; cp -a "$dist/app" "$kit/app"
 cp -f "$dist"/*.tar.gz "$dist"/*.AppImage "$dist"/*.sha256 "$kit"/ 2>/dev/null || true
 cp -f "$dist"/render-*.png "$kit/evidence/" 2>/dev/null || true
-cp -f "$here"/kylin-run.sh "$here"/kylin228-run.sh "$kit/scripts/"
+cp -f "$here"/kylin-run.sh "$here"/kylin228-run.sh "$here"/kylin-two-intents.sh "$kit/scripts/"
 chmod 755 "$kit"/scripts/*.sh
 cp -f "$here"/kit-README.md "$kit/README.md"
+cp -f "$here"/kylin-TWO-INTENTS.md "$kit/TWO-INTENTS.md"
+
+# The docs name the kit tarball after the source head they were built from, so
+# the staged copies carry the real short hash rather than the template's stub.
+head_short=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "")
+if [ -n "$head_short" ]; then
+  sed -i '' "s/__HEAD__/$head_short/g" "$kit/README.md" "$kit/TWO-INTENTS.md" 2>/dev/null \
+    || sed -i "s/__HEAD__/$head_short/g" "$kit/README.md" "$kit/TWO-INTENTS.md"
+  echo "  docs stamped with head $head_short"
+else
+  echo "  WARNING: no git head; the docs keep the __HEAD__ stub"
+fi
 
 echo "== plugin example =="
 rm -rf "$kit/plugins/hello-workbench"
@@ -69,4 +81,4 @@ fi
 echo "== result =="
 du -sh "$kit"
 ls "$kit" | sed 's/^/  /'
-echo "next: tar czf ../evobuddy-kylin-kit.tar.gz --exclude app -h $(basename "$kit")"
+echo "next: tar czf ../$(basename "$kit").tar.gz --exclude app -h $(basename "$kit")"

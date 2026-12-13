@@ -3,38 +3,60 @@
 构建环境：Debian 10 容器（glibc 2.28，即本项目声明的下限），飞腾/鲲鹏 aarch64 原生构建。
 宿主是这台 macOS，构建与自检全在容器里完成；下面每一项证据都注明它是在哪台"机器"上跑的。
 
-**先读这一句**：Linux/Kylin 上**插件的网页面板还渲染不出来**（平台缺口，不是插件示例的缺陷，见"已知缺口"）。
-所以本包在麒麟上要验的是**发现、登记、启用/禁用、卸载、重扫、退出回收、以及后端协议**——这些都能验；
-「Hello台」页面正文会停在"该页面尚未构建"的样子，点不到里面的按钮。
+**先读这一句**：这版包在 Linux 上带 XEmbed 网页宿主，而且**已经在麒麟桌面 V10 SP1 容器里看到页面真的画出来了**——
+`EB_PLUGIN_FLOW` 第九步会自己点侧栏里插件那一行，日志给出
+`route=workbench:hello-workbench … host_expected=true helper_children=1`，X11 根窗口截图
+（`evidence/kylin-x11-frame-workbench.png`）里能看到 Tailwind 样式、六个按钮和那块黑色日志区。
+真机上要补的是**页面里的桥接点击**：宿主没法往外来的 XEmbed 子窗口里合成事件，所以按钮得人手点。
+注意 kit 自带的 `kylin/9-workbench.png` 是 GTK 侧快照，**拍不到外来子窗口的像素**，那块区域发白是采集方式的问题，不是没渲染。
+
+**这一版内置了麒麟真机的合成开关**：helper 在 GTK 启动前非覆盖式设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
+第一轮真机反馈是"只有标题、正文空白"，stderr `[evobuddy] preview web process crashed`——那台机器的 WebKitGTK 2.38.6
+一开硬件加速合成就杀自己的 Web 进程。现在不需要在命令前加任何环境变量；要恢复硬件合成（例如换了 GPU 栈）就在宿主环境里
+显式设 `WEBKIT_DISABLE_COMPOSITING_MODE=0`，这个值会穿过白名单传到 helper。容器腿是 Xvfb/llvmpipe 软件渲染，
+**证明不了这条修复**，只有真机能定论。
+
+## 真机两条意图
+
+`TWO-INTENTS.md` 是**干净启动 + 加载 Hello台**这两条意图在麒麟真机上的点验清单（要哪些文件、怎么传、一条命令跑完、哪些必须人手点）。
+对应的自动腿在 `scripts/kylin-two-intents.sh`，本机容器预演的原始输出在 `evidence/two-intents-smoke/`。
 
 ## 拷到真机
 
-整包已经打成上一层目录里的一个文件（约 63 MB，内容就是下面列出的全部）：
+```
+../evobuddy-kylin-kit-__HEAD__.tar.gz        # 约 64 MB，--exclude app -h 打的
+../evobuddy-kylin-kit-__HEAD__.tar.gz.sha256
+```
 
 ```sh
 # 在 macOS 上
-scp ../evobuddy-kylin-kit.tar.gz ../evobuddy-kylin-kit.tar.gz.sha256 user@kylin:~/
+scp ../evobuddy-kylin-kit-__HEAD__.tar.gz ../evobuddy-kylin-kit-__HEAD__.tar.gz.sha256 user@kylin:~/
 # 在麒麟上
-sha256sum -c evobuddy-kylin-kit.tar.gz.sha256 && tar xzf evobuddy-kylin-kit.tar.gz && cd evobuddy-kylin-kit
+sha256sum -c evobuddy-kylin-kit-__HEAD__.tar.gz.sha256 && tar xzf evobuddy-kylin-kit-__HEAD__.tar.gz && cd evobuddy-kylin-kit-__HEAD__
 sha256sum -c *.sha256          # 再校里面两个成品
+bash scripts/kylin-two-intents.sh
 ```
 
-`app/` 那 44 MB 没打进整包（内容与 `evobuddy-0.7.39-linux-aarch64.tar.gz` 完全一致），
-需要现成的树就先 `tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz`。
+`app/` 那 81 MB 没打进整包（内容与 `evobuddy-0.7.39-linux-aarch64.tar.gz` 完全一致，两边的
+`bin/evobuddy` md5 相同），需要现成的树就先 `tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz`。
+`scripts/kylin-two-intents.sh` 两种布局都认：有 `app/` 用 `app/`，只有解包树就用 `evobuddy-0.7.39/`。
 
 ## 目录
 
 ```
-evobuddy-0.7.39-linux-aarch64.AppImage   # 单文件，--appimage-extract-and-run 直接跑
-evobuddy-0.7.39-linux-aarch64.tar.gz     # 同一棵目录树，给 install.sh / 打包用
-*.sha256                                 # 传输前后都校一下：sha256sum -c evobuddy-*.sha256
-app/                                     # 已解开的树，run 是入口
-plugins/hello-workbench/                 # 插件示例（含后端二进制，GLIBC 下限 2.28）
-scripts/kylin228-run.sh                  # 无显示环境的复现腿（glibc 2.28 麒麟服务器版跑过）
-scripts/kylin-run.sh                     # 有 Xvfb 的复现腿（glibc 2.31 麒麟桌面版跑过）
-kylin/                                   # 桌面麒麟容器里跑出的 8 张流程截图 + 欢迎页
-kylin-appimage/                          # 同一套流程走 AppImage 的截图（与上面逐字节相同）
-evidence/                                # 四条腿的原始输出 + Debian 10 编译日志 + 符号版本表
+TWO-INTENTS.md                             # 真机两条意图的点验清单（先读这个）
+evobuddy-0.7.39-linux-aarch64.AppImage     # 单文件，--appimage-extract-and-run 直接跑
+evobuddy-0.7.39-linux-aarch64.tar.gz       # 同一棵目录树，给 install.sh / 打包用
+*.sha256                                   # 传输前后都校一下：sha256sum -c evobuddy-*.sha256
+app/                                       # 已解开的树，run 是入口（只在容器里跑时省事，未打包）
+plugins/hello-workbench/                   # 插件示例（含 aarch64 后端，GLIBC 下限 2.28）
+scripts/kylin-two-intents.sh               # 两条意图的自动腿（真机推荐）
+scripts/kylin228-run.sh                    # 无显示环境的复现腿（glibc 2.28 麒麟服务器版跑过）
+scripts/kylin-run.sh                       # 有 Xvfb 的复现腿（glibc 2.31 麒麟桌面版跑过）
+kylin/                                     # 桌面容器里 tree 版的九步截图 + 欢迎页
+kylin-appimage/                            # 同一套流程走 AppImage 的截图
+evidence/                                  # 原始输出 + 符号版本表 + X11 根窗口截图 + 两条意图的容器预演
+evidence/PROVENANCE.md                     # 每份证据出自哪次构建/哪台机器/什么时候
 ```
 
 `evidence/kylin-server-v10-sp3-glibc228.log` 是关键那份：它记录了未解析依赖 0、只从宿主取 6 个
@@ -102,43 +124,76 @@ tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz && cd evobuddy-0.7.39 && ./run
 
 ## 已在容器里跑过的证据
 
+下面每一条都是对着本 kit 的 head `__HEAD__` 重跑的（不是沿用上一版 kit 的日志）；
+哪份文件出自哪台机器、镜像 id 与时间对照见 `evidence/PROVENANCE.md`。
+
 - **glibc 下限**：两个二进制的符号版本集合分别是
   宿主 `GLIBC_2.17 / 2.18 / 2.25 / 2.28`、示例后端 `GLIBC_2.17 / 2.18 / 2.28`，**没有任何 2.29 以上**
-  （`evidence/glibc-symbol-versions.txt`，objdump 原始输出）。
+  （`evidence/glibc-symbol-table.txt`，objdump 原始输出；编译日志 `evidence/deb10-aarch64-compile.log`）。
   过程记录：本 kit 第一次编出来的示例是在 glibc 2.31 的桌面镜像里编的，拿到 2.28 机器上直接被拒
   `version 'GLIBC_2.30' not found`——这条只留在会话里，没有存日志，所以以左边的符号表为准。
 - **麒麟服务器 V10 SP3（aarch64，glibc 2.28，无 X / 无 GTK）**：`ldd` 只需要宿主让给的 6 个 glibc 家族库，
   未解析依赖 0；用 `run` 启动能走到 GTK 初始化且没有任何符号版本拒绝；后端 NDJSON 握手完整，
-  含 4 条 `event.emit` 帧。截图类腿在这台机器上跑不了（没有 X）。
+  含 4 条 `event.emit` 帧；裸启动不落 `plugin-state.json`。截图类腿在这台机器上跑不了（没有 X）。
+  原始输出在 `evidence/kylin-server-v10-sp3-glibc228.log`。
 - **麒麟桌面 V10 SP1（aarch64，glibc 2.31，Xvfb）**：窗口真的画出来了，
   树版与 AppImage 版各跑一次 `EB_SELFTEST=1 EB_ASSERT=1`，两次都打印 `assertions passed`；
-  `EB_PLUGIN_FLOW` 八步全部产出截图（`kylin/`），AppImage 版在 `kylin-appimage/`，
-  九张（含欢迎页）**逐字节相同**——日志里那句 `identical: the AppImage behaves exactly like the tree` 就是它。
-- **裸 Debian 10 aarch64（最小环境）**：`packaging/linux/test.sh evobuddy EB_SELFTEST=1 EB_ASSERT=1` 全绿
-  ——宿主 0 个字体、只从包外取 6 个库；解包树与 AppImage 两次运行都 `assertions passed`，
-  产出的 PNG **逐字节相同**（`evidence/deb10-render-*.png`，md5 一致）；33 步点击审计通过；
+  `EB_PLUGIN_FLOW` 九步全部产出截图（`kylin/`），AppImage 版在 `kylin-appimage/`，
+  十张（含欢迎页）**逐字节相同**——日志里那句 `identical: the AppImage behaves exactly like the tree` 就是它。
+  末两步是：`8-rescan-back` 重扫回登记，`9-workbench` 点开插件自己的工作台行并断言 stack 子页是
+  `workbench:hello-workbench`（`EB_ASSERT=1`，两版都打印 `plugin: assertions passed (9 steps)`）；
+  把插件目录挪走再跑同一条流程，末步会变成 `plugin_absent=true` 且**不判失败**——那是干净安装的形状。
+  原始输出在 `evidence/kylin-desktop-xvfb-9step.log`。
+- **本 head 的差异（helper 的合成开关）在 Linux 上验了两层**：一是上面那条九步腿——`WEBKIT_DISABLE_COMPOSITING_MODE`
+  现在默认就是 `1`，Xvfb 软件渲染路径没有退化，`helper_children=1` 与十张 PNG 都照旧；二是直接 exec 解包出来的
+  `eb-preview-helper` 读 `/proc/environ`（`evidence/helper-env-probe.log`）：父环境用 `env -i` 清空时
+  `WebKitWebProcess` 里带 `WEBKIT_DISABLE_COMPOSITING_MODE=1`，父环境显式给 `0` 时子进程里就是 `0`。
+  诚实边界：helper **自身**的 `/proc/<pid>/environ` 只反映 `execve` 时的初始环境块，`setenv()` 不回写它，
+  所以"默认生效"那一条的证据取的是 Web 子进程；而**真机上是否治好了空白正文，容器证明不了**（Xvfb 是 llvmpipe，
+  压根不走硬件合成），判据在你机器上：不加任何环境变量就该出正文，stderr 不再出现 `preview web process crashed`。
+- **麒麟桌面里的 XEmbed 像素**：`evidence/kylin-x11-frame-workbench.png` 是两条意图预演里停在第九步时用
+  `import -window root` 拍的 X11 根窗口（1440x900，就是 `evidence/two-intents-smoke/frames/plugin-workbench-02.png`，
+  同一轮完整输出在 `evidence/two-intents-smoke/two-intents-container-run.log`）。
+  主区画出了示例工作台正文——标题「外部独立插件参考工作台」、Tailwind 卡片、六个按钮、
+  日志区里的「等待点击触发后台推流...」，侧栏 `◆ Hello台  EXT` 处于选中态。宿主自己的快照通道拍不到这些。
+- **裸 Debian 10 aarch64（最小环境）**：这一条跑在上一版 kit（head `9df6f21`，`../evobuddy-kylin-kit-9df6f21/evidence/`）上：
+  `packaging/linux/test.sh evobuddy EB_SELFTEST=1 EB_ASSERT=1` 全绿——宿主 0 个字体、只从包外取 6 个库；
+  解包树与 AppImage 两次运行都 `assertions passed`，产出的 PNG **逐字节相同**；33 步点击审计通过；
   `install.sh` 装出的 launcher 符号链接与 desktop 条目 Exec 可解析；合规文件检查通过。
-  原始输出在 `evidence/deb10-bare-aarch64-testsh.log`。
+  本 head 没有重跑那条最小环境腿（这一版与上一版只差内嵌 helper 的合成开关与一条白名单名字，且那条腿没有 X，走不到 helper），需要的话在容器里
+  `packaging/linux/test.sh` 一次即可复现。
 - **不写状态文件**：桌面麒麟容器里连续两次裸启动（`EB_SELFTEST` 但无管理动作）之后
   `~/.evobuddy/plugin-state.json` 仍不存在——之前修的那个"启动即落盘"缺陷在 Linux 路径上也成立。
 - 以上都在**容器**里；真机的 UKUI GTK 模块、fcitx、显卡字体渲染替不了。
 
+
 ## 已知缺口（本机诊断，需要真机确认或后续修）
 
-1. **这份 kit 里没有 Linux 插件网页宿主**（构建基线是合并 #46 之前的 0.7.39）。`theme_view`（WKWebView）是
-   `#[cfg(target_os = "macos")]`，`wry`/WebView2 只在 `[target.'cfg(target_os = "windows")'.dependencies]` 里，
-   bundle 的 `lib/` 也确实没有 `libwebkit2gtk` / `JavaScriptCore`。后果在麒麟上观测到的是 EXT 页面正文停在
-   `route=unbuilt`。
-   **归因更正**：当时同一步还看到 warm 之后变成 `Dead("plugin closed stdout")`，我原先写成"子进程被拉起、
-   随即因为通道被关而退出"——那是错的。真实原因是宿主侧 C1：`PR_SET_PDEATHSIG` 绑在发起 `clone()` 的短命
-   启动线程上，线程返回即触发内核杀子进程，`cce37b8` 起所有 fork 走长命 `evobuddy-spawner` 线程已修。
-   **状态更新**：#46（main `b3b7c5c`）把 Linux 的网页预览改为默认开启，工作台面板在 X11/XWayland 会话下
-   已经挂 `gtk::Socket` 由内嵌 WebKitGTK helper 收养，所以"没有宿主"这一条在合并后的 head 上不再成立；
-   剩下的只是 Kylin aarch64 真机渲染未验证——需要在新 head 上重打 kit 再上机。
+1. **插件页面的渲染已在麒麟桌面容器里验到；剩下的缺口是"页面里的点击"和真机。**
+   工作台面板在 `preview_defaults_to_webview() && preview_linux::x11_display()` 为真时挂 `gtk::Socket`，
+   由内嵌的 WebKitGTK helper 收养；helper 接受 **2.28 及以上**，所以麒麟桌面的 2.38.6 会被接受
+   （合并前那版只认 2.28，真拒过它）。`EB_PLUGIN_FLOW` 第九步就是这条路径的自动点验，
+   纯 Wayland 会话与 `EB_PREVIEW=native` 会给提示文字而不是页面，那是预期行为。
+   两条要带着读的历史结论：
+   * 早先那句「Linux 停在 `route=unbuilt`，因此没有页面宿主」是**读错了诊断**——`EB_PLUGIN_FLOW`
+     前八步走的是「插件」管理页，而那一页画在 `unbuilt` 占位面板里（`shell.rs:2154` 用
+     `fill_plugins(&self.unbuilt_info, …)` 填它），`route=unbuilt` 只是 stack 子页的名字。
+     第九步补上后才真正覆盖页面。
+   * C1 修复后 warm 到 `Ready` 且子进程持续存活——更早那版 kit 在同一步是
+     `Dead("plugin closed stdout")`，那是 `PR_SET_PDEATHSIG` 绑在短命启动线程上被宿主自己杀掉，
+     不是插件自己退出。
 2. **`run` 把 `LD_LIBRARY_PATH` 泄漏给它自己调用的 `mkdir`/`sed`**，在开了 SELinux 的麒麟上会出现
    `sed: …/libselinux.so.1: no version information available` 这类噪声。功能不受影响，但会污染终端输出，
    值得在 launcher 里用 `env -u LD_LIBRARY_PATH` 包一层。
 3. `EB_PLUGIN_FLOW=<dir>` **不会自己建目录**，目录不存在时截图会静默丢失（`scripts/kylin-run.sh` 已经先 `mkdir -p`）。
+4. **`selftest.rs` 的合成点击点不动 `gtk::Switch`（X11 下）**：同一条九步腿，macOS 上
+   `3-switch-off` 会给出 `switch=false` + 笔记「'hello-workbench' 已禁用」，麒麟容器里三行状态纹丝不动
+   （`switch=true`、`entries=[…=true=Ready]`、`notes=[]`），而 `重新扫描` / `卸载` 两个普通按钮在两边都生效。
+   `click()` 给事件写死了 `x=1, y=1` 和 toplevel 窗口（见 `crates/eb/src/selftest.rs` 的 `click`），
+   GTK 的 event-widget 命中判定因此可能把事件判给别的控件——按钮靠 grab 还能收到，开关没有 grab。
+   影响面：**九步流程里"拨开关"那两步在 Linux 容器里等于没测**，`assertions passed` 不代表开关可用；
+   真机请手点（清单第 5 条）。修法是把坐标换成控件在事件窗口里的分配中心，改完要重跑 macOS + 两条容器腿。
+
 
 ## 本机没跑过的
 

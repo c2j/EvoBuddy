@@ -129,6 +129,13 @@ int main(void) {
   unsigned long plug_id;
   GIOChannel *channel;
 
+  /* Kylin Desktop V10 SP1 (WebKitGTK 2.38.6, Phytium/Kunpeng GPU + UKUI
+     compositing) kills its web process the moment accelerated compositing is
+     on; the software path paints the same page. Default it off before GTK
+     starts so the web process inherits it. `overwrite` is 0, so an explicit
+     value from the host — including 0 — still wins. */
+  setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
+
   if (read_line(STDIN_FILENO, g_url, sizeof g_url) != 0 || strncmp(g_url, "PLUG_URL ", 9) != 0) {
     say("REFUSE no-url");
     return 2;

@@ -52,8 +52,9 @@ xvfb-run -a --server-args="-screen 0 1920x1080x24" \
   env EB_SELFTEST=1 EB_ASSERT=1 EB_SHOT="$shots/00-welcome.png" "$prefix/run" 2>&1 | sed 's/^/  /'
 
 echo "== plugin flow under Xvfb (tree) =="
+# EB_ASSERT=1 so the workbench step's route check is an exit status, not a line.
 xvfb-run -a --server-args="-screen 0 1920x1080x24" \
-  env EB_PLUGIN_FLOW="$shots" "$prefix/run" 2>&1 | sed 's/^/  /'
+  env EB_PLUGIN_FLOW="$shots" EB_ASSERT=1 "$prefix/run" 2>&1 | sed 's/^/  /'
 
 if [ -n "$appimage" ] && [ -f "$appimage" ]; then
   magic=$(head -c 10 "$appimage" | od -An -tx1 | tr -d ' \n')
@@ -63,7 +64,7 @@ if [ -n "$appimage" ] && [ -f "$appimage" ]; then
       env EB_SELFTEST=1 EB_ASSERT=1 EB_SHOT="$shots_appimage/00-welcome.png" \
       "$appimage" --appimage-extract-and-run 2>&1 | sed 's/^/  /'
     xvfb-run -a --server-args="-screen 0 1920x1080x24" \
-      env EB_PLUGIN_FLOW="$shots_appimage" "$appimage" --appimage-extract-and-run 2>&1 | sed 's/^/  /'
+      env EB_PLUGIN_FLOW="$shots_appimage" EB_ASSERT=1 "$appimage" --appimage-extract-and-run 2>&1 | sed 's/^/  /'
     echo "== tree vs AppImage renders =="
     same=yes
     for f in "$shots"/*.png; do

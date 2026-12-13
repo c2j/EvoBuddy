@@ -211,9 +211,15 @@ EVOBUDDY_PLUGIN_DIRS=<插件根> EB_PLUGIN_FLOW=<截图目录> cargo run
 ```
 
 它依次打开「插件」页、拉起后端、关掉开关、重新扫描、打开开关、再拉起、卸载、再扫描，
-每一步打印 loader 的登记、侧边栏行的可见性、页面上的提示，以及 **`ps` 看到的宿主子
+最后**点开插件自己的工作台行**（`9-workbench`）——前八步都在「插件」管理页里，那一页画在
+`unbuilt` 占位面板中，它的 `route=` 证明不了页面宿主；只有第九步能看到 stack 子页是否变成
+`workbench:<id>`。每一步打印 loader 的登记、侧边栏行的可见性、页面上的提示，以及 **`ps` 看到的宿主子
 进程**，并把窗口拍进 `<截图目录>/<步骤>.png`。子进程是否回收以 `ps` 为准，而不是以
-loader 自己的记账为准。
+loader 自己的记账为准。第九步额外打印 `host_expected=`（Linux 上是否本该有 XEmbed 宿主）与
+`helper_children=`（helper 进程是否在跑）；一个插件都没登记时打印 `plugin_absent=true` 并跳过断言，
+所以干净安装那条腿也能跑。加 `EB_ASSERT=1` 时，登记了插件却没能切到工作台路由就是退出码 1。
+**别用这些 PNG 判断页面有没有渲染**：它们是宿主侧的 GTK 快照，拍不到外来的 XEmbed 子窗口；
+要像素证据得抓 X11 根窗口（`import -window root`）。
 
 
 ---
@@ -342,7 +348,8 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   `plugin.action_rejected`）。后端在 `system.init` 里显式声明 `capabilities`。
 * 挂载调试：`EVOBUDDY_PLUGIN_DIRS=<插件根> cargo run`（**debug 构建**）。
 * 管理链路点验：再加 `EB_PLUGIN_FLOW=<截图目录>`，宿主自己走完「打开插件页 → 拉起后端
-  → 禁用 → 重扫 → 启用 → 再拉起 → 卸载 → 再重扫」，每步打印 loader 登记、侧边栏行可见性
+  → 禁用 → 重扫 → 启用 → 再拉起 → 卸载 → 再重扫 → 点开插件自己的工作台行」，每步打印 loader
+  登记、侧边栏行可见性
   和 `ps` 看到的宿主子进程，并落一张 PNG。与 `EB_SHOT` 同一套 harness（`selftest.rs`），
   §2.7 的边界靠它复现。
 * 纯浏览器调试：实例仓库 `web/dev-bridge.js` 在 `vite dev` 下重放宿主这一侧
@@ -373,7 +380,7 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 | M1.5 | 本文 | 与 `runtime.rs` / `spool.rs` / `plugin_web_server.rs` 逐条对照；示例只读本文与本仓库 |
 | M1.6 | §2.5 + `crates/plugins/eb-plugin-ext-loader/src/spool.rs` | ext-loader 51/0：12 MiB 参数、3 MiB 结果、2 MiB 事件均经引用送达；逃逸、符号链接、半写、超限、畸形、TTL 清扫、并发溢写各有用例；浏览器实测 spool 事后为空 |
 | M1.7 | `crates/eb/assets/eb-bridge.js` ↔ 示例 `web/eb-bridge.js` | 同一份字节；`vite build` 产物不含 dev 代码（grep `dev-bridge` / `child_process` 为 0） |
-| M1.8 | §2.7 + `eb-plugin-ext-loader/src/{lib,state}.rs`、`crates/eb/src/{shell,sidebar,plugin_web_server}.rs`、`eb-plugin-nav`、`selftest.rs` 的 `EB_PLUGIN_FLOW` | 启停/重扫/卸载成为 loader 出口并有表级用例：卸载与禁用都真正回收子进程（`a_vanished_plugin_is_unloaded_and_its_child_reaped`、`disabling_ends_the_child_and_hides_every_surface` 用真实 fork+`stop_managed` 计数断言无残留）；重扫只认 `root`/`version` 变化，同名同版本不动；禁用记录在重扫后仍然生效、插件消失后自动清除；状态文件原子写、损坏时退回“全部启用”并显示原因；`/action` 随页面可达性一起失效。**GTK 真机点验已过**（macOS，八步链路见 §2.7）：`ps` 只在 `warm` 之后看到 `bin/evobuddy-ext-workbench-example --stdio`，禁用与卸载后宿主子进程为 0；「插件」页的开关即时隐藏/恢复 Hello台 行，重扫保持禁用状态，卸载后重扫回“扫描：新增 hello-workbench”；预置 `disabled` 再启动则页面为关、后端拒绝拉起、且没有侧边栏行（§2.7 边界）。Kylin/Win10 仍未点验，见下 |
+| M1.8 | §2.7 + `eb-plugin-ext-loader/src/{lib,state}.rs`、`crates/eb/src/{shell,sidebar,plugin_web_server}.rs`、`eb-plugin-nav`、`selftest.rs` 的 `EB_PLUGIN_FLOW` | 启停/重扫/卸载成为 loader 出口并有表级用例：卸载与禁用都真正回收子进程（`a_vanished_plugin_is_unloaded_and_its_child_reaped`、`disabling_ends_the_child_and_hides_every_surface` 用真实 fork+`stop_managed` 计数断言无残留）；重扫只认 `root`/`version` 变化，同名同版本不动；禁用记录在重扫后仍然生效、插件消失后自动清除；状态文件原子写、损坏时退回“全部启用”并显示原因；`/action` 随页面可达性一起失效。**GTK 真机点验已过**（macOS，九步链路见 §2.7）：`ps` 只在 `warm` 之后看到 `bin/evobuddy-ext-workbench-example --stdio`，禁用与卸载后宿主子进程为 0；「插件」页的开关即时隐藏/恢复 Hello台 行，重扫保持禁用状态，卸载后重扫回“扫描：新增 hello-workbench”；预置 `disabled` 再启动则页面为关、后端拒绝拉起、且没有侧边栏行（§2.7 边界）。Kylin 桌面容器里已过九步并看到页面渲染（见下），真机与 Win10 仍未点验 |
 | M1.9 | §2.6 + §3.4 | `Phase::Degraded` 取代判死；能力交集**真正生效**（file.ref、host.action 在 runtime 内被裁剪，非装饰）；`host.action` 两个 type + `plugin.action_rejected` / `plugin.degraded` 事件；宿主侧页面动作与后端动作合并进同一条 `apply_action` 路由。测试：ext-loader 51/0（含降级 not-dead、降级拒引用、降级拒动作、动作集送达）、evobuddy 143/0（`a_backend_action_and_a_page_action_queue_the_same_way`） |
 | M1.10 | `SidecarSpec.cwd` = 插件根 | loader 用例断言子进程 cwd；示例后端用相对路径自检 |
 
@@ -384,8 +391,8 @@ Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编�
 **2026-12-13 补记（Kylin aarch64）**：已在飞腾/鲲鹏 aarch64 上按 0.7.39 打出 glibc ≤2.28 的包
 （宿主与示例后端的符号版本上限均为 `GLIBC_2.28`，无 2.29+），并在麒麟服务器 V10 SP3（2.28，无 X）
 与麒麟桌面 V10 SP1（2.31，Xvfb）两种 userland、外加裸 Debian 10 最小环境里跑过：依赖闭包无缺失、
-后端 NDJSON 握手与 `event.emit` 正常、`EB_PLUGIN_FLOW` 八步在桌面麒麟里全部产出且树版与 AppImage
-逐字节相同。复现脚本与证据见 `packaging/linux/kylin/`。
+后端 NDJSON 握手与 `event.emit` 正常、`EB_PLUGIN_FLOW` 在桌面麒麟里全部产出且树版与 AppImage
+逐字节相同（合并 #46/#47 后是九步，末步点开工作台页面）。复现脚本与证据见 `packaging/linux/kylin/`。
 
 同一轮还记了一个**平台缺口**，但当时那条只适用于 0.7.39：Linux 侧没有插件网页面板宿主
 （`theme_view` 为 macOS-only，`wry`/WebView2 在 Windows 依赖表内，bundle 不含 webkit2gtk），
@@ -398,5 +405,18 @@ Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编�
 WebKitGTK helper 收养（XEmbed 的同源/会话约束见 `docs/codemirror-preview-design.md` §1.2）。#46 把 Linux 的网页预览从 `EB_PREVIEW=webview` 显式开启
 改成默认开启，所以 X11/XWayland 会话下的 Linux 工作台页面现在按默认路径就能出宿主；纯 Wayland 会话与
 `EB_PREVIEW=native` 仍然给出明确提示而不是死面板。helper 接受 **2.28 及以上**（2.28 是麒麟下限，
-2.26 及以下仍拒绝）。**尚未验证**的是：Kylin aarch64 真机上页面实际渲染与桥接调用——kit 仍是合并前的
-构建，需要在新 head 上重打并上机跑一轮。§1/§2/§2.7 的发现、管理、协议、回收路径不受影响，均已验证。
+2.26 及以下仍拒绝）。**页面渲染本身已在麒麟桌面 V10 SP1（aarch64，glibc 2.31，WebKitGTK 2.38.6）容器里验到**：
+`EB_PLUGIN_FLOW` 的第九步点开插件自己的工作台行，日志是
+`route=workbench:hello-workbench want=workbench:hello-workbench host_expected=true helper_children=1`
+并以 `plugin: assertions passed (9 steps)` 结束（`EB_ASSERT=1`），X11 根窗口截图里能看到页面正文。
+注意宿主侧的 GTK 快照拍不到外来 XEmbed 子窗口，判断"有没有画出来"要用根窗口抓取。
+**仍未验证**的是：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）与页面内部的桥接点击——
+宿主无法向外来的 XEmbed 子窗口合成事件，按钮只能人手点。§1/§2/§2.7 的发现、管理、协议、回收路径不受影响，均已验证。
+
+**真机第一轮（麒麟桌面 V10 SP1，aarch64，WebKitGTK 2.38.6，2026-12-13）暴露的页面缺口**：工作台面板只有标题、
+正文空白，stderr 是 `[evobuddy] preview web process crashed. Showing the native view`。容器腿看不到这条——
+Xvfb 给的是 llvmpipe 软件渲染，压根不走硬件合成路径。同机 A/B 定到根因是**加速合成**：直接对 helper 单独设
+`WEBKIT_DISABLE_COMPOSITING_MODE=1` 存活、单独设 `WEBKIT_DISABLE_DMABUF_RENDERER=1` 仍 `CRASHED`；而在宿主进程环境里
+设这个变量无效，因为 helper 由 `env_clear()` + `forward_helper_env` 白名单起进程，白名单里当时没有任何 `WEBKIT_` 名字。
+SELinux 为 Disabled、`/dev/shm` 7.7G，排除这两项。修法在内嵌 helper 里：GTK 启动前非覆盖式设默认 `1`，并把该名字
+放进白名单，使显式 `0` 还能恢复硬件合成。**根因由真机数据确立；修好后的包在同一台机器上的复核仍是这一轮要做的动作**。

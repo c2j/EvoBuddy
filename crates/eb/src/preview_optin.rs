@@ -17,6 +17,11 @@ pub(crate) fn webview_default_for(host_landed: bool, eb_preview: Option<&str>) -
 /// Environment variables copied into the helper. The bundle loader path and
 /// the bundle immodule cache stay behind: a child that inherits them loads
 /// the packaged GTK and exits before `main`.
+///
+/// The `WEBKIT_` name is the opt-out for the helper's own default (see
+/// `preview_helper_linux.c`): without it here, a host that sets
+/// `WEBKIT_DISABLE_COMPOSITING_MODE=0` could never get accelerated
+/// compositing back, because the helper starts with a cleared environment.
 pub(crate) fn forward_helper_env(key: &str) -> bool {
     matches!(
         key,
@@ -35,8 +40,10 @@ pub(crate) fn forward_helper_env(key: &str) -> bool {
             | "GTK_MODULES"
             | "GDK_SCALE"
             | "GDK_DPI_SCALE"
+            | "WEBKIT_DISABLE_COMPOSITING_MODE"
     )
 }
+
 
 /// fcitx and ibus stay on the system XIM server. Anything else is left unset
 /// so the helper does not load an immodule out of the bundle.
@@ -100,6 +107,9 @@ mod tests {
         assert!(forward_helper_env("DBUS_SESSION_BUS_ADDRESS"));
         assert!(forward_helper_env("GDK_SCALE"));
         assert!(forward_helper_env("GDK_DPI_SCALE"));
+        assert!(forward_helper_env("WEBKIT_DISABLE_COMPOSITING_MODE"));
+        assert!(!forward_helper_env("WEBKIT_DISABLE_DMABUF_RENDERER"));
+
         assert!(!forward_helper_env("GSETTINGS_SCHEMA_DIR"));
         assert!(!forward_helper_env("GTK_PATH"));
         assert!(!forward_helper_env("GTK_DATA_PREFIX"));
