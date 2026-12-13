@@ -410,6 +410,7 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 | M1.9 | §2.6 + §3.4 | `Phase::Degraded` 取代判死；能力交集**真正生效**（file.ref、host.action 在 runtime 内被裁剪，非装饰）；`host.action` 两个 type + `plugin.action_rejected` / `plugin.degraded` 事件；宿主侧页面动作与后端动作合并进同一条 `apply_action` 路由。测试：ext-loader 51/0（含降级 not-dead、降级拒引用、降级拒动作、动作集送达）、evobuddy 143/0（`a_backend_action_and_a_page_action_queue_the_same_way`） |
 | M1.10 | `SidecarSpec.cwd` = 插件根 | loader 用例断言子进程 cwd；示例后端用相对路径自检 |
 | M2.1 | §2.7 的“面板要等下次启动”边界被移除 + `crates/eb/src/{shell,sidebar,selftest}.rs`、`packaging/linux/kylin/kylin-run.sh` | 宿主运行中装插件：一次重新扫描就得到 `row=Some(5) visible=true surface=true`，点开是 `stack=workbench:hello-workbench`；卸载收回行与面板（`surface=false`、`helper_children=0 backend_children=0`）且**不重启宿主**；再扫描行回到**同一索引**。macOS debug 构建与麒麟桌面 V10 SP1 容器各自 `plugin: assertions passed (7 steps)`（`EB_ASSERT=1`、腿退出 0），九步 `EB_PLUGIN_FLOW` 无退化，Linux 产物符号上限仍 `GLIBC_2.28`。真机、纯 Wayland、Win10 未点验 |
+| M2.2 | §4「token 认证的是服务器」这条边界移除 + `crates/eb/src/plugin_web_server.rs`、`crates/eb/Cargo.toml`（`sha2`）、`selftest.rs` 挂载腿的 `page=` | token 变成 `SHA-256(server_secret ‖ plugin_id)` 前 16 字节，`capability_path` 用路径里的 id 现场重算再常量时间比对，不匹配即 404（与坏 token 同形状，枚举不出装了哪些插件）。用例 `a_plugin_token_only_reaches_its_own_plugin` 逐条打 A-token→B 的静态/桥接/深链/`rpc`/`action`/`events` 与反向，`tokens_are_derived_from_the_secret_and_the_id` 管派生本身；macOS 与 glibc-2.28 aarch64（release）各 13/13，workspace 262/0，合规清单无变化。挂载腿新增 `page=200/689B`，麒麟桌面容器与发布 tarball 两种形态都过，符号上限仍 `GLIBC_2.28`。**未做**：每插件独立端口（真 origin 隔离）、后端侧越权、真机点验 |
 
 Step 1 整体仍有一处**本机不可验证**：M1.4 的验收口径要求参考实例跑在 Kylin（glibc 2.28 /
 Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编译该路径）。这两项应记为
@@ -477,3 +478,28 @@ glibc-2.28 编译、麒麟服务器 V10（无 X）与麒麟桌面 V10 SP1（Xvfb
   树↔AppImage 的行为差异；比较已改成报像素数而不只是报“不同”。
 * **仍未验证**：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）上跑挂载腿、页面内部的桥接点击、
   纯 Wayland、Win10。
+
+**Step 2.2（head `0590d1c`，2026-12-14）的 token 绑定**：capability token 从"每服务器一个随机值"
+改为"每插件派生值"（`SHA-256(server_secret ‖ plugin_id)[0..16]`），§4 那条"token 认证的是服务器"
+的已知边界因此被移除。改的是宿主自己发 URL 与验 URL 的两端，示例插件与桥接脚本一字未动
+（页面只用 `./rpc`/`./events`/`./action` 相对路径，token 跟着文档 URL 走）。
+
+* 新增依赖只有一个 `sha2 = "0.10"`，且它早在树里（经 `wry`）：`Cargo.lock` 只多一条边，
+  `generate_compliance.py` 后 `git diff --exit-code SBOM.json THIRD_PARTY_NOTICES.md` 干净；
+  `kitbuild:/vendor-crates` 里 `sha2-0.10.9` 与其依赖闭包齐全，离线编译无碍。
+* 越权用例是**真 socket**、两个已登记的插件根：`a_plugin_token_only_reaches_its_own_plugin` 用 A 的
+  token 打 B 的 `index.html`/贴脸文件/`__eb_bridge.js`/SPA 深链/`POST rpc`/`POST action`/`GET events`
+  逐条断言 404，反向 B-token-on-A-id 也 404；同一用例先用 B 自己的 token 读到那个文件（200 且响应体就是
+  那张贴脸文件），所以 404 不是恒 404。`tokens_are_derived_from_the_secret_and_the_id` 断言换服务器即换 token、
+  非法 id 直接拿不到 token。**本机 macOS 与 glibc-2.28 aarch64 的 release profile 各 13/13 通过**；
+  workspace 门 `262 passed / 0 failed`。
+* 发布产物侧：`kitbuild` 编译 `fe1c2cbab040bbcf52a739e72115a731`，strip 后包内
+  `9221aab621935ebae2a933d07f771597`（桌面腿与"从发布 tarball 解出来再跑"的腿复核同一个值），
+  `objdump -T` 上限仍 `GLIBC_2.28`、无 ≥2.29；服务器 V10 腿 `unresolved: 0` 且 `not found` 计数 0。
+* 挂载腿新增 `page=`：面板挂上 ≠ 页面装上，所以 `3-workbench` 由宿主自己对 `workbench_url(id)` 发一次
+  GET 并断言 200 且响应体含 `<html`。麒麟桌面 V10 SP1 上 `helper_children=1 backend_children=1
+  page=200/689B` + `assertions passed (7 steps)`、九步无退化、树版与 AppImage 的 PNG 本轮逐字节相同；
+  侧栏像素带哈希仍是同一组 `af082adc`/`7dc2d33a`/`e90504c4`（无行→有行→无行→有行）。
+* **仍未验证**：真机上这条 `page=` 断言；后端侧越权（后端仍以宿主权限运行，读本插件之外的目录不受本
+  节约束）；每插件独立 origin（端口仍共享，A 可对 B 做流量压力）；以及 S2.1 那份未验证清单原样保留。
+  日志与像素带哈希在 `../evobuddy-kylin-kit-0590d1c/evidence-s22/PROVENANCE.md`。
