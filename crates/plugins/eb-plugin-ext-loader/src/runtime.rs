@@ -11,7 +11,7 @@
 //! so a frame never has to approach [`MAX_FRAME`].
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +184,52 @@ fn parse_host_action(params: &Value) -> Result<HostAction, String> {
         return Err(format!("open_eb_action 的 uri 必须以 eb-action: 开头，收到 '{uri}'"));
     }
     Ok(HostAction::OpenEbAction(uri.to_string()))
+}
+
+/// One decision from the reader's next pass over the plugin's stdout.
+#[derive(Debug)]
+enum Frame {
+    /// Frame bytes, newline excluded. A short final frame that ends at EOF is
+    /// complete too; the JSON step decides whether it is usable.
+    Complete(Vec<u8>),
+    /// stdout is finished.
+    Eof,
+    /// The plugin wrote more than the frame limit without a newline.
+    TooLarge,
+}
+
+/// Reads one NDJSON line, bounding the *read* and not merely the check after
+/// it. `take(limit + 1)` means an unterminated stream costs the host at most
+/// `limit + 1` bytes: a plugin that writes a gigabyte with no newline used to
+/// grow the buffer until the host was killed, because `read_until` only returns
+/// once a newline arrives. The newline separates frames rather than counting as
+/// payload, so a frame of exactly `limit` bytes is legal — the extra byte is
+/// what distinguishes a full frame from an over-long one.
+fn next_frame<R: Read>(reader: &mut BufReader<R>, limit: usize) -> Frame {
+    let mut buf = Vec::new();
+    let read = {
+        let mut limited = reader.take(limit as u64 + 1);
+        let read = limited.read_until(b'\n', &mut buf).unwrap_or(0);
+        // Drop the `Take` before returning so the borrow of `reader` ends.
+        drop(limited);
+        read
+    };
+    if read == 0 {
+        return Frame::Eof;
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        return if buf.len() > limit {
+            Frame::TooLarge
+        } else {
+            Frame::Complete(buf)
+        };
+    }
+    if buf.len() > limit {
+        Frame::TooLarge
+    } else {
+        Frame::Complete(buf)
+    }
 }
 
 pub struct PluginRuntime {
@@ -466,17 +512,15 @@ impl PluginRuntime {
     fn read_loop(&self, stdout: std::process::ChildStdout) {
         let mut reader = BufReader::new(stdout);
         loop {
-            let mut line = Vec::new();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-            if line.len() > MAX_FRAME {
-                self.die("plugin exceeded the 8 MiB frame limit");
-                return;
-            }
-            let text = String::from_utf8_lossy(&line);
+            let frame = match next_frame(&mut reader, MAX_FRAME) {
+                Frame::Eof => break,
+                Frame::TooLarge => {
+                    self.die("plugin exceeded the 8 MiB frame limit");
+                    return;
+                }
+                Frame::Complete(line) => line,
+            };
+            let text = String::from_utf8_lossy(&frame);
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1241,6 +1285,69 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&runtime.paths.data_dir);
+    }
+
+    /// A stream that never writes a newline used to be checked only *after*
+    /// `read_until` returned, which is never: the limit decided the size of the
+    /// host's buffer, not the other way round. A 4 MiB flood must cost the host
+    /// `limit + 1` bytes and nothing more.
+    #[test]
+    fn an_unterminated_stream_costs_the_host_only_the_frame_limit() {
+        struct Counted<'a> {
+            inner: &'a [u8],
+            taken: Arc<AtomicUsize>,
+        }
+
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = Read::read(&mut self.inner, buf)?;
+                self.taken.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        const LIMIT: usize = 64;
+        let flood = vec![b'a'; 4 * 1024 * 1024];
+        let taken = Arc::new(AtomicUsize::new(0));
+        // Capacity 1 so the counter sees exactly what the frame reader consumed,
+        // not one BufReader fill.
+        let mut reader = BufReader::with_capacity(1, Counted { inner: &flood, taken: taken.clone() });
+        assert!(matches!(next_frame(&mut reader, LIMIT), Frame::TooLarge));
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            LIMIT + 1,
+            "the read itself must stop at the limit"
+        );
+    }
+
+    /// The newline separates frames; it is not payload. A frame of exactly the
+    /// limit is legal, and one byte more is not.
+    #[test]
+    fn a_frame_of_exactly_the_limit_is_a_frame() {
+        let mut exact = BufReader::new(&b"12345678\n"[..]);
+        match next_frame(&mut exact, 8) {
+            Frame::Complete(bytes) => assert_eq!(bytes, b"12345678".to_vec()),
+            other => panic!("exactly the limit must not overflow: {other:?}"),
+        }
+        let mut over = BufReader::new(&b"123456789\n"[..]);
+        assert!(
+            matches!(next_frame(&mut over, 8), Frame::TooLarge),
+            "one byte past the limit has to be refused"
+        );
+    }
+
+    /// A child killed mid-write leaves a final frame with no newline behind. It
+    /// is complete as far as the stream goes, and the pass after it is EOF.
+    #[test]
+    fn a_final_frame_without_a_newline_is_still_delivered() {
+        let mut reader = BufReader::new(&b"{\"id\":1}"[..]);
+        match next_frame(&mut reader, 64) {
+            Frame::Complete(bytes) => assert_eq!(bytes, b"{\"id\":1}".to_vec()),
+            other => panic!("a short final frame is not an overflow: {other:?}"),
+        }
+        assert!(matches!(next_frame(&mut reader, 64), Frame::Eof));
+        let mut empty = BufReader::new(&b""[..]);
+        assert!(matches!(next_frame(&mut empty, 64), Frame::Eof));
     }
 
     fn spool_entries(runtime: &PluginRuntime) -> usize {
