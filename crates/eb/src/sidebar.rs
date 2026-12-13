@@ -149,9 +149,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
     }
 }
 
-/// The nav rows that belong to an out-of-process plugin, by plugin id. Built-in
-/// rows never collide: a manifest id is `[a-z0-9_-]`, while the built-in routes
-/// carry capitals and spaces.
+/// The nav rows that belong to an out-of-process plugin, by plugin id. A
+/// manifest id is `[A-Za-z0-9_-]`, so it could match a built-in route by case;
+/// the loader refuses ids that name a built-in route, which is what keeps the
+/// built-in rows out of this list.
 fn plugin_rows(contribs: &Contribs) -> Vec<(usize, String)> {
     let known: Vec<String> = eb_plugin_ext_loader::list()
         .into_iter()

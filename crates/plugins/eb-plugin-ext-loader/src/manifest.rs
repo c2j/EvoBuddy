@@ -66,6 +66,9 @@ pub fn parse(root: &Path, text: &str) -> Result<Discovered, String> {
     if !valid_id(&id) {
         return Err(format!("invalid plugin id '{id}'"));
     }
+    if reserved_route(&id) {
+        return Err(format!("plugin id '{id}' is a reserved route name"));
+    }
     let version = value
         .get("version")
         .and_then(Value::as_str)
@@ -166,6 +169,18 @@ pub fn parse(root: &Path, text: &str) -> Result<Discovered, String> {
             backend,
         },
     })
+}
+
+/// Built-in nav rows dispatch by `unbuilt_route`, and the sidebar matches a
+/// manifest id against that string to decide which row a plugin owns. An id
+/// that names a built-in route would let a plugin claim — and hide — a
+/// built-in row, so those ids are refused.
+const RESERVED_ROUTES: [&str; 4] = ["Assistant", "Scheduled", "Library", "Plugins"];
+
+fn reserved_route(id: &str) -> bool {
+    RESERVED_ROUTES
+        .iter()
+        .any(|route| route.eq_ignore_ascii_case(id))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -368,6 +383,20 @@ mod tests {
             via_root.contains(&"demo-plugin".to_string()),
             "doc comment promises a plugin root may be listed directly"
         );
+    }
+
+    #[test]
+    fn a_reserved_route_id_is_rejected() {
+        let root = scratch_root("reserved");
+        for route in ["Plugins", "plugins", "LIBRARY", "Assistant", "Scheduled"] {
+            let manifest = VALID.replace("\"id\": \"demo-plugin\"", &format!("\"id\": \"{route}\""));
+            let error = parse(&root, &manifest)
+                .err()
+                .unwrap_or_else(|| panic!("{route} claimed a built-in row"));
+            assert!(error.contains("reserved route"), "{route}: {error}");
+        }
+        let manifest = VALID.replace("\"id\": \"demo-plugin\"", "\"id\": \"Plugins2\"");
+        parse(&root, &manifest).expect("a route-like id is still usable");
     }
 
     #[test]

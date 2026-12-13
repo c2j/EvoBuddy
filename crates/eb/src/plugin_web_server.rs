@@ -756,8 +756,9 @@ fn apply_action(kind: &str, value: &Value) -> bool {
 }
 
 /// Serve one file from the plugin's canonical `web_dir`. `..` segments,
-/// absolute paths, and symlinks resolving outside the root all end at 404 —
-/// a Vite SPA's unknown client route falls back to `entry_html` instead.
+/// absolute paths, and backslashes end at 403, a symlink that resolves outside
+/// the root at 404, and an unknown client route falls back to `entry_html` as
+/// a Vite SPA would.
 fn static_response(plugin_id: &str, tail: &str) -> Response {
     let Some((root, entry)) = resolve_web_root(plugin_id) else {
         return text(404, "not found");

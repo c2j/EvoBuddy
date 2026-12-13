@@ -34,7 +34,7 @@
 | 字段 | 必填 | 规则 |
 | :-- | :-- | :-- |
 | `schema_version` | 是 | 目前只接受 `1` |
-| `id` | 是 | 1–64 字符，`[A-Za-z0-9_-]`，首字符必须字母数字；同 id 只取第一个发现者 |
+| `id` | 是 | 1–64 字符，`[A-Za-z0-9_-]`，首字符必须字母数字；不得等于内置路由名（`Assistant`/`Scheduled`/`Library`/`Plugins`，大小写不敏感）；同 id 只取第一个发现者 |
 | `version` | 否 | 缺省 `0.0.0`，仅展示用，宿主不做版本协商 |
 | `nav.glyph` / `nav.label` / `nav.badge` | 否 | 导航行三字段，缺省空串 |
 | `workbench` | 二选一 | 有则必须是对象；`web_dir` 必填且必须 canonicalize 后仍位于插件根内且是目录；`entry_html` 缺省 `index.html`，不得含 `/`、`\`、`..`；`layout_mode` 只认 `split_right`，其余（含缺省）为 `takeover_main`；`allow_chat_drawer` 缺省 `false` |
@@ -57,18 +57,26 @@
 ## 2. 进程协议：stdio NDJSON + JSON-RPC 2.0
 
 宿主以子进程方式拉起 `backend.command`，stdin/stdout 各承载一个
-NDJSON 流：**一行一帧，UTF-8，单帧上限 8 MiB**（`MAX_FRAME`，超限即判定协议破损并置
-`Dead`；stdout 上的非 JSON 噪声行被忽略，不致命）。大载荷不内联，走 §2.5 的 file-ref，
-因此帧本身远小于上限。stderr
-由独立线程异步排空并追加到 `~/.evobuddy/logs/plugin-<id>.log`，插件可以放心往 stderr 打日志。
+NDJSON 流：**一行一帧，UTF-8，单帧上限 8 MiB**（`MAX_FRAME`；换行符是分隔符，不计入帧长，
+因此恰好 8 MiB 的帧合法、8 MiB+1 非法）。上限约束的是**读取**而非读完之后的检查：宿主每帧最多
+保留 `MAX_FRAME + 1` 字节，无换行的畸形流不会把宿主堆吃穿，随即判定协议破损并置
+`Dead`（stdout 上的非 JSON 噪声行被忽略，不致命；末尾没有换行的残帧按一条普通帧交给 JSON
+解析）。大载荷不内联，走 §2.5 的 file-ref，因此帧本身远小于上限。stderr
+由独立线程异步排空并追加到 `~/.evobuddy/logs/plugin-<id>.log`，插件可以放心往 stderr 打日志；
+排空按**字节**进行，无效 UTF-8 以 lossy 形式入日志后继续读，绝不因解码失败而停住抽水线程。
 
 子进程的**工作目录是插件根**（`SidecarSpec.cwd` 由 loader 传入，与 `backend.command` 的
 相对语义一致），环境变量继承宿主（`env` 目前为空）。后端因此可以用相对路径定位自身资源；
 需要写入的数据请放 `system.init` 的 `data_dir`，不要写插件根（升级会被覆盖）。
 
 请求 id 由宿主自增、**多路复用**：并发 RPC 各持独立 id 与等待者，慢请求不会阻塞其他请求；
-写端经同一把锁串行化。进程组独立（`setpgid`），Linux 额外 `PR_SET_PDEATHSIG`、Windows 用
-Job Object，宿主退出时整组回收。
+写端由**专职写线程**（`evobuddy-plugin-write-<id>`）串行化，调用方只把帧放进一个
+**有界队列（8 帧）**并最多等 500 ms，队列满即返回 `plugin stdin is backed up` 而**不是**阻塞在
+管道上——一个不再读 stdin 的插件因此只能拖慢自己，无法占住 transport 锁，也就无法阻止 §2.1 承诺的
+`killpg`。写失败（EPIPE/子进程已亡）同样把插件判为 `Dead`。进程组独立（`setpgid`），Linux 额外
+`PR_SET_PDEATHSIG`（宿主侧 `setpgid(pid,pid)` 兜住 fork↔prctl 竞态；fork 统一发生在一条长命
+`evobuddy-spawner` 线程上，因为 `PR_SET_PDEATHSIG` 绑定的是**调用 clone 的线程**而非进程）、
+Windows 用 Job Object，宿主退出时整组回收。
 
 ### 2.1 宿主 → 插件
 
@@ -226,21 +234,27 @@ loader 自己的记账为准。
 | `GET __eb_bridge.js` | 桥接脚本（见 §3.3） |
 | `GET …` | 静态资源或 SPA fallback |
 
-状态码：`400 bad host` / `403 bad origin`、`403 cross-site`（`Sec-Fetch-Site`）、`403 forbidden`
-（canonicalize 后逃出 `web_dir`）、`404 not found`、`405 method not allowed`、
-`415 expected application/json`、`400 bad json` / `missing cmd`、`500 read failed`、
-`503 too many connections`（带 `Retry-After: 1`）。所有响应带 `Cache-Control: no-store` 与
-`X-Content-Type-Options: nosniff`。
+状态码：`400 bad host` / `403 bad origin`、`403 cross-site`（`Sec-Fetch-Site`）、
+`403 forbidden`（两种：百分号解码后含 `..`、以 `/` 开头或含 `\` 的**形状**检查，以及命中文件后
+canonicalize 发现逃出 `web_dir`）、`404 not found`、`405 method not allowed`、
+`413 body too large`（请求体超过 8 MiB）、`415 expected application/json`、`400 bad json` /
+`missing cmd`、`500 read failed`、`503 too many connections`（带 `Retry-After: 1`）。所有响应带
+`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。token 段先按**字节**校验
+（须为 32 个 ASCII 十六进制字符），随后才做常量时间比较——非 ASCII 的路径段是 404，不会在任何
+鉴权之前解析失败。
 
-静态路径先百分号解码，含 `..`、以 `/` 开头或含 `\` 一律 404；命中文件后仍要 canonicalize
-校验，逃逸返回 403。缺失资源按扩展名区分：已知静态扩展名（js/mjs/css/map/json/图片/字体/
-wasm/媒体/txt/xml）返回 404，其余（无扩展名、`.html`、目录形式）走 SPA fallback 返回
-`entry_html`。
+静态路径先百分号解码，含 `..`、以 `/` 开头或含 `\` 一律 403；命中文件后仍要 canonicalize
+校验，逃逸同样返回 403。目录形式（含裸 entry URL 与结尾 `/`）先尝试该目录下的 `index.html`：
+存在即按普通文件服务，**不是** SPA fallback；只有该文件不存在时才继续走 fallback。缺失资源按
+扩展名区分：已知静态扩展名（js/mjs/css/map/json/图片/字体/wasm/媒体/txt/xml）返回 404，其余
+（无扩展名、`.html`）走 SPA fallback 返回 `entry_html`。
 
 ### 3.2 预算
 
 请求头 16 KiB、请求体 8 MiB、读超时 5s、**短连接 32**、**SSE 总流 32**、**每插件 SSE 2 条**。
-SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不会占满 32 个短连接槽。
+SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不会占满 32 个短连接槽；每个连接的名额由
+一个 `Slot` 独占，**恰好归还一次**（写流失败不会二次归还——计数器是 `usize`，二次归还会回绕并让
+服务器从此拒绝所有连接）。流池侧的写没有超时，慢客户端会占住该插件的 2 条槽位之一，见 §4。
 
 ### 3.3 桥接层 `window.__EVOBUDDY_BRIDGE__`
 
@@ -284,9 +298,38 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 * file-ref 的路径必须 canonicalize 后位于本插件的 `spool_dir` 内，符号链接逃逸与跨插件
   引用都被拒绝（§2.5）。
 * `host.action` 的能力面刻意收窄为 §2.6 的两个 type（预填草稿、跳转工作台），不允许插件静默
-  触发高权限本地工具；跳转目标还要经 shell 的 workbench 注册表校验（§3.4）。* 开发挂载 `EVOBUDDY_PLUGIN_DIRS` 仅 debug 构建读取。
+  触发高权限本地工具；跳转目标还要经 shell 的 workbench 注册表校验（§3.4）。
+* 开发挂载 `EVOBUDDY_PLUGIN_DIRS` 仅 debug 构建读取。
 * 已知边界：macOS 没有 `PR_SET_PDEATHSIG`，宿主被 `SIGKILL` 时无法级联回收；正常退出、
   SIGTERM、Ctrl+C 都经 `killpg` 回收。
+* **已知边界：token 认证的是服务器，不是插件。** 所有插件页面共享同一个
+  `http://127.0.0.1:{port}` origin，插件身份取自 URL 路径里的 `{id}`，因此**已安装的插件 A 的页面
+  可以访问插件 B 的静态文件、以 B 的 id 调 `POST rpc`、订阅 B 的事件总线、并以 B 的名义发
+  `POST action`**——Origin/`Sec-Fetch-Site` 检查在这里帮不上忙，因为 A 访问 B 本来就是同源。
+  Step 1 刻意接受这一现状，理由：(1) 能装插件本身就是用户动作，插件之间不是对抗性信任域，而
+  宿主已经假定每个插件完全可信（它们能以宿主权限执行任意代码）；(2) 真正的隔离来自 per-plugin
+  token 或 per-plugin 端口，两者都要改动 URL 方案与参考实现，属于 Step 2 的插件权限模型。
+  要收紧时的最小方案是把身份编进 token（`H(server_token ‖ plugin_id)` 截 16 字节）并由 token
+  反查插件，使 A 无法构造指向 B 的合法前缀；彻底方案是每插件一个临时端口，得到真正的 origin 隔离。
+  在此之前，**不要把敏感数据放进插件的 `web_dir`**（§3.1 的静态服务对任何持有 token 的页面开放
+  全部插件根，且 dotfile 也会被服务）。
+* **已知边界：SSE 流池的写没有超时。** 一个停止读取的 `EventSource` 客户端会占住该插件 2 条槽位
+  之一并滞留内存直到对端关闭；短连接侧则有 5s 读超时与恰好归还一次的 `Slot`（§3.2）。留待与
+  per-plugin origin 一起处理（有界 `sync_channel` + 慢消费者淘汰 + 写超时）。
+* **已知边界：Step 2 再处理的三项。** 记录在此以免被当作已修复：
+  1. **禁用/卸载/rescan 在持锁期间回收子进程。** `set_enabled`、`unload`、`rescan` 都在
+     `registry()` 的全局锁内走到 `runtime.shutdown()`（`lib.rs` 的 `set_enabled`/`retire`/`sync`
+     三处），而 `shutdown` 最坏要等满 2s 再 `killpg`。一个赖着不退的插件会把它的全套收尾时间摊给
+     同批插件，并阻塞这期间所有登记表调用——包括 web server 查插件身份。要改的是把待回收的
+     runtime 先取出锁、再在锁外 shutdown（`shutdown_all` 已经是这个形状）。
+  2. **回收是被动的。** `phase()` 只读存储的状态，子进程的 `waitpid` 只在 `list_managed()` 与
+     `shutdown()` 里做，所以一个自己退出的插件会先以僵尸留在登记表里，等下一次扫描或宿主退出才被收。
+     `killpg` 不会漏（卸载与 `shutdown_all` 都会自己发），滞后的只是显示与 reap。缺一个周期性 reaper。
+  3. **SSE 广播是有去无回的无界队列。** 每个订阅者一把 `std::sync::mpsc::channel()`
+     （`plugin_web_server.rs` 的 `SseSub.tx`），推送处 `sub.tx.send(frame)` 永不失败也永不限速，
+     所以慢客户端积压的不是背压而是内存；`serve_sse` 写 socket 也没有超时（全仓没有
+     `set_write_timeout`）。与 §3.2 的流池槽位是两回事：槽位有上限，队列没有。留待与 per-plugin
+     origin 一起处理（有界 `sync_channel` + 慢消费者淘汰 + 写超时）。
 
 ---
 
