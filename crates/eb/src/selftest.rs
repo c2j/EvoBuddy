@@ -2066,6 +2066,36 @@ fn mount_fail(message: &str) {
     PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Fetch the document a workbench pane loads, from the plugin web server, the way
+/// the WebView fetches it. A pane can mount and look right while its capability URL
+/// 404s, because the URL is derived per plugin (§3), so this is the only leg that
+/// notices. Returns `(status, body)`; `Err` is the failure reason.
+fn fetch_workbench_page(plugin_id: &str) -> Result<(u16, String), String> {
+    let url = crate::plugin_web_server::workbench_url(plugin_id).ok_or("no workbench URL")?;
+    let (authority, path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or("URL has no path")?;
+    let mut stream = std::net::TcpStream::connect(authority)
+        .map_err(|error| format!("connect {authority}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    std::io::Write::write_all(
+        &mut stream,
+        format!("GET /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .map_err(|error| format!("write: {error}"))?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut buf)
+        .map_err(|error| format!("read: {error}"))?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("no status line")?;
+    Ok((status, text))
+}
+
 /// Read the shell back and hold it to what the step promised. The row index is the
 /// part worth watching: a remount on a different index means some other row's click
 /// would now open the wrong page.
@@ -2077,6 +2107,7 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .map(|button| button.is_visible())
         .unwrap_or(false);
     let surface = id.as_deref().is_some_and(|id| views.has_surface(id));
+    let mut page_note = String::new();
     let installed = state.install.borrow().is_some();
     let on_disk = id
         .as_deref()
@@ -2104,6 +2135,25 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
             let want = id.as_ref().map(|id| format!("workbench:{id}"));
             if shown != want {
                 mount_fail(&format!("the plugin row opened {shown:?}, not {want:?}"));
+            }
+            // The pane mounting is not the same as the page loading: the document
+            // URL carries a token derived from this plugin's id, so a derivation
+            // regression shows up here and nowhere else in this leg.
+            match id.as_deref().map(fetch_workbench_page) {
+                Some(Ok((status, body))) => {
+                    page_note = format!(" page={status}/{}B", body.len());
+                    if status != 200 || !body.to_ascii_lowercase().contains("<html") {
+                        mount_fail(&format!(
+                            "the workbench document came back {status} with {} bytes",
+                            body.len()
+                        ));
+                    }
+                }
+                Some(Err(error)) => {
+                    page_note = format!(" page=unfetchable({error})");
+                    mount_fail(&format!("the workbench document is unfetchable: {error}"));
+                }
+                None => mount_fail("no plugin id, so no page to fetch"),
             }
         }
         MountExpect::Unmounted => {
@@ -2146,7 +2196,7 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .count();
     format!(
         "id={:?} row={row:?} visible={visible} surface={surface} stack={shown} on_disk={on_disk} \
-         helper_children={helper} backend_children={backend}",
+         helper_children={helper} backend_children={backend}{page_note}",
         id.unwrap_or_default(),
     )
 }
