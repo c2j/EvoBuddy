@@ -5,9 +5,12 @@
 //! serialize), `event.emit` notifications go to the host's event sink, and
 //! `host.action` frames go to the host-action handler. Writes are serialized
 //! through one mutex; a single wedged RPC cannot block the pipe for others.
+//! Payloads above [`spool::INLINE_LIMIT`] cross as [`spool`] file references,
+//! so a frame never has to approach [`MAX_FRAME`].
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -18,6 +21,7 @@ use eb_api::process::{ProcessSupervisor, SidecarSpec};
 use serde_json::{json, Value};
 
 use crate::manifest::Discovered;
+use crate::spool;
 
 /// One NDJSON frame may not exceed this; larger payloads must go through a
 /// file reference, not the pipe (a blocked writer stalls the reader thread).
@@ -34,13 +38,142 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Protocol version this host speaks. Negotiated in `system.init`.
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// What the host can do, announced in `system.init` and gated by the
+/// handshake result. Only capabilities that actually change behaviour are
+/// listed: `file.ref` and `host.action` are enforced in this runtime, and
+/// `rpc.invoke` / `event.emit` are the two methods a plugin implements. The
+/// page's SSE channel is host-side and unconditional (§3), so it is not here.
+pub const HOST_CAPABILITIES: &[&str] = &["rpc.invoke", "event.emit", "host.action", "file.ref"];
+
+/// What stays available when the plugin speaks another protocol version: the
+/// two plugin-facing methods every version has always had. `system.init` and
+/// `system.shutdown` are host courtesy, never negotiated.
+pub const BASELINE_CAPABILITIES: &[&str] = &["rpc.invoke", "event.emit"];
+
 #[derive(Clone, Debug)]
 pub enum Phase {
     Stopped,
     Starting,
     Ready,
+    /// Alive but speaking a different protocol version: only
+    /// [`BASELINE_CAPABILITIES`] are in effect. The string is shown to the user.
+    Degraded(String),
     /// Process gone or protocol broken; the string is shown to the user.
     Dead(String),
+}
+
+/// The handshake result: what version the plugin actually speaks and which of
+/// the host's capabilities both sides support.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Negotiation {
+    pub protocol: u64,
+    pub capabilities: Vec<String>,
+}
+
+impl Negotiation {
+    pub fn has(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+}
+
+/// A plugin's `system.init` answer, turned into a capability decision.
+enum Outcome {
+    /// Same protocol version: full intersection.
+    Ready(Negotiation),
+    /// Other protocol version: keep the baseline and tell the user why. The
+    /// negotiation carries the plugin's own version, so the host can show both.
+    Degraded(Negotiation),
+}
+
+/// Interpret a `system.init` result. Never a hard failure: an unknown protocol
+/// version degrades to the baseline instead of killing the plugin, so the page
+/// keeps working and the reason stays visible.
+fn negotiate(init: &Value) -> Outcome {
+    let plugin_protocol = init
+        .get("supported_protocol")
+        .and_then(Value::as_u64)
+        .unwrap_or(PROTOCOL_VERSION);
+    let declared: Option<Vec<String>> = init.get("capabilities").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    });
+    if plugin_protocol != PROTOCOL_VERSION {
+        return Outcome::Degraded(Negotiation {
+            protocol: plugin_protocol,
+            capabilities: intersect(declared, BASELINE_CAPABILITIES),
+        });
+    }
+    Outcome::Ready(Negotiation {
+        protocol: plugin_protocol,
+        capabilities: intersect(declared, HOST_CAPABILITIES),
+    })
+}
+
+/// Keep the host's declaration order, drop anything the plugin did not claim
+/// (and anything unknown). No `capabilities` member means a plugin older than
+/// capability negotiation: assume the full host set.
+fn intersect(declared: Option<Vec<String>>, allowed: &[&str]) -> Vec<String> {
+    let Some(declared) = declared else {
+        return allowed.iter().map(|c| c.to_string()).collect();
+    };
+    allowed
+        .iter()
+        .filter(|capability| declared.iter().any(|declared| declared == *capability))
+        .map(|capability| capability.to_string())
+        .collect()
+}
+
+/// The user-visible explanation of a downgrade, shown by the status badge and
+/// carried in the `plugin.degraded` event.
+fn degrade_reason(negotiated: &Negotiation) -> String {
+    let capabilities = if negotiated.capabilities.is_empty() {
+        "无".to_string()
+    } else {
+        negotiated.capabilities.join(" / ")
+    };
+    format!(
+        "插件声明协议 {}，宿主只懂 {PROTOCOL_VERSION}；已降级为基线能力（{capabilities}），file.ref 与 host.action 停用",
+        negotiated.protocol
+    )
+}
+
+/// A plugin `host.action` frame, validated against the announced type set.
+/// `Err` carries the reason the event sink is told about.
+enum HostAction {
+    DraftChatPrompt(String),
+    OpenEbAction(String),
+}
+
+fn parse_host_action(params: &Value) -> Result<HostAction, String> {
+    let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
+    if !crate::HOST_ACTION_TYPES.contains(&kind) {
+        return Err(format!(
+            "未知的 host.action type '{kind}'，宿主只认 {}",
+            crate::HOST_ACTION_TYPES.join(" / ")
+        ));
+    }
+    if kind == "draft_chat_prompt" {
+        let prompt = params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !prompt.is_empty())
+            .ok_or("draft_chat_prompt 缺少非空的 prompt 字符串")?;
+        return Ok(HostAction::DraftChatPrompt(prompt.to_string()));
+    }
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|uri| !uri.is_empty())
+        .ok_or("open_eb_action 缺少非空的 uri 字符串")?;
+    // The grammar itself is the shell's job (`parse_eb_action_uri`); the host
+    // only refuses anything that is not an `eb-action:` URI here.
+    if !uri.starts_with("eb-action:") {
+        return Err(format!("open_eb_action 的 uri 必须以 eb-action: 开头，收到 '{uri}'"));
+    }
+    Ok(HostAction::OpenEbAction(uri.to_string()))
 }
 
 pub struct PluginRuntime {
@@ -52,6 +185,11 @@ pub struct PluginRuntime {
     transport: Mutex<Option<Transport>>,
     pending: Mutex<HashMap<u64, Sender<Result<Value, RpcFailure>>>>,
     next_id: AtomicU64,
+    /// The plugin's private directories: what `system.init` announces and the
+    /// one directory a file reference may point into.
+    paths: RuntimePaths,
+    /// The handshake result, present once `system.init` has been answered.
+    negotiated: Mutex<Option<Negotiation>>,
     /// Self-handle for the reader/start threads, which must own an `Arc`.
     weak: Weak<PluginRuntime>,
 }
@@ -69,6 +207,15 @@ pub struct RpcFailure {
 
 impl PluginRuntime {
     pub fn new(discovered: Discovered, supervisor: Arc<dyn ProcessSupervisor>) -> Arc<Self> {
+        let paths = RuntimePaths::for_plugin(&discovered.manifest.id);
+        Self::with_paths(discovered, supervisor, paths)
+    }
+
+    pub(crate) fn with_paths(
+        discovered: Discovered,
+        supervisor: Arc<dyn ProcessSupervisor>,
+        paths: RuntimePaths,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             discovered,
             supervisor,
@@ -77,8 +224,29 @@ impl PluginRuntime {
             transport: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            paths,
+            negotiated: Mutex::new(None),
             weak: weak.clone(),
         })
+    }
+
+    /// The capability set agreed at handshake, empty before `system.init`.
+    pub fn capabilities(&self) -> Vec<String> {
+        self.negotiated
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|negotiation| negotiation.capabilities.clone())
+            .unwrap_or_default()
+    }
+
+    fn capability_on(&self, capability: &str) -> bool {
+        self.negotiated
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|negotiation| negotiation.has(capability))
+            .unwrap_or(false)
     }
 
     pub fn phase(&self) -> Phase {
@@ -102,14 +270,15 @@ impl PluginRuntime {
             .expect("spawn plugin warm thread");
     }
 
-    /// Bring the plugin to `Ready`, waiting up to `READY_WAIT` when another
-    /// thread is already starting it. `Err` carries the dead reason.
+    /// Bring the plugin to `Ready` (or `Degraded`), waiting up to
+    /// `READY_WAIT` when another thread is already starting it. `Err` carries
+    /// the dead reason.
     pub fn ensure_started(&self) -> Result<(), String> {
         let deadline = Instant::now() + READY_WAIT;
         loop {
             let phase = self.phase();
             match phase {
-                Phase::Ready => return Ok(()),
+                Phase::Ready | Phase::Degraded(_) => return Ok(()),
                 Phase::Dead(reason) => return Err(reason),
                 Phase::Stopped => {
                     if self.begin_start().is_err() {
@@ -160,7 +329,21 @@ impl PluginRuntime {
     fn do_start(&self) {
         let result = self.start_inner();
         match result {
-            Ok(()) => self.set_phase(Phase::Ready),
+            Ok(None) => self.set_phase(Phase::Ready),
+            Ok(Some(negotiated)) => {
+                let reason = degrade_reason(&negotiated);
+                self.set_phase(Phase::Degraded(reason.clone()));
+                crate::emit_event(
+                    &self.discovered.manifest.id,
+                    "plugin.degraded",
+                    json!({
+                        "reason": reason,
+                        "host_protocol": PROTOCOL_VERSION,
+                        "plugin_protocol": negotiated.protocol,
+                        "capabilities": negotiated.capabilities,
+                    }),
+                );
+            }
             Err(reason) => {
                 self.kill_transport();
                 self.set_phase(Phase::Dead(reason.clone()));
@@ -169,16 +352,21 @@ impl PluginRuntime {
         }
     }
 
-    fn start_inner(&self) -> Result<(), String> {
+    /// `Ok(None)` for a full handshake, `Ok(Some)` with the downgrade decision
+    /// when the plugin speaks another protocol version.
+    fn start_inner(&self) -> Result<Option<Negotiation>, String> {
         let backend = self
             .discovered
             .manifest
             .backend
             .clone()
             .ok_or("plugin declares no backend")?;
-        let data_dir = plugin_data_dir(&self.discovered.manifest.id);
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|e| format!("cannot create data dir {}: {e}", data_dir.display()))?;
+        std::fs::create_dir_all(&self.paths.data_dir)
+            .map_err(|e| format!("cannot create data dir {}: {e}", self.paths.data_dir.display()))?;
+        spool::ensure(&self.paths.spool_dir)?;
+        // Anything a previous session never claimed is collected here; a
+        // file still in flight is younger than the TTL by construction.
+        spool::sweep(&self.paths.spool_dir, spool::SPOOL_TTL);
         let child = self.supervisor.spawn_channel(
             &self.discovered.manifest.id,
             SidecarSpec {
@@ -203,22 +391,28 @@ impl PluginRuntime {
             .request(
                 "system.init",
                 json!({
-                    "data_dir": data_dir,
+                    "data_dir": self.paths.data_dir,
+                    "spool_dir": self.paths.spool_dir,
+                    "inline_limit": spool::INLINE_LIMIT,
                     "host_version": env!("CARGO_PKG_VERSION"),
                     "protocol_version": PROTOCOL_VERSION,
-                    "capabilities": ["rpc.invoke", "event.emit", "host.action", "sse.events"],
+                    "capabilities": HOST_CAPABILITIES,
                 }),
                 INIT_TIMEOUT,
             )
             .map_err(|failure| failure.message)?;
-        if let Some(supported) = init.get("supported_protocol").and_then(Value::as_u64) {
-            if supported != PROTOCOL_VERSION {
-                return Err(format!(
-                    "plugin speaks protocol {supported}, host speaks {PROTOCOL_VERSION}"
-                ));
+        match negotiate(&init) {
+            Outcome::Ready(negotiated) => {
+                *self.negotiated.lock().unwrap() = Some(negotiated);
+                Ok(None)
+            }
+            // Not a failure: the plugin keeps its baseline so the page still
+            // works, and the reason reaches the status badge and the event bus.
+            Outcome::Degraded(negotiated) => {
+                *self.negotiated.lock().unwrap() = Some(negotiated.clone());
+                Ok(Some(negotiated))
             }
         }
-        Ok(())
     }
 
     fn spawn_reader(&self, stdout: std::process::ChildStdout) {
@@ -256,6 +450,16 @@ impl PluginRuntime {
     }
 
     fn dispatch(&self, message: Value) {
+        let id = message.get("id").and_then(Value::as_u64);
+        // References are inlined before anything looks at the frame, so a
+        // payload larger than MAX_FRAME still arrives intact.
+        let message = match self.inline_references(message) {
+            Ok(message) => message,
+            Err(reason) => {
+                self.reject_frame(id, reason);
+                return;
+            }
+        };
         let has_method = message.get("method").is_some();
         let has_id = message.get("id").is_some();
         if has_method && has_id {
@@ -298,22 +502,71 @@ impl PluginRuntime {
                     let payload = params.get("payload").cloned().unwrap_or(Value::Null);
                     crate::emit_event(&self.discovered.manifest.id, topic, payload);
                 }
-                "host.action" => {
-                    let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
-                    if kind == "draft_chat_prompt" {
-                        if let Some(prompt) = params.get("prompt").and_then(Value::as_str) {
-                            crate::draft_chat_prompt(prompt);
-                        }
-                    }
-                }
+                "host.action" => self.apply_action(params),
                 _ => {}
             }
         }
     }
 
+    /// Validate a `host.action` against the negotiated capability set and the
+    /// announced type list, then hand the host only the fields it expects.
+    /// Anything rejected is reported back as a `plugin.action_rejected` event
+    /// so a plugin page can surface its own mistake instead of going quiet.
+    fn apply_action(&self, params: Value) {
+        let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
+        let outcome = if self.capability_on("host.action") {
+            parse_host_action(&params)
+        } else {
+            Err("握手结果不含 host.action 能力，宿主忽略该动作".to_string())
+        };
+        let (action_kind, delivered) = match outcome {
+            Ok(HostAction::DraftChatPrompt(prompt)) => {
+                ("draft_chat_prompt", json!({ "prompt": prompt }))
+            }
+            Ok(HostAction::OpenEbAction(uri)) => ("open_eb_action", json!({ "uri": uri })),
+            Err(reason) => {
+                crate::emit_event(
+                    &self.discovered.manifest.id,
+                    "plugin.action_rejected",
+                    json!({ "type": kind, "reason": reason }),
+                );
+                return;
+            }
+        };
+        crate::apply_host_action(&self.discovered.manifest.id, action_kind, &delivered);
+    }
+
+    /// Inline every file reference in an inbound frame — but only when the
+    /// handshake granted `file.ref`, so a plugin cannot smuggle a payload past
+    /// a downgrade by ignoring the negotiated capability set.
+    fn inline_references(&self, message: Value) -> Result<Value, String> {
+        if !self.capability_on("file.ref") {
+            return if spool::has_reference(&message) {
+                Err("插件发来 file-ref，但握手结果不含 file.ref 能力".to_string())
+            } else {
+                Ok(message)
+            };
+        }
+        spool::resolve(&self.paths.spool_dir, message)
+    }
+
+    /// A response whose payload cannot be inlined fails its waiter; a
+    /// notification is dropped. Either way the plugin stays up — one bad
+    /// reference is not a broken channel.
+    fn reject_frame(&self, id: Option<u64>, reason: String) {
+        let Some(id) = id else { return };
+        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            let _ = tx.send(Err(RpcFailure {
+                code: -32000,
+                message: reason,
+            }));
+        }
+    }
+
     /// Send a request and wait for its response. Concurrent callers get
     /// independent ids and independent waiters. The plugin's JSON-RPC error
-    /// code survives in [`RpcFailure`].
+    /// code survives in [`RpcFailure`]. Members above [`spool::INLINE_LIMIT`]
+    /// travel as a file reference instead of inline in the frame.
     pub fn request(
         &self,
         method: &str,
@@ -323,14 +576,33 @@ impl PluginRuntime {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let params = match self.spill_params(params) {
+            Ok(params) => params,
+            Err(error) => {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(RpcFailure {
+                    code: -32603,
+                    message: error,
+                });
+            }
+        };
         let frame = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
+        if let Err(error) = self.check_frame_size(&frame) {
+            self.pending.lock().unwrap().remove(&id);
+            spool::discard(&self.paths.spool_dir, &params);
+            return Err(RpcFailure {
+                code: -32000,
+                message: error,
+            });
+        }
         if let Err(error) = self.write_frame(&frame) {
             self.pending.lock().unwrap().remove(&id);
+            spool::discard(&self.paths.spool_dir, &params);
             return Err(RpcFailure {
                 code: -32603,
                 message: error,
@@ -390,7 +662,10 @@ impl PluginRuntime {
 
     /// Best-effort `system.shutdown`, then kill the process group.
     pub fn shutdown(&self) {
-        if matches!(self.phase(), Phase::Ready | Phase::Starting) {
+        if matches!(
+            self.phase(),
+            Phase::Ready | Phase::Starting | Phase::Degraded(_)
+        ) {
             let _ = self.request("system.shutdown", json!({}), SHUTDOWN_TIMEOUT);
         }
         self.kill_transport();
@@ -400,7 +675,10 @@ impl PluginRuntime {
     fn die(&self, reason: &str) {
         // Only a live phase becomes Dead; Stopped (post-shutdown) stays put.
         let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, Phase::Ready | Phase::Starting) {
+        if matches!(
+            *phase,
+            Phase::Ready | Phase::Starting | Phase::Degraded(_)
+        ) {
             *phase = Phase::Dead(reason.to_string());
             drop(phase);
             self.changed.notify_all();
@@ -416,6 +694,9 @@ impl PluginRuntime {
 
     fn kill_transport(&self) {
         let transport = self.transport.lock().unwrap().take();
+        // A restart has to renegotiate: the next process is not bound by the
+        // capabilities a previous one agreed to.
+        *self.negotiated.lock().unwrap() = None;
         if let Some(transport) = transport {
             let _ = self.supervisor.stop_managed(transport.managed);
         }
@@ -431,13 +712,54 @@ impl PluginRuntime {
         }
     }
 
+    /// Keep the routing members inline: `rpc.invoke` spills only `args`, so a
+    /// plugin can still dispatch on `cmd` without opening a file. Params
+    /// without an `args` member are spilled whole. Spilling is the `file.ref`
+    /// capability, so a degraded plugin is never handed a reference it was told
+    /// not to expect.
+    fn spill_params(&self, params: Value) -> Result<Value, String> {
+        if !self.capability_on("file.ref") {
+            return Ok(params);
+        }
+        let Value::Object(mut members) = params else {
+            return spool::maybe_spill(&self.paths.spool_dir, params);
+        };
+        if let Some(args) = members.remove("args") {
+            let args = spool::maybe_spill(&self.paths.spool_dir, args)?;
+            members.insert("args".to_string(), args);
+            return Ok(Value::Object(members));
+        }
+        spool::maybe_spill(&self.paths.spool_dir, Value::Object(members))
+    }
+
+    /// Without `file.ref` the frame limit is a wall: fail this one request
+    /// instead of writing a line the plugin cannot read.
+    fn check_frame_size(&self, frame: &Value) -> Result<(), String> {
+        if self.capability_on("file.ref") {
+            return Ok(());
+        }
+        let bytes = serde_json::to_string(frame)
+            .map(|line| line.len())
+            .map_err(|error| error.to_string())?;
+        if bytes > MAX_FRAME {
+            return Err(format!(
+                "请求 {bytes} 字节，超过 {MAX_FRAME} 字节帧上限，且握手未授予 file.ref 能力"
+            ));
+        }
+        Ok(())
+    }
+
     fn write_frame(&self, frame: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(frame).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.write_line(&line)
+    }
+
+    fn write_line(&self, line: &str) -> Result<(), String> {
         let mut transport = self.transport.lock().unwrap();
         let Some(transport) = transport.as_mut() else {
             return Err("plugin is not running".to_string());
         };
-        let mut line = serde_json::to_string(frame).map_err(|e| e.to_string())?;
-        line.push('\n');
         transport
             .stdin
             .write_all(line.as_bytes())
@@ -446,11 +768,32 @@ impl PluginRuntime {
     }
 }
 
-fn plugin_data_dir(id: &str) -> std::path::PathBuf {
+/// The plugin's private directories. Nothing else may be written on a plugin's
+/// behalf, and a file reference is only honoured inside [`RuntimePaths::spool_dir`].
+pub(crate) struct RuntimePaths {
+    /// Handed to the child as `data_dir`.
+    data_dir: PathBuf,
+    /// `<data_dir>/spool` — the only directory a reference may point into.
+    spool_dir: PathBuf,
+}
+
+impl RuntimePaths {
+    fn for_plugin(id: &str) -> Self {
+        Self::under(&default_data_root(), id)
+    }
+
+    pub(crate) fn under(base: &Path, id: &str) -> Self {
+        let data_dir = base.join(id);
+        let spool_dir = spool::spool_dir(&data_dir);
+        Self { data_dir, spool_dir }
+    }
+}
+
+fn default_data_root() -> PathBuf {
     let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".evobuddy").join("plugin-data").join(id)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".evobuddy").join("plugin-data")
 }
 
 #[cfg(test)]
@@ -534,15 +877,19 @@ mod tests {
         }
     }
 
-    fn fixture_root() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("ext-fixture")
+    fn fixture_runtime() -> (Arc<PluginRuntime>, Arc<TestSupervisor>) {
+        fixture_runtime_from("ext-fixture")
     }
 
-    fn fixture_runtime() -> (Arc<PluginRuntime>, Arc<TestSupervisor>) {
-        let root = fixture_root();
+    /// One data/spool root per runtime: the file-reference tests assert on what
+    /// a channel leaves behind, which a shared directory would make meaningless
+    /// — and a second fixture must not inherit the first plugin's spills.
+    fn fixture_runtime_from(dir: &str) -> (Arc<PluginRuntime>, Arc<TestSupervisor>) {
+        static SEQUENCES: AtomicUsize = AtomicUsize::new(0);
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(dir);
         // Tests are debug builds; make sure the fixture script is executable
         // regardless of how the checkout materialized its mode bits.
         #[cfg(unix)]
@@ -556,7 +903,15 @@ mod tests {
         let text = std::fs::read_to_string(root.join("plugin.json")).unwrap();
         let discovered = manifest::parse(&root, &text).unwrap();
         let supervisor = Arc::new(TestSupervisor::new());
-        let runtime = PluginRuntime::new(discovered, supervisor.clone());
+        let base = std::env::temp_dir().join(format!(
+            "eb-runtime-{}-{}-{}",
+            dir,
+            std::process::id(),
+            SEQUENCES.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = RuntimePaths::under(&base, &discovered.manifest.id);
+        let runtime = PluginRuntime::with_paths(discovered, supervisor.clone(), paths);
         (runtime, supervisor)
     }
 
@@ -567,6 +922,60 @@ mod tests {
     /// These tests spawn real plugin processes; running them in parallel
     /// makes process startup dominate the timing assertions. Serialize them.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_version_mismatch_clips_the_declared_capabilities_to_the_baseline() {
+        let negotiated = match negotiate(&json!({
+            "supported_protocol": 99,
+            "capabilities": ["rpc.invoke", "event.emit", "file.ref", "host.action"]
+        })) {
+            Outcome::Degraded(negotiated) => negotiated,
+            Outcome::Ready(_) => panic!("a foreign version must degrade, never die"),
+        };
+        assert_eq!(negotiated.protocol, 99);
+        assert_eq!(
+            negotiated.capabilities,
+            vec!["rpc.invoke".to_string(), "event.emit".to_string()]
+        );
+        assert!(!negotiated.has("file.ref"));
+        // The reason is what the badge shows, so it has to name both sides.
+        let reason = degrade_reason(&negotiated);
+        assert!(reason.contains("99"), "{reason}");
+        assert!(reason.contains(&PROTOCOL_VERSION.to_string()), "{reason}");
+    }
+
+    #[test]
+    fn a_matching_handshake_intersects_and_reorders_to_the_host_list() {
+        let negotiated = match negotiate(&json!({
+            "supported_protocol": PROTOCOL_VERSION,
+            "capabilities": ["file.ref", "telepathy", "rpc.invoke"]
+        })) {
+            Outcome::Ready(negotiated) => negotiated,
+            Outcome::Degraded(_) => panic!("same version is not a downgrade"),
+        };
+        // Host order, nothing the plugin did not claim, nothing unknown.
+        assert_eq!(
+            negotiated.capabilities,
+            vec!["rpc.invoke".to_string(), "file.ref".to_string()]
+        );
+        assert!(!negotiated.has("host.action"));
+    }
+
+    #[test]
+    fn a_handshake_without_capabilities_assumes_the_full_host_set() {
+        // Plugins written before capability negotiation must not lose features.
+        let negotiated = match negotiate(&json!({ "supported_protocol": PROTOCOL_VERSION })) {
+            Outcome::Ready(negotiated) => negotiated,
+            Outcome::Degraded(_) => panic!("no version means this version"),
+        };
+        assert_eq!(
+            negotiated.capabilities,
+            HOST_CAPABILITIES
+                .iter()
+                .map(|capability| capability.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn handshake_then_invoke() {
@@ -659,5 +1068,358 @@ mod tests {
         }
         let failure = invoke(&runtime, "ping").unwrap_err();
         assert_eq!(failure.code, -32000);
+    }
+
+    fn spool_entries(runtime: &PluginRuntime) -> usize {
+        std::fs::read_dir(&runtime.paths.spool_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// Stop the fixture and drop the per-runtime data dir.
+    fn finish(runtime: &PluginRuntime) {
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&runtime.paths.data_dir);
+    }
+
+    #[test]
+    fn args_beyond_the_frame_limit_cross_as_a_file_reference() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        // 12 MiB: inline, this frame would blow MAX_FRAME and kill the plugin.
+        let args = json!({ "blob": "a".repeat(12 * 1024 * 1024) });
+        let expected = serde_json::to_string(&args).unwrap().len() as u64;
+        let result = runtime.invoke("big_echo", args).expect("big_echo");
+        assert_eq!(result.get("spilled").and_then(Value::as_bool), Some(true));
+        assert_eq!(result.get("bytes").and_then(Value::as_u64), Some(expected));
+        assert_eq!(spool_entries(&runtime), 0, "the reader must claim the spill");
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_large_result_crosses_as_a_file_reference() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        let result = invoke(&runtime, "big_result").expect("big_result");
+        let blob = result.get("blob").and_then(Value::as_str).expect("blob");
+        assert_eq!(blob.len(), 3_000_000);
+        assert_eq!(spool_entries(&runtime), 0, "the host must claim the spill");
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_large_event_payload_crosses_as_a_file_reference() {
+        let _serial = SERIAL.lock().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink_seen = Arc::clone(&seen);
+        crate::set_event_sink(Arc::new(move |plugin, topic, payload| {
+            sink_seen.lock().unwrap().push((plugin.to_string(), topic.to_string(), payload));
+        }));
+        let (runtime, _sup) = fixture_runtime();
+        invoke(&runtime, "big_event").expect("big_event");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let events = seen.lock().unwrap();
+                if let Some((_, _, payload)) = events.iter().find(|(_, topic, _)| topic == "fixture.big") {
+                    let blob = payload.get("blob").and_then(Value::as_str).expect("blob");
+                    assert_eq!(blob.len(), 2_000_000);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "the spooled event never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(spool_entries(&runtime), 0);
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_reference_outside_the_spool_fails_only_that_rpc() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        let failure = invoke(&runtime, "ref_outside").unwrap_err();
+        assert_eq!(failure.code, -32000);
+        assert!(
+            failure.message.contains("outside the spool dir"),
+            "{}",
+            failure.message
+        );
+        assert!(std::path::Path::new("/etc/hosts").is_file());
+        // One bad reference is not a broken channel.
+        assert_eq!(
+            invoke(&runtime, "ping").unwrap().get("ok").and_then(Value::as_bool),
+            Some(true)
+        );
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_reference_with_a_wrong_byte_count_fails_only_that_rpc() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        let failure = invoke(&runtime, "ref_bad_bytes").unwrap_err();
+        assert_eq!(failure.code, -32000);
+        assert!(failure.message.contains("declared"), "{}", failure.message);
+        assert_eq!(
+            invoke(&runtime, "ping").unwrap().get("ok").and_then(Value::as_bool),
+            Some(true)
+        );
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_bad_reference_in_a_notification_is_dropped() {
+        let _serial = SERIAL.lock().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink_seen = Arc::clone(&seen);
+        crate::set_event_sink(Arc::new(move |plugin, topic, payload| {
+            sink_seen.lock().unwrap().push((plugin.to_string(), topic.to_string(), payload));
+        }));
+        let (runtime, _sup) = fixture_runtime();
+        invoke(&runtime, "ref_bad_event").expect("ref_bad_event");
+        // The notification precedes the response on the same stream, so it has
+        // already been dispatched by the time the invoke returns.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !seen.lock().unwrap().iter().any(|(_, topic, _)| topic == "fixture.bad"),
+            "a notification with an unusable reference must not reach the sink"
+        );
+        assert!(matches!(runtime.phase(), Phase::Ready));
+        finish(&runtime);
+    }
+
+    #[test]
+    fn stale_spool_files_are_swept_when_the_plugin_starts() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        std::fs::create_dir_all(&runtime.paths.spool_dir).unwrap();
+        let stale = runtime.paths.spool_dir.join("stale.json");
+        std::fs::write(&stale, "{}").unwrap();
+        let expired = std::time::SystemTime::now() - spool::SPOOL_TTL - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+        invoke(&runtime, "ping").expect("ping");
+        assert!(!stale.exists(), "an expired spill must be swept at start");
+        finish(&runtime);
+    }
+
+    /// Install a capture sink for `event.emit`-style host notifications. The
+    /// slot is process-wide and these tests hold `SERIAL`, so a fixture never
+    /// sees another test's events in a fresh capture.
+    /// What the host's event sink saw: `(plugin_id, topic, payload)`.
+    type Emitted = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    fn capture_events() -> Emitted {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink_seen = Arc::clone(&seen);
+        crate::set_event_sink(Arc::new(move |plugin, topic, payload| {
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), topic.to_string(), payload));
+        }));
+        seen
+    }
+
+    fn rejections(seen: &Emitted) -> Vec<Value> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, topic, _)| topic == "plugin.action_rejected")
+            .map(|(_, _, payload)| payload.clone())
+            .collect()
+    }
+
+    /// Notifications travel on the reader thread, so an assertion about one has
+    /// to wait for it rather than assume the frame already landed.
+    fn wait_for_rejections(seen: &Emitted, want: usize) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let found = rejections(seen);
+            if found.len() >= want {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {}/{} rejections arrived: {found:?}",
+                found.len(),
+                want
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_protocol_mismatch_degrades_to_the_baseline_instead_of_dying() {
+        let _serial = SERIAL.lock().unwrap();
+        let seen = capture_events();
+        let (runtime, _sup) = fixture_runtime_from("ext-degraded");
+        // Starting is lazy; the handshake happens with the first call.
+        assert_eq!(invoke(&runtime, "ping").expect("ping")["ok"], json!(true));
+        let phase = runtime.phase();
+        assert!(
+            matches!(phase, Phase::Degraded(_)),
+            "a foreign protocol version must stay alive: {phase:?}"
+        );
+        // The plugin claimed file.ref and host.action; the version mismatch
+        // clips them, and the clip is what the runtime enforces.
+        assert_eq!(
+            runtime.capabilities(),
+            vec!["rpc.invoke".to_string(), "event.emit".to_string()]
+        );
+        let degraded = {
+            let events = seen.lock().unwrap();
+            events
+                .iter()
+                .find(|(_, topic, _)| topic == "plugin.degraded")
+                .map(|(_, _, payload)| payload.clone())
+        };
+        let reason = match degraded {
+            Some(payload) => payload["reason"].as_str().unwrap_or_default().to_string(),
+            None => panic!("a downgrade must be announced, not silent"),
+        };
+        assert!(reason.contains("99"), "{reason}");
+        assert!(reason.contains("file.ref"), "{reason}");
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_degraded_plugin_must_not_send_file_references() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime_from("ext-degraded");
+        let failure = invoke(&runtime, "big_result").unwrap_err();
+        assert_eq!(failure.code, -32000);
+        assert!(failure.message.contains("file.ref"), "{}", failure.message);
+        assert!(
+            matches!(runtime.phase(), Phase::Degraded(_)),
+            "a refused reference is one bad frame, not a dead channel"
+        );
+        // Refusing to read a spill leaves it to the writer, and to the sweep.
+        assert_eq!(spool_entries(&runtime), 1);
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_degraded_plugin_has_no_outbound_file_reference_either() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime_from("ext-degraded");
+        // 9 MiB of args will not fit one frame, and spilling them is not
+        // negotiated: this fails the request instead of wedging the pipe.
+        let failure = runtime
+            .invoke(
+                "big_echo",
+                json!({ "blob": "a".repeat(9 * 1024 * 1024) }),
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, -32000);
+        assert!(failure.message.contains("帧上限"), "{}", failure.message);
+        assert_eq!(
+            spool_entries(&runtime),
+            0,
+            "without file.ref nothing may be written to the spool"
+        );
+        // The channel is still usable afterwards.
+        assert_eq!(invoke(&runtime, "ping").expect("ping")["ok"], json!(true));
+        finish(&runtime);
+    }
+
+    #[test]
+    fn a_degraded_plugin_cannot_use_host_action() {
+        let _serial = SERIAL.lock().unwrap();
+        let seen = capture_events();
+        let applied = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink_applied = Arc::clone(&applied);
+        crate::set_host_action_handler(Arc::new(move |plugin, kind, params| {
+            sink_applied
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), kind.to_string(), params.clone()));
+        }));
+        let (runtime, _sup) = fixture_runtime_from("ext-degraded");
+        invoke(&runtime, "action_draft").expect("action_draft invoke");
+        let rejected = wait_for_rejections(&seen, 1).remove(0);
+        assert_eq!(rejected["type"], json!("draft_chat_prompt"));
+        assert!(
+            rejected["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("host.action"),
+            "{}",
+            rejected["reason"]
+        );
+        assert!(applied.lock().unwrap().is_empty(), "nothing may reach the host");
+        finish(&runtime);
+    }
+
+    #[test]
+    fn announced_host_actions_reach_the_host_and_the_rest_are_reported() {
+        let _serial = SERIAL.lock().unwrap();
+        let seen = capture_events();
+        let applied = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let sink_applied = Arc::clone(&applied);
+        crate::set_host_action_handler(Arc::new(move |plugin, kind, params| {
+            sink_applied
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), kind.to_string(), params.clone()));
+        }));
+        let (runtime, _sup) = fixture_runtime();
+        invoke(&runtime, "action_draft").expect("action_draft");
+        invoke(&runtime, "action_open").expect("action_open");
+        invoke(&runtime, "action_unknown").expect("action_unknown");
+        invoke(&runtime, "action_hollow").expect("action_hollow");
+        let rejected = wait_for_rejections(&seen, 2);
+        let applied = applied.lock().unwrap().clone();
+        // Only the two announced types are delivered, with the payload the host
+        // itself named — not whatever extra members the plugin sent along.
+        assert_eq!(
+            applied,
+            vec![
+                (
+                    "fixture-plugin".to_string(),
+                    "draft_chat_prompt".to_string(),
+                    json!({ "prompt": "从后端预填" })
+                ),
+                (
+                    "fixture-plugin".to_string(),
+                    "open_eb_action".to_string(),
+                    json!({ "uri": "eb-action://workbench/fixture-plugin?job=1" })
+                ),
+            ]
+        );
+        let unknown = rejected
+            .iter()
+            .find(|payload| payload["type"] == json!("open_url"))
+            .expect("the unknown type must be reported");
+        assert!(
+            unknown["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("open_eb_action"),
+            "{}",
+            unknown["reason"]
+        );
+        let hollow = rejected
+            .iter()
+            .find(|payload| payload["type"] == json!("draft_chat_prompt"))
+            .expect("a known type with no prompt must be reported");
+        assert!(
+            hollow["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("prompt"),
+            "{}",
+            hollow["reason"]
+        );
+        assert!(
+            matches!(runtime.phase(), Phase::Ready),
+            "a rejected action is not a protocol failure"
+        );
+        finish(&runtime);
     }
 }

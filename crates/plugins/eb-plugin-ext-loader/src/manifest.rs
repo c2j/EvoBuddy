@@ -404,7 +404,7 @@ mod tests {
             &root,
             r#"{"schema_version": 1, "id": "x", "workbench": {"web_dir": "web"}}"#
         )
-        .is_err() == false); // workbench-only is legal
+        .is_ok()); // workbench-only is legal
         assert!(parse(&root, r#"{"schema_version": 1, "id": "x"}"#).is_err());
         // A nested entry_html path is refused even when the rest is valid.
         assert!(parse(
