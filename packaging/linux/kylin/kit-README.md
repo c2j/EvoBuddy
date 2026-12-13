@@ -3,9 +3,12 @@
 构建环境：Debian 10 容器（glibc 2.28，即本项目声明的下限），飞腾/鲲鹏 aarch64 原生构建。
 宿主是这台 macOS，构建与自检全在容器里完成；下面每一项证据都注明它是在哪台"机器"上跑的。
 
-**先读这一句**：Linux/Kylin 上**插件的网页面板还渲染不出来**（平台缺口，不是插件示例的缺陷，见"已知缺口"）。
-所以本包在麒麟上要验的是**发现、登记、启用/禁用、卸载、重扫、退出回收、以及后端协议**——这些都能验；
-「Hello台」页面正文会停在"该页面尚未构建"的样子，点不到里面的按钮。
+**先读这一句**：这版包在 Linux 上带 XEmbed 网页宿主，而且**已经在麒麟桌面 V10 SP1 容器里看到页面真的画出来了**——
+`EB_PLUGIN_FLOW` 第九步会自己点侧栏里插件那一行，日志给出
+`route=workbench:hello-workbench … host_expected=true helper_children=1`，X11 根窗口截图
+（`evidence/kylin-x11-frame-workbench.png`）里能看到 Tailwind 样式、六个按钮和那块黑色日志区。
+真机上要补的是**页面里的桥接点击**：宿主没法往外来的 XEmbed 子窗口里合成事件，所以按钮得人手点。
+注意 kit 自带的 `kylin/9-workbench.png` 是 GTK 侧快照，**拍不到外来子窗口的像素**，那块区域发白是采集方式的问题，不是没渲染。
 
 ## 拷到真机
 
@@ -112,8 +115,15 @@ tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz && cd evobuddy-0.7.39 && ./run
   含 4 条 `event.emit` 帧。截图类腿在这台机器上跑不了（没有 X）。
 - **麒麟桌面 V10 SP1（aarch64，glibc 2.31，Xvfb）**：窗口真的画出来了，
   树版与 AppImage 版各跑一次 `EB_SELFTEST=1 EB_ASSERT=1`，两次都打印 `assertions passed`；
-  `EB_PLUGIN_FLOW` 八步全部产出截图（`kylin/`），AppImage 版在 `kylin-appimage/`，
-  九张（含欢迎页）**逐字节相同**——日志里那句 `identical: the AppImage behaves exactly like the tree` 就是它。
+  `EB_PLUGIN_FLOW` 九步全部产出截图（`kylin/`），AppImage 版在 `kylin-appimage/`，
+  十张（含欢迎页）**逐字节相同**——日志里那句 `identical: the AppImage behaves exactly like the tree` 就是它。
+  末两步是：`8-rescan-back` 重扫回登记，`9-workbench` 点开插件自己的工作台行并断言 stack 子页是
+  `workbench:hello-workbench`（`EB_ASSERT=1`，两版都打印 `plugin: assertions passed (9 steps)`）。
+  原始输出在 `evidence/kylin-desktop-xvfb-9step.log`。
+- **麒麟桌面里的 XEmbed 像素**：`evidence/kylin-x11-frame-workbench.png` 是同一轮流程停在第九步时用
+  `import -window root` 拍的 X11 根窗口（`evidence/kylin-x11-capture-flow.log` 是那一轮的流程日志）。
+  主区画出了示例工作台正文——标题「外部独立插件参考工作台」、Tailwind 卡片、六个按钮、
+  日志区里的「等待点击触发后台推流...」，侧栏 `◆ Hello台  EXT` 处于选中态。宿主自己的快照通道拍不到这些。
 - **裸 Debian 10 aarch64（最小环境）**：`packaging/linux/test.sh evobuddy EB_SELFTEST=1 EB_ASSERT=1` 全绿
   ——宿主 0 个字体、只从包外取 6 个库；解包树与 AppImage 两次运行都 `assertions passed`，
   产出的 PNG **逐字节相同**（`evidence/deb10-render-*.png`，md5 一致）；33 步点击审计通过；
@@ -125,16 +135,19 @@ tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz && cd evobuddy-0.7.39 && ./run
 
 ## 已知缺口（本机诊断，需要真机确认或后续修）
 
-1. **这份 kit 里没有 Linux 插件网页宿主**（构建基线是合并 #46 之前的 0.7.39）。`theme_view`（WKWebView）是
-   `#[cfg(target_os = "macos")]`，`wry`/WebView2 只在 `[target.'cfg(target_os = "windows")'.dependencies]` 里，
-   bundle 的 `lib/` 也确实没有 `libwebkit2gtk` / `JavaScriptCore`。后果在麒麟上观测到的是 EXT 页面正文停在
-   `route=unbuilt`。
-   **归因更正**：当时同一步还看到 warm 之后变成 `Dead("plugin closed stdout")`，我原先写成"子进程被拉起、
-   随即因为通道被关而退出"——那是错的。真实原因是宿主侧 C1：`PR_SET_PDEATHSIG` 绑在发起 `clone()` 的短命
-   启动线程上，线程返回即触发内核杀子进程，`cce37b8` 起所有 fork 走长命 `evobuddy-spawner` 线程已修。
-   **状态更新**：#46（main `b3b7c5c`）把 Linux 的网页预览改为默认开启，工作台面板在 X11/XWayland 会话下
-   已经挂 `gtk::Socket` 由内嵌 WebKitGTK helper 收养，所以"没有宿主"这一条在合并后的 head 上不再成立；
-   剩下的只是 Kylin aarch64 真机渲染未验证——需要在新 head 上重打 kit 再上机。
+1. **插件页面的渲染已在麒麟桌面容器里验到；剩下的缺口是"页面里的点击"和真机。**
+   工作台面板在 `preview_defaults_to_webview() && preview_linux::x11_display()` 为真时挂 `gtk::Socket`，
+   由内嵌的 WebKitGTK helper 收养；helper 接受 **2.28 及以上**，所以麒麟桌面的 2.38.6 会被接受
+   （合并前那版只认 2.28，真拒过它）。`EB_PLUGIN_FLOW` 第九步就是这条路径的自动点验，
+   纯 Wayland 会话与 `EB_PREVIEW=native` 会给提示文字而不是页面，那是预期行为。
+   两条要带着读的历史结论：
+   * 早先那句「Linux 停在 `route=unbuilt`，因此没有页面宿主」是**读错了诊断**——`EB_PLUGIN_FLOW`
+     前八步走的是「插件」管理页，而那一页画在 `unbuilt` 占位面板里（`shell.rs:2154` 用
+     `fill_plugins(&self.unbuilt_info, …)` 填它），`route=unbuilt` 只是 stack 子页的名字。
+     第九步补上后才真正覆盖页面。
+   * C1 修复后 warm 到 `Ready` 且子进程持续存活——更早那版 kit 在同一步是
+     `Dead("plugin closed stdout")`，那是 `PR_SET_PDEATHSIG` 绑在短命启动线程上被宿主自己杀掉，
+     不是插件自己退出。
 2. **`run` 把 `LD_LIBRARY_PATH` 泄漏给它自己调用的 `mkdir`/`sed`**，在开了 SELinux 的麒麟上会出现
    `sed: …/libselinux.so.1: no version information available` 这类噪声。功能不受影响，但会污染终端输出，
    值得在 launcher 里用 `env -u LD_LIBRARY_PATH` 包一层。

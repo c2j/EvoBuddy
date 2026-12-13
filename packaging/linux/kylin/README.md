@@ -15,7 +15,7 @@
 | `compile.sh` | 在容器里编宿主与示例后端；`cargo` 全量日志写 `/compile-*.log`，只把 error 段打出来 |
 | `make-kit.sh` | 把 `dist/` + 示例仓库 + 下面的脚本装配成一个可 scp 走的验证包 |
 | `kylin228-run.sh` | 无显示环境的腿：依赖闭包、符号版本、后端握手、状态文件 |
-| `kylin-run.sh` | 有 Xvfb 的腿：欢迎页自检 + `EB_PLUGIN_FLOW` 八步截图 + 树/AppImage 渲染比对 |
+| `kylin-run.sh` | 有 Xvfb 的腿：欢迎页自检 + `EB_PLUGIN_FLOW` 九步截图（末步打开工作台页面）+ 树/AppImage 渲染比对 |
 | `kit-README.md` | `make-kit.sh` 装到包根部的 `README.md`（点验清单与已知缺口） |
 
 ## 完整复现
@@ -81,12 +81,28 @@ docker run --rm --platform linux/arm64 -v "$kit:/kit" kylin-arm64:v10sp1        
 - **`make-kit.sh` 拒绝打包 macOS 后端**：示例仓库的 `bin/evobuddy-ext-workbench-example` 是 Mach-O，
   拿去麒麟一定 `cannot execute`。Linux 后端必须来自第 4 步那个容器。
 
-## 已记录的平台缺口
+## 平台缺口（已在 `9df6f21` 之后收口，别照抄旧结论）
 
-本 kit 是**合并 #46 之前**（0.7.39 基线）打的包，当时 Linux 上没有插件网页面板宿主：`theme_view` 是
-macOS-only，`wry`/WebView2 在 Windows 依赖表里，bundle 也不含 webkit2gtk，所以麒麟上插件页面停在
-`route=unbuilt`；发现、启停、卸载、重扫与后端协议都正常。
+上面那套命令重打出来的 kit 就是**合并 #46/#47 之后**的版本：Linux 的工作台面板在
+`preview_defaults_to_webview() && preview_linux::x11_display()` 为真时挂 `gtk::Socket`，由内嵌的
+WebKitGTK helper 收养，helper 接受 2.28 及以上（2.28 是麒麟下限，麒麟桌面的 2.38.6 现在会被接受）。
+`EB_PREVIEW=native` 或纯 Wayland 会话仍走提示文字，不出宿主。
 
-现在（main `b3b7c5c` 之后）Linux 走 XEmbed + 内嵌 WebKitGTK helper，X11/XWayland 会话默认就有宿主，
-这条缺口只剩"真机未验证"。要验证页面请用合并后的 head 重新打 kit；用手上这份只能验 §1/§2/§2.7。
+`EB_PLUGIN_FLOW` 的第九步（`9-workbench`）就是这条路径的自动点验：它点侧栏里插件自己那一行，
+断言 stack 子页变成 `workbench:<id>`，并打印 `host_expected=` 与 `helper_children=`（XEmbed helper
+是否作为宿主的子进程在跑）。麒麟桌面 V10 SP1 容器里两版（树/AppImage）都是
+`route=workbench:hello-workbench … helper_children=1` + `assertions passed (9 steps)`。
+**采集上的坑**：kit 自带的流程截图走 GTK 侧快照，拍不到外来 XEmbed 子窗口的像素——要证明"页面画出来了"
+得用 `import -window root` 这类 X11 根窗口抓取（见 `evidence/kylin-x11-frame-workbench.png`）。
+
+两条历史结论要带着这个前提读：
+
+- 早先那句「Linux 上插件页面停在 `route=unbuilt`，因为没有页面宿主」——**归因是错的**。
+  `EB_PLUGIN_FLOW` 前八步走的是「插件」管理页，而那一页本来就画在 `unbuilt` 占位面板里
+  （`shell.rs:2154`），所以 `route=unbuilt` 只是 stack 子页名字，证明不了页面有没有宿主。
+  要验页面得点侧栏里插件自己的那一行，看是否出现 `workbench:<id>`。
+- 同一步看到的 `Dead("plugin closed stdout")` 也不是插件自己退出，而是 §2 的 C1：
+  `PR_SET_PDEATHSIG` 绑在发起 `clone()` 的短命启动线程上。`cce37b8` 起所有 fork 走长命
+  `evobuddy-spawner` 线程，`9df6f21` 的麒麟桌面腿里 warm 之后是 `Ready` 且子进程持续存活。
+
 详见 `kit-README.md` 的"已知缺口"与 `docs/plugin-protocol.md` §6。
