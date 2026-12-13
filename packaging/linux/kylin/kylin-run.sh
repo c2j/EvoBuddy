@@ -116,7 +116,17 @@ if [ -n "$appimage" ] && [ -f "$appimage" ]; then
     for f in "$shots"/*.png; do
       b=$(basename "$f")
       [ -f "$shots_appimage/$b" ] || { echo "  AppImage wrote no $b"; continue; }
-      cmp -s "$f" "$shots_appimage/$b" || { same=no; echo "  differs: $b"; }
+      cmp -s "$f" "$shots_appimage/$b" && continue
+      same=no
+      # Byte equality alone cannot tell a behavioural change from the sidebar header's
+      # 46-pixel transient, which also shows up between two runs of the same binary, so
+      # report how far apart they are instead of only that they differ.
+      if command -v compare >/dev/null; then
+        ae=$(compare -metric AE "$f" "$shots_appimage/$b" null: 2>&1 | tr -dc '0-9')
+        echo "  differs: $b — $ae px of $(identify -format '%wx%h' "$f")"
+      else
+        echo "  differs: $b"
+      fi
     done
     [ "$same" = yes ] && echo "  identical: the AppImage behaves exactly like the tree"
   else
