@@ -118,7 +118,20 @@ and would need Rust's own target support for anything older.
 - **Debian 10 is EOL.** apt has to point at `archive.debian.org` and tolerate
   expired valid-until dates.
 
+## Kylin aarch64, and building from a slow network
+
+`kylin/` holds the out-of-tree variants this machine needed to produce the
+glibc-2.28 aarch64 bundle (mirror transport fixes, a resumable provisioning
+script, vendored crates, the two on-Kylin check scripts and the kit assembler).
+The CI files above stay as they are; `kylin/README.md` explains why each
+substitution exists and records the traps that cost time.
+
 ## Not done yet
 
 - Input-method support for ibus (`im-ibus.so` + `libibus-1.0.so.0`).
+- The launcher exports `LD_LIBRARY_PATH` for itself, so the `mkdir`/`sed` it runs
+  inherit it and print `libselinux.so.1: no version information available` on
+  SELinux-enabled Kylin. Wrapping those calls in `env -u LD_LIBRARY_PATH` is enough.
+- No web host for plugin workbench pages on Linux, so an extension's own page
+  cannot render there. See `docs/plugin-protocol.md` §6.
 - Windows: the same treatment, plus Windows 7/8.1. See the top-level README.

@@ -1,0 +1,12 @@
+# Same as packaging/linux/Dockerfile.test — bare Debian 10 whose only service is
+# a display — with the transport substitutions that make the archive reachable
+# from this network (see /tmp/Dockerfile.build.kit for why).
+FROM debian:10
+
+RUN printf 'deb http://mirror.nju.edu.cn/debian-archive/debian buster main\ndeb http://mirror.nju.edu.cn/debian-archive/debian-security buster/updates main\n' > /etc/apt/sources.list \
+ && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Languages "none";\nAcquire::By-Hash "false";\nAcquire::GzipIndexes "true";\nAcquire::Retries "5";\nAcquire::http::Timeout "300";\nAcquire::http::Pipeline-Depth "0";\n' > /etc/apt/apt.conf.d/99-archive \
+ && for i in 1 2 3; do apt-get update && break; sleep 10; done \
+ && for i in 1 2 3 4 5; do DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth && break; sleep 15; done \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY packaging/linux/ /src/
