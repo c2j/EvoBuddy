@@ -241,8 +241,12 @@ WKWebView 所以恒为 0），`backend_children=` 只数插件自己的 stdio �
 ## 3. 页面协议：capability URL + HTTP + SSE
 
 工作台 WebView 加载 `http://127.0.0.1:{port}/t/{token}/plugins/{id}/{entry_html}`，
-`token` 为每次启动随机生成的 32 位十六进制（16 字节），按常量时间比较。**token 在路径前缀里**，
+`token` 为**每插件一个**的 32 位十六进制（16 字节）：服务启动时随机取一个 16 字节
+`server_secret`，某插件的 token = `SHA-256(server_secret ‖ plugin_id)` 的前 16 字节（`derive_token`），
+按常量时间比较。**token 在路径前缀里**，
 因此 Vite 多文件产物的 `./assets/*` 子资源天然带鉴权（清单侧要求 `base: "./"`）。
+身份编码在 token 里意味着校验必须**先解析路径中的 `{id}` 再比对 token**：拿 A 的 token 把路径改成
+`/plugins/B/…` 与改成一个乱码 token 得到同一个 404，因此探测既越不过去，也枚举不出装了哪些插件。
 
 ### 3.1 路由
 
@@ -261,7 +265,8 @@ canonicalize 发现逃出 `web_dir`）、`404 not found`、`405 method not allow
 `missing cmd`、`500 read failed`、`503 too many connections`（带 `Retry-After: 1`）。所有响应带
 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。token 段先按**字节**校验
 （须为 32 个 ASCII 十六进制字符），随后才做常量时间比较——非 ASCII 的路径段是 404，不会在任何
-鉴权之前解析失败。
+鉴权之前解析失败。插件 id 段同理：字符集不合法（§1 的 manifest 规则）与 token 不匹配都是 404，
+`PluginServer::token_for` 对不合法的 id 直接返回 `None`，所以调用方构造不出服务端不认的 URL。
 
 静态路径先百分号解码，含 `..`、以 `/` 开头或含 `\` 一律 403；命中文件后仍要 canonicalize
 校验，逃逸同样返回 403。目录形式（含裸 entry URL 与结尾 `/`）先尝试该目录下的 `index.html`：
@@ -281,7 +286,8 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 宿主对任何 `text/html` 的 200 响应注入
 `<script src="/t/{token}/plugins/{id}/__eb_bridge.js"></script>`：插在 `<head>` 开标签之后
 （无 `<head>` 时退到 `<html>` 之后，再无则置于最前），且**文档已引用 `__eb_bridge.js` 时不重复注入**。
-脚本/样式响应保持字节级原样。
+注入用的 token 就是该 `{id}` 自己的 token（`route()` 现场派生，不共享），否则页面加载后立刻发现
+桥接子资源是自己的 404。脚本/样式响应保持字节级原样。
 
 | 方法 | 语义 |
 | :-- | :-- |
@@ -322,17 +328,18 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 * 开发挂载 `EVOBUDDY_PLUGIN_DIRS` 仅 debug 构建读取。
 * 已知边界：macOS 没有 `PR_SET_PDEATHSIG`，宿主被 `SIGKILL` 时无法级联回收；正常退出、
   SIGTERM、Ctrl+C 都经 `killpg` 回收。
-* **已知边界：token 认证的是服务器，不是插件。** 所有插件页面共享同一个
-  `http://127.0.0.1:{port}` origin，插件身份取自 URL 路径里的 `{id}`，因此**已安装的插件 A 的页面
-  可以访问插件 B 的静态文件、以 B 的 id 调 `POST rpc`、订阅 B 的事件总线、并以 B 的名义发
-  `POST action`**——Origin/`Sec-Fetch-Site` 检查在这里帮不上忙，因为 A 访问 B 本来就是同源。
-  Step 1 刻意接受这一现状，理由：(1) 能装插件本身就是用户动作，插件之间不是对抗性信任域，而
-  宿主已经假定每个插件完全可信（它们能以宿主权限执行任意代码）；(2) 真正的隔离来自 per-plugin
-  token 或 per-plugin 端口，两者都要改动 URL 方案与参考实现，属于 Step 2 的插件权限模型。
-  要收紧时的最小方案是把身份编进 token（`H(server_token ‖ plugin_id)` 截 16 字节）并由 token
-  反查插件，使 A 无法构造指向 B 的合法前缀；彻底方案是每插件一个临时端口，得到真正的 origin 隔离。
-  在此之前，**不要把敏感数据放进插件的 `web_dir`**（§3.1 的静态服务对任何持有 token 的页面开放
-  全部插件根，且 dotfile 也会被服务）。
+* **插件身份编在 capability token 里（Step 2.2，`derive_token`）。** 每个插件的 token 是
+  `SHA-256(server_secret ‖ plugin_id)` 的前 16 字节，`capability_path` 用**路径里的 id 现场重算**再常量时间比对，
+  不匹配即 404（形状与坏 token 一致，不泄露装了哪些 id）。因此插件 A 的页面虽然与 B 同源，也只能
+  访问自己的前缀：读 B 的静态文件、以 B 的 id `POST rpc`/`POST action`、订阅 B 的事件总线全部失败
+  （用例 `a_plugin_token_only_reaches_its_own_plugin` 逐条断言四类越权 + 反向 B-token-on-A-id，
+  `tokens_are_derived_from_the_secret_and_the_id` 断言"换服务器即换 token"）。
+  仍**没有**的隔离：所有插件共享一个 origin 与同一份连接/流预算（§3.2），所以 A 能对 B 做拒绝服务式
+  的流量压力，而 `server_secret` 一旦泄露给某页面就等于全插件泄露——但页面从来拿不到它，URL 里只有
+  派生值。彻底独立 origin 需要每插件一个端口，仍未做。
+* **仍然成立的边界：token 不区分插件后端。** 后端进程能以宿主权限执行任意代码（§1 的 `backend.command`），
+  本节能挡的是"页面越权读别家 `web_dir`"，挡不住"后端读别家目录"——那需要 OS 级沙箱，超出本项目范围。
+  另外**不要把敏感数据放进插件的 `web_dir`**：静态服务对持有该插件 token 的页面开放整个根，dotfile 也会服务。
 * 表变更（`rescan`/`enable`/`disable`/`unload`）只**交接**要收尾的 runtime，不在
   `registry()` 全局锁内等它退：调用方放锁后才逐个 `shutdown`（最坏 2s 宽限 + `killpg`）。
   一个赖着不退的插件因此只拖累自己的收尾时间，不会把 `invoke`/`list`/`web_root` 全量卡住，

@@ -27,6 +27,11 @@ cairo-rs = { version = "0.22", features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# One-way derivation of the per-plugin capability tokens
+# (`plugin_web_server::derive_token`). Already in the tree via `wry`, so this
+# adds no third-party crate to SBOM.json / THIRD_PARTY_NOTICES.md.
+sha2 = "0.10"
+
 # The ripgrep library family backs the agent's search tools. Versions are
 # pinned once at the workspace root; see tools/search.rs for the usage.
 ignore = { workspace = true }
