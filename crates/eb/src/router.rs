@@ -338,6 +338,26 @@ impl AnswerSource for AgentRouter {
         };
         source.start_in(prompt, sink, permissions, workspace)
     }
+
+    fn start_in_context(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        permissions: Arc<dyn PermissionPrompter>,
+        workspace: Option<PathBuf>,
+        route: Option<&str>,
+        context: eb_api::TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        let config = self.config();
+        let source: Arc<dyn AnswerSource> = match route {
+            Some(route) => match route.strip_prefix("acp:").and_then(AcpChoice::parse) {
+                Some(choice) => self.acp_source(choice),
+                None => self.fallback(route, &config),
+            },
+            None => self.source(&config),
+        };
+        source.start_in_context(prompt, sink, permissions, workspace, route, context)
+    }
 }
 
 impl AgentRouter {

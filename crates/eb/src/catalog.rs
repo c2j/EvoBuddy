@@ -50,8 +50,54 @@ const BUILTIN: &[(&str, &str)] = &[
     ),
 ];
 
+/// Capability ceiling for an expert. The host filters the built-in toolset by
+/// this tier, so an advisor can read and plan but cannot write or run commands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier {
+    Full,
+    Advisor,
+    Docs,
+}
+
+impl Tier {
+    /// Tool names this tier may use. `None` means the full built-in set.
+    pub fn allowed_tools(self) -> Option<&'static [&'static str]> {
+        match self {
+            Tier::Full => None,
+            Tier::Advisor => Some(&[
+                "read_file",
+                "list_dir",
+                "search_content",
+                "search_file",
+                "todo_write",
+            ]),
+            Tier::Docs => Some(&[
+                "read_file",
+                "list_dir",
+                "write_file",
+                "replace_in_file",
+                "search_content",
+                "search_file",
+                "todo_write",
+            ]),
+        }
+    }
+}
+
+/// The capability tier of a built-in expert. Looked up by name so an unknown
+/// or user-supplied name falls back to `Advisor` (read-only) rather than
+/// silently granting write access.
+pub fn tier_of(name: &str) -> Tier {
+    EXPERTS
+        .iter()
+        .find(|expert| expert.name == name)
+        .map(|expert| expert.tier)
+        .unwrap_or(Tier::Advisor)
+}
+
 pub struct Expert {
     pub name: &'static str,
+    pub tier: Tier,
     pub role: &'static str,
     pub description: &'static str,
     pub category: &'static str,
@@ -75,15 +121,15 @@ pub fn expert_identity(expert: &Expert) -> String {
 }
 
 const EXPERTS: &[Expert] = &[
-    Expert { name: "Code Review Expert", role: "QualityGate", description: "Examines changes for correctness, regressions, and missing tests.", category: "Engineering", tags: &["Code Review", "Quality Gate"], avatar: "🧑‍💻", version: "1.2.0", examples: &["Review this diff for regressions", "Find missing tests in this change"] },
-    Expert { name: "Data Analytics Reporter", role: "DataStory", description: "Transforms complex data into clear reports and visual explanations.", category: "Data & AI", tags: &["Data Analysis", "Visualization"], avatar: "📊", version: "1.1.0", examples: &["Turn this CSV into an executive summary", "Explain the trend in this chart"] },
-    Expert { name: "UI Designer", role: "DesignSystem", description: "Designs component systems, layouts, and interaction details.", category: "Product Design", tags: &["UI Design", "Components"], avatar: "🎨", version: "1.0.0", examples: &["Design a settings panel for this app", "Review this layout for hierarchy issues"] },
-    Expert { name: "Frontend Developer", role: "Interface", description: "Builds and reviews accessible desktop and web interfaces.", category: "Engineering", tags: &["Frontend", "Accessibility"], avatar: "🖥️", version: "1.3.0", examples: &["Implement this component accessibly", "Find keyboard navigation bugs"] },
-    Expert { name: "Content Creator", role: "Wordsmith", description: "Turns source material into structured, publishable content.", category: "Content & Creative", tags: &["Writing", "Content"], avatar: "✍️", version: "1.0.0", examples: &["Turn these notes into a launch post", "Rewrite this for a technical audience"] },
-    Expert { name: "Brand Strategist", role: "Positioning", description: "Clarifies positioning, voice, and brand consistency.", category: "Marketing & Growth", tags: &["Brand", "Strategy"], avatar: "💡", version: "1.0.0", examples: &["Clarify our positioning for this launch", "Check this copy for brand voice"] },
-    Expert { name: "Research Analyst", role: "Evidence", description: "Gathers evidence first and separates observation from inference.", category: "Data & AI", tags: &["Research", "Evidence"], avatar: "🔎", version: "1.1.0", examples: &["Research this market with citations", "Separate facts from assumptions in this report"] },
-    Expert { name: "Project Manager", role: "Delivery", description: "Breaks work into milestones, owners, and verifiable outcomes.", category: "Operations", tags: &["Planning", "Delivery"], avatar: "📋", version: "1.0.0", examples: &["Turn this goal into a milestone plan", "Identify the critical path"] },
-    Expert { name: "Career Coach", role: "JobHunter", description: "Auto-searches matching positions, tailors resumes, and generates structured application checklists.", category: "Sales & Business", tags: &["Job Search", "Resume Tailoring", "Application Management"], avatar: "🧭", version: "1.0.2", examples: &["I want to apply to this role: [paste job link]. Tailor my resume.", "I'm looking for [job title] roles in [location]. Here's my resume.", "Is this posting still accepting applications?"] },
+    Expert { name: "Code Review Expert", tier: Tier::Advisor, role: "QualityGate", description: "Examines changes for correctness, regressions, and missing tests.", category: "Engineering", tags: &["Code Review", "Quality Gate"], avatar: "🧑‍💻", version: "1.2.0", examples: &["Review this diff for regressions", "Find missing tests in this change"] },
+    Expert { name: "Data Analytics Reporter", tier: Tier::Docs, role: "DataStory", description: "Transforms complex data into clear reports and visual explanations.", category: "Data & AI", tags: &["Data Analysis", "Visualization"], avatar: "📊", version: "1.1.0", examples: &["Turn this CSV into an executive summary", "Explain the trend in this chart"] },
+    Expert { name: "UI Designer", tier: Tier::Docs, role: "DesignSystem", description: "Designs component systems, layouts, and interaction details.", category: "Product Design", tags: &["UI Design", "Components"], avatar: "🎨", version: "1.0.0", examples: &["Design a settings panel for this app", "Review this layout for hierarchy issues"] },
+    Expert { name: "Frontend Developer", tier: Tier::Full, role: "Interface", description: "Builds and reviews accessible desktop and web interfaces.", category: "Engineering", tags: &["Frontend", "Accessibility"], avatar: "🖥️", version: "1.3.0", examples: &["Implement this component accessibly", "Find keyboard navigation bugs"] },
+    Expert { name: "Content Creator", tier: Tier::Docs, role: "Wordsmith", description: "Turns source material into structured, publishable content.", category: "Content & Creative", tags: &["Writing", "Content"], avatar: "✍️", version: "1.0.0", examples: &["Turn these notes into a launch post", "Rewrite this for a technical audience"] },
+    Expert { name: "Brand Strategist", tier: Tier::Advisor, role: "Positioning", description: "Clarifies positioning, voice, and brand consistency.", category: "Marketing & Growth", tags: &["Brand", "Strategy"], avatar: "💡", version: "1.0.0", examples: &["Clarify our positioning for this launch", "Check this copy for brand voice"] },
+    Expert { name: "Research Analyst", tier: Tier::Advisor, role: "Evidence", description: "Gathers evidence first and separates observation from inference.", category: "Data & AI", tags: &["Research", "Evidence"], avatar: "🔎", version: "1.1.0", examples: &["Research this market with citations", "Separate facts from assumptions in this report"] },
+    Expert { name: "Project Manager", tier: Tier::Docs, role: "Delivery", description: "Breaks work into milestones, owners, and verifiable outcomes.", category: "Operations", tags: &["Planning", "Delivery"], avatar: "📋", version: "1.0.0", examples: &["Turn this goal into a milestone plan", "Identify the critical path"] },
+    Expert { name: "Career Coach", tier: Tier::Docs, role: "JobHunter", description: "Auto-searches matching positions, tailors resumes, and generates structured application checklists.", category: "Sales & Business", tags: &["Job Search", "Resume Tailoring", "Application Management"], avatar: "🧭", version: "1.0.2", examples: &["I want to apply to this role: [paste job link]. Tailor my resume.", "I'm looking for [job title] roles in [location]. Here's my resume.", "Is this posting still accepting applications?"] },
 ];
 
 pub fn expert_cards() -> &'static [Expert] {
@@ -199,8 +245,18 @@ fn parse_skill(raw: &str, fallback_name: &str, source: &str, path: &str) -> Skil
     }
 }
 
+pub fn enabled_skill_names() -> Vec<String> {
+    enabled_names()
+}
+
 pub fn skills() -> Vec<Skill> {
-    let enabled = enabled_names();
+    skills_with_enabled(&enabled_names())
+}
+
+/// Skills with an explicit enabled set. The task-level path uses this so a
+/// session keeps the skills it was started with, even after the catalog's
+/// global defaults change.
+pub fn skills_with_enabled(enabled: &[String]) -> Vec<Skill> {
     let mut out = Vec::new();
     for (name, raw) in BUILTIN {
         let path = format!("builtin:{name}");
@@ -330,8 +386,14 @@ fn compose_prompt(user: &str, expert: Option<&str>, skills: &[Skill]) -> String 
     prompt
 }
 
-pub fn prompt_for(user: &str) -> String {
-    compose_prompt(user, active_expert(), &skills())
+/// Compose a turn with an explicit expert/skill set (the task-level path).
+pub fn prompt_for_context(user: &str, expert: Option<&str>, enabled: &[String]) -> String {
+    compose_prompt(user, expert, &skills_with_enabled(enabled))
+}
+
+/// Tool names the active expert may use. `None` means the full built-in set.
+pub fn allowed_tools(expert: Option<&str>) -> Option<&'static [&'static str]> {
+    expert.map(tier_of).and_then(Tier::allowed_tools)
 }
 
 pub struct ConnectorCard {
@@ -640,6 +702,46 @@ mod tests {
     #[test]
     fn no_active_context_returns_the_user_prompt_unchanged() {
         assert_eq!(compose_prompt("hello", None, &[]), "hello");
+    }
+
+    #[test]
+    fn expert_tiers_narrow_the_toolset() {
+        // Full keeps the whole built-in set.
+        assert!(allowed_tools(Some("Frontend Developer")).is_none());
+        // Advisor is read-only: no write, no shell.
+        let advisor = allowed_tools(Some("Code Review Expert")).unwrap();
+        assert!(advisor.contains(&"read_file"));
+        assert!(!advisor.contains(&"write_file"));
+        assert!(!advisor.contains(&"run_command"));
+        // Docs may write but not run commands.
+        let docs = allowed_tools(Some("Content Creator")).unwrap();
+        assert!(docs.contains(&"write_file"));
+        assert!(!docs.contains(&"run_command"));
+        // An unknown name gets the safe default, never the full set.
+        let unknown = allowed_tools(Some("Mystery Expert")).unwrap();
+        assert!(!unknown.contains(&"write_file"));
+        // No expert means no restriction.
+        assert!(allowed_tools(None).is_none());
+    }
+
+    #[test]
+    fn task_prompt_uses_its_own_expert_and_enabled_skills() {
+        let enabled = vec!["code-review".to_string()];
+        let skills = skills_with_enabled(&enabled);
+        assert!(skills
+            .iter()
+            .any(|skill| skill.name == "code-review" && skill.enabled));
+        assert!(!skills
+            .iter()
+            .any(|skill| skill.name == "release-notes" && skill.enabled));
+        let prompt = prompt_for_context("hello", Some("Code Review Expert"), &enabled);
+        assert!(prompt.contains("Act as the Code Review Expert expert."));
+        assert!(prompt.contains("### code-review"));
+        assert!(prompt.ends_with("User request:\nhello"));
+        // An empty task-level set injects no skills, even if the process
+        // defaults had some.
+        let bare = prompt_for_context("hello", None, &[]);
+        assert_eq!(bare, "hello");
     }
 
     #[test]

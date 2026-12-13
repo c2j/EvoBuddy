@@ -449,6 +449,13 @@ Its conversation turns are removed. A workspace left without tasks is cleaned up
         if index < app.tasks.len() {
             app.tasks.remove(index);
         }
+        // The catalog page targets the last opened task; keep that pointer
+        // valid when an earlier row disappears.
+        app.active_task = match app.active_task {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
         match app.route {
             crate::model::Route::Task(open) if open >= app.tasks.len() => {
                 app.route = if app.tasks.is_empty() {

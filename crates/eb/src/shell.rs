@@ -277,13 +277,13 @@ pub(crate) fn detail_should_open(
 
 /// `EB_PREVIEW=native` forces the text view on every platform.
 ///
-/// Unset, macOS uses the embedded WKWebView and Windows uses WebView2 when
-/// the runtime is present. Linux stays on the text view. `EB_PREVIEW=webview`
-/// opts Linux into the system WebKitGTK 2.28 helper for this process; a
-/// failure sticks to the text view until exit.
+/// Unset, macOS uses the embedded WKWebView, Windows uses WebView2 when the
+/// runtime is present, and Linux uses the system WebKitGTK 2.28 helper.
+/// A failure on Linux or Windows sticks to the text view until exit.
+/// `EB_PREVIEW=webview` selects that same default explicitly.
 pub(crate) fn preview_defaults_to_webview() -> bool {
     webview_default_for(
-        cfg!(any(target_os = "macos", target_os = "windows")),
+        cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")),
         std::env::var("EB_PREVIEW").ok().as_deref(),
     )
 }
@@ -947,10 +947,34 @@ pub fn build(
                         }
                     }
                     if tab == 0 || tab == 3 {
-                        for task in &app.tasks {
+                        for (index, task) in app.tasks.iter().enumerate() {
                             if let Some(artifact) = &task.artifact {
                                 if matches(&artifact.name) {
-                                    rows.push((artifact.name.clone(), usize::MAX));
+                                    rows.push((artifact.name.clone(), index));
+                                }
+                            }
+                        }
+                    }
+                    // Library entries: written files and workspace materials.
+                    // This is its own tab rather than part of "All" so the
+                    // same artifact does not appear twice in one list.
+                    if tab == 4 {
+                        for (index, task) in app.tasks.iter().enumerate() {
+                            let name = if let Some(artifact) = &task.artifact {
+                                Some(artifact.name.clone())
+                            } else {
+                                task.workspace_id
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        app.workspaces
+                                            .iter()
+                                            .find(|workspace| workspace.id == id)
+                                    })
+                                    .map(crate::workspace::display_name)
+                            };
+                            if let Some(name) = name {
+                                if matches(&name) {
+                                    rows.push((name, index));
                                 }
                             }
                         }
@@ -968,11 +992,25 @@ pub fn build(
                         let store = store.clone();
                         let open_task = open_task.clone();
                         let refresher = refresher.clone();
+                        let workspace_label = label.clone();
                         row.connect_clicked(move |_| {
                             if index != usize::MAX {
-                                store.borrow_mut().route = eb_api::model::Route::Task(index);
+                                open_task(index);
                                 refresher.request();
+                                return;
                             }
+                            // A workspace result: bind the composer's picker
+                            // to it and open the landing page, so the next
+                            // prompt starts in that workspace.
+                            let mut app = store.borrow_mut();
+                            if let Some(position) = app.workspaces.iter().position(|workspace| {
+                                crate::workspace::display_name(workspace) == workspace_label
+                            }) {
+                                app.workspace = position + 2;
+                                app.new_task();
+                            }
+                            drop(app);
+                            refresher.request();
                         });
                         results.pack_start(&row, false, false, 0);
                     }
@@ -1039,11 +1077,56 @@ pub fn build(
             items
         }) as Rc<dyn Fn() -> Vec<String>>
     };
+    // What the next turn will actually inject. The composer's ⓘ popover reads
+    // this at click time, so it follows expert/skill changes without a rebuild.
+    let context_summary: Rc<dyn Fn() -> Vec<(String, String)>> = {
+        let store = store.clone();
+        Rc::new(move || {
+            let app = store.borrow();
+            let task = app.active_task.and_then(|index| app.tasks.get(index));
+            let (expert, skills) = match task {
+                Some(task) if task.context_seeded => (
+                    task.expert.clone(),
+                    task.skills.clone().unwrap_or_default(),
+                ),
+                _ => (
+                    crate::catalog::active_expert().map(str::to_string),
+                    crate::catalog::enabled_skill_names(),
+                ),
+            };
+            let route = crate::router::effective_route(
+                task.and_then(|task| task.agent_route.as_deref()),
+            );
+            // Expert tiers narrow the built-in model's toolset; an external
+            // agent brings its own tools, so say that instead of listing ours.
+            let tools = if route == "custom" {
+                match crate::catalog::allowed_tools(expert.as_deref()) {
+                    Some(names) => names.join(", "),
+                    None => "all built-in tools".to_string(),
+                }
+            } else {
+                "provided by the selected agent".to_string()
+            };
+            let expert = expert.unwrap_or_else(|| "None".to_string());
+            let skills = if skills.is_empty() {
+                "None".to_string()
+            } else {
+                skills.join(", ")
+            };
+            vec![
+                ("Route".to_string(), route),
+                ("Expert".to_string(), expert),
+                ("Skills".to_string(), skills),
+                ("Tools".to_string(), tools),
+            ]
+        })
+    };
     let composer_wiring = composer::Wiring {
         submit: submit.clone(),
         cancel,
         pick: pick.clone(),
         workspace_items,
+        context: context_summary,
     };
     let welcome_composer = Rc::new(Composer::new(
         Variant::Welcome,
@@ -2577,8 +2660,9 @@ fn unbuilt_pane(reveal: &Rc<dyn Fn()>) -> Unbuilt {
 ///
 /// The surface host is created once here. macOS overlays a `WKWebView` on
 /// `surface`; Windows parents a WebView2 to a `DrawingArea`; Linux packs an
-/// XEmbed `Socket` only under the `EB_PREVIEW=webview` opt-in — anything
-/// else gets an honest notice instead of a silently dead pane.
+/// XEmbed `Socket` unless the web preview is off (`EB_PREVIEW=native`) or the
+/// session has no X11 — anything else gets an honest notice instead of a
+/// silently dead pane.
 fn workbench_pane(
     spec: &WorkbenchSpec,
     reveal: &Rc<dyn Fn()>,
@@ -2640,7 +2724,7 @@ fn workbench_pane(
         crate::preview_host::attach_for(key.clone(), anchor);
     }
     #[cfg(target_os = "linux")]
-    // §4.4: XEmbed needs the host itself on X11/XWayland. A pure-Wayland
+    // XEmbed needs the host itself on X11/XWayland (design §1.2). A pure-Wayland
     // session gets the honest notice (the L2 managed-window fallback is a
     // later milestone), never a socket that cannot adopt a plug.
     if preview_defaults_to_webview() && crate::preview_linux::x11_display() {
@@ -2653,7 +2737,7 @@ fn workbench_pane(
     } else {
         let note = gtk::Label::new(Some(
             "This workbench needs the XEmbed preview host.\n\
-             Start EvoBuddy with GDK_BACKEND=x11 EB_PREVIEW=webview.",
+             Run EvoBuddy on an X11 session (GDK_BACKEND=x11); EB_PREVIEW=native turns it off.",
         ));
         note.set_line_wrap(true);
         note.set_justify(gtk::Justification::Center);
@@ -2758,7 +2842,7 @@ fn fill_catalog(container: &gtk::Box, refresher: &Refresher, store: &Store) {
         let store = store.clone();
         let refresher = refresher.clone();
         mine.connect_clicked(move |_| {
-            let active = crate::catalog::active_expert().unwrap_or("").to_string();
+            let active = current_expert(&store).unwrap_or_default();
             store.borrow_mut().catalog_query = active;
             refresher.request();
         });
@@ -2780,6 +2864,16 @@ fn fill_catalog(container: &gtk::Box, refresher: &Refresher, store: &Store) {
     header.pack_end(&search, false, false, 0);
     container.pack_start(&header, false, false, 0);
 
+    // Experts and skills are per-task now; say which task the buttons below
+    // will change, so "Use" is not mistaken for a global switch.
+    if tab != 2 {
+        let scope = gtk::Label::new(Some(&catalog_scope(store)));
+        scope.set_xalign(0.0);
+        scope.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        class(&scope, "eb-skill-meta");
+        container.pack_start(&scope, false, false, 0);
+    }
+
     let divider = gtk::Separator::new(gtk::Orientation::Horizontal);
     divider.set_margin_top(10);
     divider.set_margin_bottom(12);
@@ -2790,6 +2884,97 @@ fn fill_catalog(container: &gtk::Box, refresher: &Refresher, store: &Store) {
         2 => fill_connectors(container, store, refresher, &query),
         _ => fill_skills(container, store, refresher, &query, filter),
     }
+}
+
+/// The route the next turn will use: the open task's override, else the
+/// process default. Pages that only work on some routes read this.
+fn next_route(store: &Store) -> String {
+    let app = store.borrow();
+    let override_route = app
+        .active_task
+        .and_then(|index| app.tasks.get(index))
+        .and_then(|task| task.agent_route.as_deref());
+    crate::router::effective_route(override_route)
+}
+
+/// A one-line description of which conversation the catalog's expert/skill
+/// buttons apply to.
+fn catalog_scope(store: &Store) -> String {
+    let app = store.borrow();
+    match app.active_task.and_then(|index| app.tasks.get(index)) {
+        Some(task) => format!("Applies to this conversation: {}", task.title),
+        None => "Applies to new conversations (no conversation open)".to_string(),
+    }
+}
+
+/// The expert in force for the next turn. Once a task's context is seeded its
+/// own choice wins (including "none"); otherwise the process default shows.
+fn current_expert(store: &Store) -> Option<String> {
+    let app = store.borrow();
+    match app.active_task.and_then(|index| app.tasks.get(index)) {
+        Some(task) if task.context_seeded => task.expert.clone(),
+        _ => crate::catalog::active_expert().map(str::to_string),
+    }
+}
+
+/// The skill names enabled for the next turn.
+fn current_skills(store: &Store) -> Vec<String> {
+    let app = store.borrow();
+    match app.active_task.and_then(|index| app.tasks.get(index)) {
+        Some(task) if task.context_seeded => task.skills.clone().unwrap_or_default(),
+        _ => crate::catalog::enabled_skill_names(),
+    }
+}
+
+/// Seed a task from the process defaults before the user changes it, so the
+/// first edit is a delta on what the task would otherwise have used.
+fn seed_task_context(task: &mut crate::model::Task) {
+    if !task.context_seeded {
+        task.expert = crate::catalog::active_expert().map(str::to_string);
+        task.skills = Some(crate::catalog::enabled_skill_names());
+        task.context_seeded = true;
+    }
+}
+
+/// Apply an expert to the open task; with no task open it changes the default
+/// that the next task inherits.
+fn set_expert_for_current(store: &Store, name: Option<&str>) {
+    let mut app = store.borrow_mut();
+    let index = app.active_task;
+    match index.and_then(|index| app.tasks.get_mut(index)) {
+        Some(task) => {
+            seed_task_context(task);
+            task.expert = name.map(str::to_string);
+        }
+        None => crate::catalog::set_expert(name),
+    }
+    drop(app);
+    crate::state::save(store);
+}
+
+/// Toggle a skill on the open task; with no task open it changes the default.
+fn toggle_skill_for_current(store: &Store, name: &str) {
+    let mut app = store.borrow_mut();
+    let index = app.active_task;
+    match index.and_then(|index| app.tasks.get_mut(index)) {
+        Some(task) => {
+            seed_task_context(task);
+            let list = task.skills.get_or_insert_with(Vec::new);
+            match list.iter().position(|entry| entry == name) {
+                Some(position) => {
+                    list.remove(position);
+                }
+                None => list.push(name.to_string()),
+            }
+        }
+        None => {
+            drop(app);
+            crate::catalog::toggle(name);
+            return;
+        }
+    }
+    drop(app);
+    crate::state::save(store);
 }
 
 fn fill_experts(container: &gtk::Box, store: &Store, refresher: &Refresher, query: &str) {
@@ -2958,7 +3143,7 @@ fn fill_experts(container: &gtk::Box, store: &Store, refresher: &Refresher, quer
     grid.set_column_spacing(12);
     grid.set_row_spacing(12);
     grid.set_column_homogeneous(true);
-    let active = crate::catalog::active_expert();
+    let active = current_expert(store);
     for (index, expert) in experts.into_iter().enumerate() {
         let card = vbox(4);
         class(&card, "eb-skill-card");
@@ -2970,15 +3155,15 @@ fn fill_experts(container: &gtk::Box, store: &Store, refresher: &Refresher, quer
         name.set_xalign(0.0);
         class(&name, "eb-skill-title");
         head.pack_start(&name, true, true, 0);
-        let selected = active == Some(expert.name);
+        let selected = active.as_deref() == Some(expert.name);
         let use_button = gtk::Button::with_label(if selected { "Clear" } else { "Use" });
         let store_for_use = store.clone();
         let refresher_for_use = refresher.clone();
         use_button.connect_clicked(move |_| {
             if selected {
-                crate::catalog::set_expert(None);
+                set_expert_for_current(&store_for_use, None);
             } else {
-                crate::catalog::set_expert(Some(expert.name));
+                set_expert_for_current(&store_for_use, Some(expert.name));
             }
             refresher_for_use.request();
         });
@@ -3038,7 +3223,7 @@ fn open_expert_detail(name: &str, store: &Store, refresher: &Refresher) {
     title.set_xalign(0.0);
     class(&title, "eb-skill-detail-title");
     title_box.pack_start(&title, false, false, 0);
-    let selected = crate::catalog::active_expert() == Some(expert.name);
+    let selected = current_expert(store).as_deref() == Some(expert.name);
     let summon = gtk::Button::with_label(if selected { "Summoned" } else { "Summon" });
     summon.set_halign(gtk::Align::Start);
     class(&summon, "eb-add-skill");
@@ -3047,10 +3232,10 @@ fn open_expert_detail(name: &str, store: &Store, refresher: &Refresher) {
     let refresher_for_summon = refresher.clone();
     summon.connect_clicked(move |_| {
         if selected {
-            crate::catalog::set_expert(None);
+            set_expert_for_current(&store_for_summon, None);
             summon_for_click.set_label("Summon");
         } else {
-            crate::catalog::set_expert(Some(expert.name));
+            set_expert_for_current(&store_for_summon, Some(expert.name));
             summon_for_click.set_label("Summoned");
         }
         store_for_summon.borrow_mut().catalog_tab = 0;
@@ -3159,7 +3344,7 @@ fn fill_skills(
     filter: usize,
 ) {
     let query = query.to_ascii_lowercase();
-    let skills: Vec<_> = crate::catalog::skills()
+    let skills: Vec<_> = crate::catalog::skills_with_enabled(&current_skills(store))
         .into_iter()
         .filter(|skill| {
             let text = format!(
@@ -3279,7 +3464,7 @@ fn skill_card(skill: &crate::catalog::Skill, store: &Store, refresher: &Refreshe
     let store_for_toggle = store.clone();
     let refresher_for_toggle = refresher.clone();
     add.connect_clicked(move |_| {
-        crate::catalog::toggle(&name);
+        toggle_skill_for_current(&store_for_toggle, &name);
         store_for_toggle.borrow_mut().catalog_tab = 1;
         refresher_for_toggle.request();
     });
@@ -3352,11 +3537,34 @@ fn fill_connectors(container: &gtk::Box, store: &Store, refresher: &Refresher, q
         }
     }
     let intro = gtk::Label::new(Some(
-        "Connect tools and data sources. Connectors are validated and passed to ACP as mcpServers.",
+        "Connect tools and data sources. Connectors are validated and passed to ACP agents as mcpServers.",
     ));
     intro.set_xalign(0.0);
+    intro.set_line_wrap(true);
     class(&intro, "eb-catalog-intro");
     container.pack_start(&intro, false, false, 0);
+    // The connector files only reach the ACP plugin. Say which route is in
+    // force so a configured connector is not mistaken for a live tool.
+    let route = next_route(store);
+    let acp = route.starts_with("acp:");
+    let route_note = gtk::Label::new(Some(&if acp {
+        format!("Active route: {route} — connectors are sent on every turn.")
+    } else {
+        format!(
+            "Connectors are ACP-only. The current route ({route}) does not receive them; switch to an ACP agent to use them."
+        )
+    }));
+    route_note.set_xalign(0.0);
+    route_note.set_line_wrap(true);
+    class(
+        &route_note,
+        if acp {
+            "eb-skill-source"
+        } else {
+            "eb-skill-error"
+        },
+    );
+    container.pack_start(&route_note, false, false, 0);
     let grid = gtk::Grid::new();
     grid.set_column_spacing(12);
     grid.set_row_spacing(12);
@@ -3535,7 +3743,7 @@ fn open_skill_detail(skill: crate::catalog::Skill, store: &Store, refresher: &Re
     let install_for_click = install.clone();
     let was_enabled = skill.enabled;
     install.connect_clicked(move |_| {
-        crate::catalog::toggle(&name);
+        toggle_skill_for_current(&store_for_install, &name);
         install_for_click.set_label(if was_enabled { "Install" } else { "Installed" });
         store_for_install.borrow_mut().catalog_tab = 1;
         refresher_for_install.request();
@@ -3935,6 +4143,20 @@ fn fill_plugins(container: &gtk::Box, refresher: &Refresher) {
     }
 }
 
+/// Open a task from a page that only holds the store (Library, search):
+/// mirrors the sidebar's open path so the route, the model chip and the
+/// preview stack all move together.
+fn open_task_from_store(store: &Store, index: usize) {
+    let mut app = store.borrow_mut();
+    app.open_task(index);
+    crate::preview_web_server::clear_stack();
+    app.model = crate::router::menu_index(
+        app.tasks
+            .get(index)
+            .and_then(|task| task.agent_route.as_deref()),
+    );
+}
+
 fn fill_library(container: &gtk::Box, refresher: &Refresher, store: &Store) {
     let (section, query) = {
         let app = store.borrow();
@@ -4014,23 +4236,35 @@ fn fill_library(container: &gtk::Box, refresher: &Refresher, store: &Store) {
     );
 
     let tasks = store.borrow();
+    let now = eb_api::model::unix_now();
     let mut added = 0;
-    for task in &tasks.tasks {
+    for (index, task) in tasks.tasks.iter().enumerate() {
         let workspace = task
             .workspace_id
             .as_deref()
             .and_then(|id| tasks.workspaces.iter().find(|workspace| workspace.id == id));
-        let (name, location) = if let Some(artifact) = &task.artifact {
-            (artifact.name.clone(), "Local artifacts")
+        // `category` decides which sidebar section the entry belongs to;
+        // `location` is what the row shows, which is the real path when there
+        // is one instead of a repeated category name.
+        let (name, category, location) = if let Some(artifact) = &task.artifact {
+            (
+                artifact.name.clone(),
+                "Local artifacts",
+                "Local artifacts".to_string(),
+            )
         } else if let Some(workspace) = workspace {
-            (crate::workspace::display_name(workspace), "My Materials")
+            (
+                crate::workspace::display_name(workspace),
+                "My Materials",
+                workspace.root.clone(),
+            )
         } else {
             continue;
         };
-        if section == 1 && location != "Local artifacts" {
+        if section == 1 && category != "Local artifacts" {
             continue;
         }
-        if section == 2 && location != "My Materials" {
+        if section == 2 && category != "My Materials" {
             continue;
         }
         let needle = query.to_ascii_lowercase();
@@ -4040,19 +4274,37 @@ fn fill_library(container: &gtk::Box, refresher: &Refresher, store: &Store) {
         {
             continue;
         }
-        let line = hbox(0);
+        let visited = task
+            .updated_at
+            .or_else(|| task.session_id.as_deref().and_then(session_timestamp))
+            .map(|updated| sidebar_time(updated, now))
+            .unwrap_or_else(|| "—".to_string());
+        // A button, not a bare row: the entry opens its source task.
+        let line = gtk::Button::new();
+        line.set_relief(gtk::ReliefStyle::None);
+        class(&line, "eb-library-row");
+        let cells = hbox(0);
         for (value, width) in [
             (name, 360),
-            ("you@evobuddy.local".to_string(), 180),
-            (location.to_string(), 180),
-            ("just now".to_string(), 140),
+            ("Local".to_string(), 180),
+            (location, 180),
+            (visited, 140),
         ] {
             let label = gtk::Label::new(Some(&value));
             label.set_xalign(0.0);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_size_request(width, -1);
+            label.set_tooltip_text(Some(&value));
             class(&label, "eb-skill-meta");
-            line.pack_start(&label, false, false, 0);
+            cells.pack_start(&label, false, false, 0);
         }
+        line.add(&cells);
+        let store_for_open = store.clone();
+        let refresher_for_open = refresher.clone();
+        line.connect_clicked(move |_| {
+            open_task_from_store(&store_for_open, index);
+            refresher_for_open.request();
+        });
         main.pack_start(&line, false, false, 0);
         main.pack_start(
             &gtk::Separator::new(gtk::Orientation::Horizontal),

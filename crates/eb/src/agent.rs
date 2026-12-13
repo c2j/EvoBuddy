@@ -86,6 +86,7 @@ impl AgentRuntime {
         permissions: Arc<dyn PermissionPrompter>,
         workspace: Option<std::path::PathBuf>,
         route: Option<String>,
+        context: eb_api::TurnContext,
     ) -> Result<Box<dyn AnswerHandle>, String> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         let tx = self
@@ -94,7 +95,14 @@ impl AgentRuntime {
             .ok_or_else(|| "the agent runtime is gone".to_string())?;
         tx.send(Box::new(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                source.start_in_route(&prompt, sink, permissions, workspace, route.as_deref())
+                source.start_in_context(
+                    &prompt,
+                    sink,
+                    permissions,
+                    workspace,
+                    route.as_deref(),
+                    context,
+                )
             }))
             .map_err(|_| "the agent panicked while starting".to_string());
             let _ = reply_tx.send(result);
@@ -722,7 +730,34 @@ impl Runner {
             had_turns,
         );
 
-        let agent_text = crate::catalog::prompt_for(&text);
+        // Resolve the task's expert and skills. A task created before this
+        // field existed (`context_seeded == false`) inherits the process
+        // defaults once, then keeps them; later catalog changes no longer
+        // rewrite sessions that already started.
+        let (expert, skills) = {
+            let mut app = self.store.borrow_mut();
+            match app.tasks.get_mut(task) {
+                Some(task_ref) => {
+                    if !task_ref.context_seeded {
+                        task_ref.expert =
+                            crate::catalog::active_expert().map(str::to_string);
+                        task_ref.skills = Some(crate::catalog::enabled_skill_names());
+                        task_ref.context_seeded = true;
+                    }
+                    (
+                        task_ref.expert.clone(),
+                        task_ref.skills.clone().unwrap_or_default(),
+                    )
+                }
+                None => (None, Vec::new()),
+            }
+        };
+        let turn_context = eb_api::TurnContext {
+            allowed_tools: crate::catalog::allowed_tools(expert.as_deref())
+                .map(|names| names.iter().map(|name| name.to_string()).collect()),
+        };
+
+        let agent_text = crate::catalog::prompt_for_context(&text, expert.as_deref(), &skills);
         let agent_text = if migrate {
             let app = self.store.borrow();
             match app.tasks.get(task) {
@@ -754,6 +789,7 @@ impl Runner {
             permissions,
             workspace.clone(),
             Some(route.clone()),
+            turn_context,
         ) {
             Ok(handle) => handle,
             Err(message) => {
@@ -1620,6 +1656,9 @@ mod tests {
             workspace_id: None,
             agent_route: Some("acp:grok".into()),
             last_route: Some("acp:opencode".into()),
+            expert: None,
+            skills: None,
+            context_seeded: false,
             usage: None,
             pending_permission: None,
             started_at: None,

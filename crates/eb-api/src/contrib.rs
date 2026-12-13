@@ -7,9 +7,9 @@
 
 use crate::Ui;
 
-/// One sidebar navigation row. The capture's five rows are contributed by the
-/// built-in nav plugin; the first one ("New Task") is special-cased by the host
-/// because it is mutually exclusive with an open task.
+/// One sidebar navigation row. The built-in nav plugin contributes four; the
+/// first one ("New Task") is special-cased by the host because it is mutually
+/// exclusive with an open task.
 #[derive(Clone, Copy)]
 pub struct NavRow {
     pub glyph: &'static str,

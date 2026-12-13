@@ -193,7 +193,7 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
     // Windows embeds WebView2 in this area. It is created once, skipped by
     // `clear`, and hidden rather than destroyed. macOS does not pack a host
     // widget: the web view is a subview of the window. Linux packs a socket
-    // only when `EB_PREVIEW=webview` opts into the helper.
+    // for the WebKitGTK helper. `EB_PREVIEW=native` leaves it out.
     #[cfg(windows)]
     {
         let anchor = gtk::DrawingArea::new();
@@ -312,7 +312,7 @@ pub fn show_native_chrome(detail: &Detail) {
 ///
 /// On macOS the host is a web view aligned to `body`. On Windows it is the
 /// `eb-preview-host` drawing area packed into `body`. On Linux the same name
-/// is a socket, and only when `EB_PREVIEW=webview`.
+/// is a socket, unless `EB_PREVIEW=native`.
 pub fn show_host(detail: &Detail, visible: bool) {
     for child in detail.body.children() {
         if child.widget_name().as_str() != "eb-preview-host" {

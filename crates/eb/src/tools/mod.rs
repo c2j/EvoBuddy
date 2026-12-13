@@ -123,8 +123,16 @@ pub fn registry() -> Vec<&'static dyn BuiltinTool> {
 
 /// The `tools` array for an OpenAI-compatible request body.
 pub fn tool_definitions() -> serde_json::Value {
+    tool_definitions_for(None)
+}
+
+/// The `tools` array narrowed to an expert's allowlist. `None` means all.
+pub fn tool_definitions_for(allowed: Option<&[&str]>) -> serde_json::Value {
+    let allowed: Option<std::collections::HashSet<&str>> =
+        allowed.map(|names| names.iter().copied().collect());
     serde_json::json!(registry()
         .iter()
+        .filter(|tool| allowed.as_ref().map_or(true, |set| set.contains(tool.name())))
         .map(|tool| serde_json::json!({
             "type": "function",
             "function": {
@@ -174,6 +182,35 @@ pub fn execute_tool(
     sink: &AgentSink,
     jobs: &mut JobTable,
 ) -> String {
+    execute_tool_gated(call, root, consent, ask, sink, jobs, None)
+}
+
+/// Like [`execute_tool`], but refuses a tool the active expert does not allow.
+/// The definition filter hides the tool from the model; this check is the
+/// enforcement point for a model that calls it anyway.
+pub fn execute_tool_gated(
+    call: &ToolCall,
+    root: &Path,
+    consent: &mut ToolConsent,
+    ask: AskFn,
+    sink: &AgentSink,
+    jobs: &mut JobTable,
+    allowed: Option<&[&str]>,
+) -> String {
+    if let Some(allowed) = allowed {
+        if !allowed.contains(&call.name.as_str()) {
+            let ctx = ToolContext { root, sink, jobs };
+            return report(
+                &ctx,
+                "Rejected",
+                format!("{} (blocked by expert)", call.name),
+                format!(
+                    "error: the active expert does not allow the '{}' tool",
+                    call.name
+                ),
+            );
+        }
+    }
     let tool = match registry().into_iter().find(|tool| tool.name() == call.name)
     {
         Some(tool) => tool,
@@ -418,6 +455,49 @@ mod tests {
         };
         let result = execute_tool(&call, &root, &mut consent, &mut ask, &sink, &mut jobs);
         assert!(result.contains("unknown tool"), "{result}");
+    }
+
+    #[test]
+    fn an_expert_allowlist_filters_the_definitions() {
+        assert_eq!(tool_definitions().as_array().unwrap().len(), 11);
+        let narrowed = tool_definitions_for(Some(&["read_file", "todo_write"]));
+        let names: Vec<_> = narrowed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|def| def["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["read_file", "todo_write"]);
+    }
+
+    #[test]
+    fn a_disallowed_tool_is_refused_without_running() {
+        let root = std::env::temp_dir().join("eb-tools-gated");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (sink, _stream) = eb_api::AgentSink::channel();
+        let mut consent = ToolConsent::default();
+        let mut jobs = JobTable::default();
+        let mut ask = |_class: &str, _title: &str| {
+            PermissionDecision::Selected("allow_once".into())
+        };
+        let call = ToolCall {
+            id: "t".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "blocked.txt", "content": "x"}).to_string(),
+        };
+        let result = execute_tool_gated(
+            &call,
+            &root,
+            &mut consent,
+            &mut ask,
+            &sink,
+            &mut jobs,
+            Some(&["read_file"]),
+        );
+        assert!(result.contains("does not allow"), "{result}");
+        assert!(!root.join("blocked.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Drive a tool by name through the real dispatcher (auto-approve), in

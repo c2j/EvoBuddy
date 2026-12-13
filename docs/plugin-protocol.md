@@ -387,8 +387,16 @@ Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编�
 后端 NDJSON 握手与 `event.emit` 正常、`EB_PLUGIN_FLOW` 八步在桌面麒麟里全部产出且树版与 AppImage
 逐字节相同。复现脚本与证据见 `packaging/linux/kylin/`。
 
-同一轮发现一个**平台缺口**：Linux 侧没有插件网页面板宿主（`theme_view` 为 macOS-only，
-`wry`/WebView2 在 Windows 依赖表内，bundle 不含 webkit2gtk），因此 §3 的页面协议在 Linux/Kylin
-上目前不可达——页面停在 `route=unbuilt`，`activation: always` 也不会被拉起。§1/§2/§2.7 的发现、
-管理、协议、回收路径不受影响，均已验证。Wayland 会话、UKUI/fcitx 组合、以及"Linux 页面宿主"本身
-仍为未验证/未实现项。
+同一轮还记了一个**平台缺口**，但当时那条只适用于 0.7.39：Linux 侧没有插件网页面板宿主
+（`theme_view` 为 macOS-only，`wry`/WebView2 在 Windows 依赖表内，bundle 不含 webkit2gtk），
+§3 的页面协议在 Linux/Kylin 上停在 `route=unbuilt`。同期观测到的 `Dead("plugin closed stdout")`
+**不是**插件自己退出，而是 §2 修的 C1：`PR_SET_PDEATHSIG` 绑在发起 `clone()` 的那条短命启动线程上，
+线程一返回宿主就把自己的后端 SIGKILL 了（`cce37b8` 起所有 fork 走长命 `evobuddy-spawner` 线程）。
+
+**合并 #46（main `b3b7c5c`）之后本条改写**：Linux 有了 XEmbed 页面宿主——工作台面板在
+`preview_defaults_to_webview() && preview_linux::x11_display()` 为真时挂 `gtk::Socket`，由内嵌的
+WebKitGTK helper 收养（XEmbed 的同源/会话约束见 `docs/codemirror-preview-design.md` §1.2）。#46 把 Linux 的网页预览从 `EB_PREVIEW=webview` 显式开启
+改成默认开启，所以 X11/XWayland 会话下的 Linux 工作台页面现在按默认路径就能出宿主；纯 Wayland 会话与
+`EB_PREVIEW=native` 仍然给出明确提示而不是死面板。helper 接受 **2.28 及以上**（2.28 是麒麟下限，
+2.26 及以下仍拒绝）。**尚未验证**的是：Kylin aarch64 真机上页面实际渲染与桥接调用——kit 仍是合并前的
+构建，需要在新 head 上重打并上机跑一轮。§1/§2/§2.7 的发现、管理、协议、回收路径不受影响，均已验证。

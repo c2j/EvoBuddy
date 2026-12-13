@@ -83,6 +83,10 @@ docker run --rm --platform linux/arm64 -v "$kit:/kit" kylin-arm64:v10sp1        
 
 ## 已记录的平台缺口
 
-Linux 上**没有插件网页面板宿主**（`theme_view` 是 macOS-only，`wry`/WebView2 在 Windows 依赖表里，
-bundle 也不含 webkit2gtk），所以麒麟上插件页面停在 `route=unbuilt`；发现、启停、卸载、重扫与后端协议
-都正常。详见 `kit-README.md` 的"已知缺口"与 `docs/plugin-protocol.md` §6。
+本 kit 是**合并 #46 之前**（0.7.39 基线）打的包，当时 Linux 上没有插件网页面板宿主：`theme_view` 是
+macOS-only，`wry`/WebView2 在 Windows 依赖表里，bundle 也不含 webkit2gtk，所以麒麟上插件页面停在
+`route=unbuilt`；发现、启停、卸载、重扫与后端协议都正常。
+
+现在（main `b3b7c5c` 之后）Linux 走 XEmbed + 内嵌 WebKitGTK helper，X11/XWayland 会话默认就有宿主，
+这条缺口只剩"真机未验证"。要验证页面请用合并后的 head 重新打 kit；用手上这份只能验 §1/§2/§2.7。
+详见 `kit-README.md` 的"已知缺口"与 `docs/plugin-protocol.md` §6。

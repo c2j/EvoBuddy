@@ -125,13 +125,16 @@ tar xzf evobuddy-0.7.39-linux-aarch64.tar.gz && cd evobuddy-0.7.39 && ./run
 
 ## 已知缺口（本机诊断，需要真机确认或后续修）
 
-1. **Linux 上没有插件网页宿主**。`theme_view`（WKWebView）是 `#[cfg(target_os = "macos")]`，
-   `wry`/WebView2 只在 `[target.'cfg(target_os = "windows")'.dependencies]` 里，bundle 的 `lib/` 也确实没有
-   `libwebkit2gtk` / `JavaScriptCore`。后果在麒麟上观测到的是：EXT 页面正文停在 `route=unbuilt`，
-   流程第 2 步 warm 之后状态变成 `Dead("plugin closed stdout")`（子进程被拉起、随即因为通道被关而退出），
-   连 `activation: always` 的探针插件也停在 `Stopped` 且日志为空。
-   同一份代码在 macOS 上是 `Stopped → Running` 且页面能点，所以这是**平台侧缺页面宿主**，
-   不是示例或协议的问题。机制解释属于推测，修法（Linux 端接 webkit2gtk 或把页面渲染挪进 XEmbed 通道）需要另开一项。
+1. **这份 kit 里没有 Linux 插件网页宿主**（构建基线是合并 #46 之前的 0.7.39）。`theme_view`（WKWebView）是
+   `#[cfg(target_os = "macos")]`，`wry`/WebView2 只在 `[target.'cfg(target_os = "windows")'.dependencies]` 里，
+   bundle 的 `lib/` 也确实没有 `libwebkit2gtk` / `JavaScriptCore`。后果在麒麟上观测到的是 EXT 页面正文停在
+   `route=unbuilt`。
+   **归因更正**：当时同一步还看到 warm 之后变成 `Dead("plugin closed stdout")`，我原先写成"子进程被拉起、
+   随即因为通道被关而退出"——那是错的。真实原因是宿主侧 C1：`PR_SET_PDEATHSIG` 绑在发起 `clone()` 的短命
+   启动线程上，线程返回即触发内核杀子进程，`cce37b8` 起所有 fork 走长命 `evobuddy-spawner` 线程已修。
+   **状态更新**：#46（main `b3b7c5c`）把 Linux 的网页预览改为默认开启，工作台面板在 X11/XWayland 会话下
+   已经挂 `gtk::Socket` 由内嵌 WebKitGTK helper 收养，所以"没有宿主"这一条在合并后的 head 上不再成立；
+   剩下的只是 Kylin aarch64 真机渲染未验证——需要在新 head 上重打 kit 再上机。
 2. **`run` 把 `LD_LIBRARY_PATH` 泄漏给它自己调用的 `mkdir`/`sed`**，在开了 SELinux 的麒麟上会出现
    `sed: …/libselinux.so.1: no version information available` 这类噪声。功能不受影响，但会污染终端输出，
    值得在 launcher 里用 `env -u LD_LIBRARY_PATH` 包一层。

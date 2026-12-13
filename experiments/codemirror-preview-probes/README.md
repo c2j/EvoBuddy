@@ -39,4 +39,4 @@ Linux 部分使用本机已有的 `evobuddy-build-aarch64`（Debian 10 / arm64�
 - `ResizeObserver`：通过。构造函数存在。窗口缩到 480×360 之后，记录从 `720x526` 变成 `480x326`。
 - `web-process-crashed`：通过。对 `WebKitWebProcess` 发送 `SIGKILL` 后，helper 先打印 `web-process-crashed` 和 `web-process-terminated reason=0`，当时进程还在，然后以状态 3 退出（`wait` 状态 768）。更早一轮里对同一进程发 `SIGSEGV`，8 秒内没有这组信号。
 
-清单失败，所以上面通过的单项不把 Linux 默认改成 WebView。未设置 `EB_PREVIEW` 时预览保持 `GtkTextView`。`EB_PREVIEW=webview` 是之后加的验证开关：这次进程抽出 helper，在 X11 上 dlopen 系统 WebKitGTK 2.28；失败则这次进程回到文本视图。`main.rs` 仍不设置 `GDK_BACKEND`，`packaging/linux/run.sh`、`Dockerfile.build`、`bundle.sh` 没有为 helper 改环境。Debian 10 上更早的最小收养、`gtk_init_check` 失败，以及子进程继承包内 `LD_LIBRARY_PATH` 后加载假 `libgtk`（退出 127），仍记在 `results/linux.txt`。
+无头清单在 fcitx 中文上失败，记录留在上面。v0.7.39 在真机 X11 上用 `EB_PREVIEW=webview` 跑通之后，未设置变量的默认改为 WebView。失败仍在这次进程回到文本视图。`EB_PREVIEW=native` 强制文本视图。`main.rs` 仍不设置 `GDK_BACKEND`，`packaging/linux/run.sh`、`Dockerfile.build`、`bundle.sh` 没有为 helper 改环境。Debian 10 上更早的最小收养、`gtk_init_check` 失败，以及子进程继承包内 `LD_LIBRARY_PATH` 后加载假 `libgtk`（退出 127），仍记在 `results/linux.txt`。
