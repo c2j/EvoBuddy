@@ -3,8 +3,10 @@
 //! One reader thread owns the child's stdout and dispatches every frame:
 //! responses go to a pending map keyed by request id (concurrent RPCs never
 //! serialize), `event.emit` notifications go to the host's event sink, and
-//! `host.action` frames go to the host-action handler. Writes are serialized
-//! through one mutex; a single wedged RPC cannot block the pipe for others.
+//! `host.action` frames go to the host-action handler. One writer thread owns
+//! the child's stdin; callers only ever queue into a bounded channel with a
+//! send deadline, so a plugin that stops reading its stdin is refused rather
+//! than holding the transport lock — and therefore `shutdown` — forever.
 //! Payloads above [`spool::INLINE_LIMIT`] cross as [`spool`] file references,
 //! so a frame never has to approach [`MAX_FRAME`].
 
@@ -13,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,14 @@ pub const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// `system.shutdown` courtesy window before the process group is killed.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Host→plugin frames queue through the writer thread. Shallow on purpose:
+/// `WRITE_QUEUE * MAX_FRAME` is the worst-case bytes parked in the host, and a
+/// plugin that cannot drain its stdin should be refused, not buffered forever.
+const WRITE_QUEUE: usize = 8;
+/// How long a caller may wait for a queue slot. Kept well below
+/// [`SHUTDOWN_TIMEOUT`] so a backed-up plugin still gets its courtesy window
+/// and the kill that follows it.
+const WRITE_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Protocol version this host speaks. Negotiated in `system.init`.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -194,8 +204,11 @@ pub struct PluginRuntime {
     weak: Weak<PluginRuntime>,
 }
 
+/// The live half of a plugin channel. The child's stdin itself lives on the
+/// writer thread, so this holds only its queue and the pid to kill: taking the
+/// transport lock can never wait on a pipe.
 struct Transport {
-    stdin: ChildStdin,
+    writer: SyncSender<Vec<u8>>,
     managed: eb_api::process::ManagedPid,
 }
 
@@ -382,10 +395,7 @@ impl PluginRuntime {
         )?;
         let stdin = child.stdin.ok_or("plugin stdin was not piped")?;
         let stdout = child.stdout.ok_or("plugin stdout was not piped")?;
-        *self.transport.lock().unwrap() = Some(Transport {
-            stdin,
-            managed: child.pid,
-        });
+        self.attach_transport(stdin, child.pid);
         self.spawn_reader(stdout);
         let init = self
             .request(
@@ -411,6 +421,36 @@ impl PluginRuntime {
             Outcome::Degraded(negotiated) => {
                 *self.negotiated.lock().unwrap() = Some(negotiated.clone());
                 Ok(Some(negotiated))
+            }
+        }
+    }
+
+    /// Publishes the child's stdin as a queue served by one thread. The writer
+    /// thread owns the pipe: a blocked `write_all` sits on its own stack, so
+    /// every other transport operation stays reachable, kill included.
+    fn attach_transport(&self, stdin: ChildStdin, managed: eb_api::process::ManagedPid) {
+        let (writer, queue) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
+        let runtime = self.this();
+        let name = self.discovered.manifest.id.clone();
+        std::thread::Builder::new()
+            .name(format!("evobuddy-plugin-write-{name}"))
+            .spawn(move || runtime.write_loop(stdin, queue))
+            .expect("spawn plugin writer");
+        *self.transport.lock().unwrap() = Some(Transport { writer, managed });
+    }
+
+    fn write_loop(&self, mut stdin: ChildStdin, queue: Receiver<Vec<u8>>) {
+        while let Ok(frame) = queue.recv() {
+            if stdin
+                .write_all(&frame)
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                // Either the child died or its stdin was closed. Nothing queued
+                // can be delivered any more, so take the plugin down properly
+                // instead of quietly dropping later frames.
+                self.die("plugin stdin write failed");
+                break;
             }
         }
     }
@@ -756,15 +796,43 @@ impl PluginRuntime {
     }
 
     fn write_line(&self, line: &str) -> Result<(), String> {
-        let mut transport = self.transport.lock().unwrap();
-        let Some(transport) = transport.as_mut() else {
+        // Clone the sender out of the lock and release it before queueing: the
+        // transport lock is held for the duration of a `Mutex::lock`, never for
+        // a pipe write, so `kill_transport` stays reachable while a plugin is
+        // ignoring its stdin.
+        let writer = self
+            .transport
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|transport| transport.writer.clone());
+        let Some(writer) = writer else {
             return Err("plugin is not running".to_string());
         };
-        transport
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| transport.stdin.flush())
-            .map_err(|e| format!("plugin stdin write failed: {e}"))
+        // `SyncSender::send_timeout` is unstable, so the deadline is polled.
+        // The sleep only happens on the contended path.
+        let deadline = Instant::now() + WRITE_DEADLINE;
+        let mut frame = line.as_bytes().to_vec();
+        loop {
+            match writer.try_send(std::mem::take(&mut frame)) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(rejected)) => {
+                    frame = rejected;
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "plugin stdin is backed up: no queue slot within {} ms",
+                            WRITE_DEADLINE.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The writer thread retired with the transport.
+                Err(mpsc::TrySendError::Disconnected(rejected)) => {
+                    let _ = rejected;
+                    return Err("plugin is not running".to_string());
+                }
+            }
+        }
     }
 }
 
@@ -1068,6 +1136,111 @@ mod tests {
         }
         let failure = invoke(&runtime, "ping").unwrap_err();
         assert_eq!(failure.code, -32000);
+    }
+
+    /// A plugin that never reads its stdin used to be able to stop the host:
+    /// `write_line` held the transport lock across `write_all`, so once the pipe
+    /// filled, the writer blocked holding the lock `kill_transport` needs — and
+    /// `shutdown` hung forever. Stdin now belongs to a writer thread behind a
+    /// bounded queue, so the caller is refused and the kill stays reachable.
+    #[test]
+    fn a_plugin_that_never_reads_stdin_cannot_wedge_the_host() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, supervisor) = fixture_runtime_from("ext-fixture");
+        // `sleep` never touches its stdin: after ~64 KiB the pipe is full for
+        // the lifetime of the child.
+        let (pid, stdin, _stdout) = supervisor.spawn(
+            SidecarSpec {
+                name: "wedged".to_string(),
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["120".to_string()],
+                env: Vec::new(),
+                cwd: None,
+                kill_on_host_exit: true,
+            },
+            true,
+        );
+        runtime.attach_transport(stdin.expect("piped stdin"), pid);
+        runtime.set_phase(Phase::Ready);
+
+        let frame = "x".repeat(256 * 1024);
+        let start = Instant::now();
+        let mut refused = 0;
+        for _ in 0..WRITE_QUEUE + 4 {
+            if runtime.write_line(&frame).is_err() {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "an unbounded queue would accept everything");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "queueing waited {:?} instead of honouring the write deadline",
+            start.elapsed()
+        );
+
+        // The point of the change: teardown still reaches the process.
+        let killed = Instant::now();
+        runtime.shutdown();
+        assert!(
+            killed.elapsed() < SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            "shutdown took {:?}",
+            killed.elapsed()
+        );
+        assert!(
+            !supervisor.children.lock().unwrap().contains_key(&pid),
+            "the wedged child must still be stopped"
+        );
+        assert!(
+            matches!(runtime.phase(), Phase::Stopped),
+            "shutdown leaves the plugin stopped"
+        );
+        assert_eq!(
+            runtime.write_line("late\n").unwrap_err(),
+            "plugin is not running",
+            "a retired transport refuses instead of queueing into nothing"
+        );
+        let _ = std::fs::remove_dir_all(&runtime.paths.data_dir);
+    }
+
+    /// The write path is also a liveness signal: a frame that cannot be
+    /// delivered means the child is gone, and the plugin must go `Dead` instead
+    /// of quietly accepting frames nobody will ever read.
+    #[test]
+    fn a_closed_stdin_marks_the_plugin_dead() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, supervisor) = fixture_runtime_from("ext-fixture");
+        let (pid, stdin, _stdout) = supervisor.spawn(
+            SidecarSpec {
+                name: "gone".to_string(),
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["120".to_string()],
+                env: Vec::new(),
+                cwd: None,
+                kill_on_host_exit: true,
+            },
+            true,
+        );
+        runtime.attach_transport(stdin.expect("piped stdin"), pid);
+        runtime.set_phase(Phase::Ready);
+        // Somebody kills the child behind the runtime's back — a crash, or an
+        // operator. The next write finds out.
+        supervisor.stop_managed(pid).unwrap();
+        runtime.write_line("{\"jsonrpc\":\"2.0\"}\n").unwrap_or(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Phase::Dead(reason) = runtime.phase() {
+                assert!(reason.contains("stdin"), "{reason}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a write to a dead child never reported Dead (phase {:?})",
+                runtime.phase()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&runtime.paths.data_dir);
     }
 
     fn spool_entries(runtime: &PluginRuntime) -> usize {
