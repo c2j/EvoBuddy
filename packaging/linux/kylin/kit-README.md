@@ -10,6 +10,12 @@
 真机上要补的是**页面里的桥接点击**：宿主没法往外来的 XEmbed 子窗口里合成事件，所以按钮得人手点。
 注意 kit 自带的 `kylin/9-workbench.png` 是 GTK 侧快照，**拍不到外来子窗口的像素**，那块区域发白是采集方式的问题，不是没渲染。
 
+**这一版内置了麒麟真机的合成开关**：helper 在 GTK 启动前非覆盖式设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
+第一轮真机反馈是"只有标题、正文空白"，stderr `[evobuddy] preview web process crashed`——那台机器的 WebKitGTK 2.38.6
+一开硬件加速合成就杀自己的 Web 进程。现在不需要在命令前加任何环境变量；要恢复硬件合成（例如换了 GPU 栈）就在宿主环境里
+显式设 `WEBKIT_DISABLE_COMPOSITING_MODE=0`，这个值会穿过白名单传到 helper。容器腿是 Xvfb/llvmpipe 软件渲染，
+**证明不了这条修复**，只有真机能定论。
+
 ## 拷到真机
 
 整包已经打成上一层目录里的一个文件（约 63 MB，内容就是下面列出的全部）：

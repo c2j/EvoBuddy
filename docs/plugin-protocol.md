@@ -412,3 +412,11 @@ WebKitGTK helper 收养（XEmbed 的同源/会话约束见 `docs/codemirror-prev
 注意宿主侧的 GTK 快照拍不到外来 XEmbed 子窗口，判断"有没有画出来"要用根窗口抓取。
 **仍未验证**的是：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）与页面内部的桥接点击——
 宿主无法向外来的 XEmbed 子窗口合成事件，按钮只能人手点。§1/§2/§2.7 的发现、管理、协议、回收路径不受影响，均已验证。
+
+**真机第一轮（麒麟桌面 V10 SP1，aarch64，WebKitGTK 2.38.6，2026-12-13）暴露的页面缺口**：工作台面板只有标题、
+正文空白，stderr 是 `[evobuddy] preview web process crashed. Showing the native view`。容器腿看不到这条——
+Xvfb 给的是 llvmpipe 软件渲染，压根不走硬件合成路径。同机 A/B 定到根因是**加速合成**：直接对 helper 单独设
+`WEBKIT_DISABLE_COMPOSITING_MODE=1` 存活、单独设 `WEBKIT_DISABLE_DMABUF_RENDERER=1` 仍 `CRASHED`；而在宿主进程环境里
+设这个变量无效，因为 helper 由 `env_clear()` + `forward_helper_env` 白名单起进程，白名单里当时没有任何 `WEBKIT_` 名字。
+SELinux 为 Disabled、`/dev/shm` 7.7G，排除这两项。修法在内嵌 helper 里：GTK 启动前非覆盖式设默认 `1`，并把该名字
+放进白名单，使显式 `0` 还能恢复硬件合成。**根因由真机数据确立；修好后的包在同一台机器上的复核仍是这一轮要做的动作**。

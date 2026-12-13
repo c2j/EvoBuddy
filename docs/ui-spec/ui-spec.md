@@ -53,7 +53,7 @@ Artifact 预览是结果面板正文里的一块区域，按平台使用系统�
 |---|---|---|
 | macOS | 嵌在 GTK 窗口内容视图里的 WKWebView | 对齐结果面板正文，随窗口移动，不另开窗口。`EB_PREVIEW=native` 强制回到 `GtkTextView` |
 | Windows | WebView2，父窗口是结果面板里的 `GtkDrawingArea` | 运行时缺失时回到 `GtkTextView`，并在 stderr 提示安装 Evergreen Bootstrapper。同样接受 `EB_PREVIEW=native`。真机 HWND 嵌套与 gnu 链接尚未在本仓库核对 |
-| Linux | 系统 WebKitGTK 2.28，helper 把页面嵌进结果面板正文的 `GtkSocket` | 未设置 `EB_PREVIEW` 时走 CodeMirror。版本不是 2.28、显示不是 X11、收养失败、Web 进程崩溃，或 15 秒没有 `ready`，这次进程回到 `GtkTextView`。发行包不带 `libwebkit2gtk`，`main` 不设置 `GDK_BACKEND`。Wayland 会话要在启动前自己设 `GDK_BACKEND=x11` |
+| Linux | 系统 WebKitGTK 2.28，helper 把页面嵌进结果面板正文的 `GtkSocket` | 未设置 `EB_PREVIEW` 时走 CodeMirror。版本不是 2.28、显示不是 X11、收养失败、Web 进程崩溃，或 15 秒没有 `ready`，这次进程回到 `GtkTextView`。发行包不带 `libwebkit2gtk`，`main` 不设置 `GDK_BACKEND`。Wayland 会话要在启动前自己设 `GDK_BACKEND=x11`。helper 在 GTK 启动前非覆盖式地设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`（麒麟桌面 V10 SP1 的 WebKitGTK 2.38.6 一开硬件合成就杀 Web 进程）；宿主显式设成 `0` 仍能恢复硬件合成，这是白名单里唯一的 `WEBKIT_` 名字 |
 
 未设置 `EB_PREVIEW` 时，macOS、Windows 与 Linux 都默认走 WebView。`webview` 等于这个默认。只有 `native` 在所有平台上强制文本视图。
 
