@@ -254,7 +254,7 @@ canonicalize 发现逃出 `web_dir`）、`404 not found`、`405 method not allow
 请求头 16 KiB、请求体 8 MiB、读超时 5s、**短连接 32**、**SSE 总流 32**、**每插件 SSE 2 条**。
 SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不会占满 32 个短连接槽；每个连接的名额由
 一个 `Slot` 独占，**恰好归还一次**（写流失败不会二次归还——计数器是 `usize`，二次归还会回绕并让
-服务器从此拒绝所有连接）。流池侧的写没有超时，慢客户端会占住该插件的 2 条槽位之一，见 §4。
+服务器从此拒绝所有连接）。流池侧则有 64 帧队列上限、`try_send` 淘汰与 5s 写超时，慢客户端会被结束而不是积压，见 §4。
 
 ### 3.3 桥接层 `window.__EVOBUDDY_BRIDGE__`
 
@@ -313,22 +313,23 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   反查插件，使 A 无法构造指向 B 的合法前缀；彻底方案是每插件一个临时端口，得到真正的 origin 隔离。
   在此之前，**不要把敏感数据放进插件的 `web_dir`**（§3.1 的静态服务对任何持有 token 的页面开放
   全部插件根，且 dotfile 也会被服务）。
-* **已知边界：SSE 流池的写没有超时。** 一个停止读取的 `EventSource` 客户端会占住该插件 2 条槽位
-  之一并滞留内存直到对端关闭；短连接侧则有 5s 读超时与恰好归还一次的 `Slot`（§3.2）。留待与
-  per-plugin origin 一起处理（有界 `sync_channel` + 慢消费者淘汰 + 写超时）。
 * 表变更（`rescan`/`enable`/`disable`/`unload`）只**交接**要收尾的 runtime，不在
   `registry()` 全局锁内等它退：调用方放锁后才逐个 `shutdown`（最坏 2s 宽限 + `killpg`）。
   一个赖着不退的插件因此只拖累自己的收尾时间，不会把 `invoke`/`list`/`web_root` 全量卡住，
   也不会把 GTK 主线程的禁用开关冻成 N×5s。
-* **已知边界：Step 2 再处理的两项。** 记录在此以免被当作已修复：
   1. **回收是被动的。** `phase()` 只读存储的状态，子进程的 `waitpid` 只在 `list_managed()` 与
      `shutdown()` 里做，所以一个自己退出的插件会先以僵尸留在登记表里，等下一次扫描或宿主退出才被收。
      `killpg` 不会漏（卸载与 `shutdown_all` 都会自己发），滞后的只是显示与 reap。缺一个周期性 reaper。
-  2. **SSE 广播队列仍然宽松。** 每个订阅者一把 `std::sync::mpsc::channel()`
-     （`plugin_web_server.rs` 的 `SseSub.tx`），推送处 `sub.tx.send(frame)` 永不失败也永不限速，
-     所以慢客户端积压的不是背压而是内存；`serve_sse` 写 socket 也没有超时（全仓没有
-     `set_write_timeout`）。与 §3.2 的流池槽位是两回事：槽位有上限，队列没有。留待与 per-plugin
-     origin 一起处理（有界 `sync_channel` + 慢消费者淘汰 + 写超时）。
+* **SSE 的槽位与队列都有上限。** 每个订阅者一把 `sync_channel(SSE_QUEUE)`
+  （`plugin_web_server.rs` 的 `SseSub.tx`，64 帧），`emit()` 用 `try_send`：`Full`
+  表示页面不再读，`Disconnected` 表示已关闭，两种情况都当场把订阅者从总线里淘汰，
+  因此停读的客户端积压的是**一条会自己结束的流**，而不是宿主内存，`emit()` 也不会
+  反过来卡住 ext-loader 的事件线程。`serve_sse` 另有 5s `set_write_timeout`
+  （`set_read_timeout` 管不到写），写不进就断流并归还 §3.2 的槽位。
+* **已知边界：回收是被动的。** `phase()` 只读存储的状态，子进程的 `waitpid` 只在
+  `list_managed()` 与 `shutdown()` 里做，所以一个自己退出的插件会先以僵尸留在登记表里，
+  等下一次扫描或宿主退出才被收。`killpg` 不会漏（卸载与 `shutdown_all` 都会自己发），
+  滞后的只是显示与 reap。缺一个周期性 reaper，留待 Step 2 与 per-plugin origin 一起处理。
 
 ---
 

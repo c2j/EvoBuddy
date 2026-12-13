@@ -29,7 +29,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -49,6 +49,15 @@ const MAX_SSE_STREAMS: usize = 32;
 /// Per-plugin SSE budget (§4.3.2): the bridge multiplexes topics on one stream.
 const MAX_SSE_PER_PLUGIN: usize = 2;
 
+/// Frames a single SSE subscriber may fall behind by. A reader that stops
+/// draining is dropped rather than growing without bound, so `emit` never
+/// blocks the event thread and one stalled page cannot pin memory.
+const SSE_QUEUE: usize = 64;
+
+/// A socket that cannot take a heartbeat within this long is gone.
+/// `set_read_timeout` says nothing about writes, so the bound is explicit.
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The generated bridge. Served verbatim at `__eb_bridge.js`; relative URLs
 /// (`./rpc`, `./events`, `./action`) resolve inside the capability prefix.
 const BRIDGE_JS: &str = include_str!("../assets/eb-bridge.js");
@@ -64,7 +73,7 @@ struct PluginBus {
 /// clones of the same channel type.
 struct SseSub {
     id: u64,
-    tx: Sender<String>,
+    tx: SyncSender<String>,
 }
 
 static NEXT_SUB_ID: AtomicUsize = AtomicUsize::new(1);
@@ -121,7 +130,10 @@ pub fn emit(plugin_id: &str, topic: &str, payload: Value) {
     };
     let Some(buses) = guard.as_mut() else { return };
     let Some(bus) = buses.get_mut(plugin_id) else { return };
-    bus.subs.retain(|sub| sub.tx.send(frame.clone()).is_ok());
+    // `try_send` is the whole eviction policy: `Full` means the page stopped
+    // reading, `Disconnected` means it closed. Either way the subscriber's own
+    // loop sees the dropped sender and releases its slot.
+    bus.subs.retain(|sub| sub.tx.try_send(frame.clone()).is_ok());
 }
 
 /// Host actions arriving over HTTP `/action`. The shell installs the real
@@ -878,7 +890,7 @@ fn content_type(path: &Path) -> &'static str {
 /// One SSE connection: register, write the handshake, then pump bus frames
 /// with a heartbeat until the peer goes away.
 fn serve_sse(mut stream: TcpStream, ctx: &Ctx, plugin_id: &str) -> std::io::Result<()> {
-    let (tx, rx) = channel::<String>();
+    let (tx, rx) = sync_channel::<String>(SSE_QUEUE);
     let sub_id = NEXT_SUB_ID.fetch_add(1, Ordering::SeqCst) as u64;
     // Check-and-register under one lock: the per-plugin cap cannot be raced.
     {
@@ -921,6 +933,7 @@ fn serve_sse(mut stream: TcpStream, ctx: &Ctx, plugin_id: &str) -> std::io::Resu
     };
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(SSE_WRITE_TIMEOUT))?;
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n: ok\n\n"
     );
@@ -1291,6 +1304,85 @@ mod tests {
     /// so one multi-byte character in the path panicked the connection thread —
     /// remotely, with no token, and repeatable as a log-spam / availability
     /// nuisance. Byte-indexed now, and a 404 like any other bad token.
+    /// A page that stops reading must cost itself a stream, not the host's
+    /// memory, the plugin's event thread, or the per-plugin stream pool.
+    #[test]
+    fn a_stalled_sse_reader_is_dropped_not_queued() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, dir, token) = server_with_plugin("stall");
+        register_root_override("stall", dir.canonicalize().unwrap(), "index.html");
+        let open = |label: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /t/{token}/plugins/stall/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+                        server.port()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            let mut head = [0u8; 5];
+            stream
+                .read_exact(&mut head)
+                .unwrap_or_else(|e| panic!("{label} handshake: {e}"));
+            assert_eq!(&head, b"HTTP/", "{label} handshake reached us");
+            stream
+        };
+        // Both slots of the plugin are taken by readers that never read again.
+        // The frames are far larger than a socket buffer, so the serving thread
+        // stalls in the write and the per-subscriber queue is what backs up.
+        let mut stalled = vec![open("first"), open("second")];
+        assert_eq!(sse_count_for("stall"), 2, "both slots are held");
+        let pad = "x".repeat(64 * 1024);
+
+        let began = Instant::now();
+        for _ in 0..(SSE_QUEUE + 32) {
+            emit("stall", "flood", json!({"pad": pad}));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "emit blocked {:?} behind a reader that never drains",
+            began.elapsed()
+        );
+        assert_eq!(
+            sse_count_for("stall"),
+            0,
+            "a full queue must evict the subscriber instead of growing"
+        );
+
+        // The pool is reusable, which is what the report's permanent starvation
+        // would have prevented. The stalled threads leave when their write times
+        // out; the accounting catches up on its own.
+        let mut live = open("replacement");
+        live.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut seen = String::new();
+        let mut buf = [0u8; 4096];
+        let until = Instant::now() + Duration::from_secs(5);
+        while !seen.contains("hello-again") && Instant::now() < until {
+            emit("stall", "hello-again", json!({}));
+            match live.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            seen.contains("hello-again"),
+            "the replacement stream never got a frame: {seen:?}"
+        );
+        for stream in stalled.drain(..) {
+            drop(stream);
+        }
+        let res = get(
+            server.port(),
+            &format!("/t/{token}/plugins/stall/index.html"),
+            "",
+        );
+        assert_eq!(res.status, 200, "ordinary traffic still served");
+    }
+
     #[test]
     fn a_multi_byte_token_segment_is_refused_not_panicking() {
         // 1 + 2 + 29 = 32 bytes, so it passes the length gate; the old decoder
