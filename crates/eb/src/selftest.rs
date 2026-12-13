@@ -21,7 +21,7 @@
 //! All of them skip values that move with the window server, fonts or layout
 //! timing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -66,6 +66,7 @@ pub fn requested() -> bool {
         "EB_SCHEDULE_SHOTS",
         "EB_SCHEDULE_FLOW",
         "EB_PLUGIN_FLOW",
+        "EB_PLUGIN_MOUNT",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
@@ -143,6 +144,14 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
                 }
                 if let Some(dir) = std::env::var_os("EB_SCHEDULE_FLOW") {
                     start_schedule_flow(
+                        &views,
+                        &application,
+                        std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
+                    );
+                    return;
+                }
+                if let Some(dir) = std::env::var_os("EB_PLUGIN_MOUNT") {
+                    start_mount_flow(
                         &views,
                         &application,
                         std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
@@ -955,12 +964,14 @@ fn smoke_open(views: &Views) -> Result<(), String> {
     let button = views
         .sidebar
         .nav
+        .borrow()
         .iter()
         .find(|button| widget_text(button.upcast_ref()).contains("Scheduled"))
+        .cloned()
         .ok_or_else(|| {
             format!(
                 "no Scheduled nav row among {} rows",
-                views.sidebar.nav.len()
+                views.sidebar.nav.borrow().len()
             )
         })?;
     // Emit `clicked` directly. The repaint is queued on the next idle, so the
@@ -1853,6 +1864,291 @@ fn build_steps() -> Vec<Step> {
     steps
 }
 
+// ------------------------------------ a plugin that arrives while the host runs
+//
+// `EB_PLUGIN_MOUNT=<plugin dir>` is the Step 2 gate. The host starts without that
+// plugin installed, the harness copies it in mid-run, and one 重新扫描 click must
+// produce the sidebar row, the stack child, and a live workbench route — with no
+// restart. 卸载 then takes the surfaces away, and the rescan afterwards must
+// return the row to the index it held before: rows are appended and hidden rather
+// than removed, which is what keeps every other row's click landing where it did.
+// The installed copy is deleted at the end so the run leaves no plugin behind.
+// Screenshots go to `EB_PLUGIN_SHOTS`, or the temp dir when that is unset.
+
+/// What the mount leg carries between steps: where the plugin came from, where it
+/// was installed, and the nav index its row first took.
+#[derive(Default)]
+struct MountState {
+    src: std::path::PathBuf,
+    id: RefCell<Option<String>>,
+    install: RefCell<Option<std::path::PathBuf>>,
+    index: RefCell<Option<usize>>,
+}
+
+/// What a step promises the shell has done, so each observation line is also the
+/// assertion for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountExpect {
+    OnDiskOnly,
+    Mounted,
+    Workbench,
+    Unmounted,
+    Remounted,
+    DiskClear,
+}
+
+fn start_mount_flow(
+    views: &Rc<Views>,
+    application: &gtk::Application,
+    src: std::path::PathBuf,
+) {
+    views.window.present();
+    let state = Rc::new(MountState {
+        src,
+        ..Default::default()
+    });
+    let flow = |label: &'static str,
+                settle: u64,
+                act: Rc<dyn Fn(&Views)>,
+                expect: MountExpect|
+     -> PluginFlow {
+        let observed = state.clone();
+        PluginFlow {
+            label,
+            settle,
+            act,
+            observe: Rc::new(move |views| observe_mount(views, &observed, expect)),
+        }
+    };
+    let open_page: Rc<dyn Fn(&Views)> = Rc::new(|views| {
+        if let Some(row) = nav_row(views, "插件") {
+            click(&row.upcast(), &views.window);
+        } else {
+            eprintln!("mount: no 插件 nav row, so nothing to rescan");
+        }
+    });
+    let install: Rc<dyn Fn(&Views)> = {
+        let state = state.clone();
+        Rc::new(move |_| match mount_install(&state) {
+            Ok(path) => *state.install.borrow_mut() = Some(path),
+            Err(error) => eprintln!("mount: install failed: {error}"),
+        })
+    };
+    let rescan: Rc<dyn Fn(&Views)> = Rc::new(|views| {
+        if let Some(button) = button(views, "重新扫描") {
+            click(&button, &views.window);
+        } else {
+            eprintln!("mount: no 重新扫描 button on the page");
+        }
+    });
+    let open_workbench: Rc<dyn Fn(&Views)> = Rc::new(|views| {
+        if let Some((row, _)) = plugin_nav_button(views) {
+            click(&row.upcast(), &views.window);
+        } else {
+            eprintln!("mount: no plugin row to open");
+        }
+    });
+    let uninstall: Rc<dyn Fn(&Views)> = Rc::new(|views| {
+        if let Some(button) = button(views, "卸载") {
+            click(&button, &views.window);
+        } else {
+            eprintln!("mount: no 卸载 button on the page");
+        }
+    });
+    let cleanup: Rc<dyn Fn(&Views)> = {
+        let state = state.clone();
+        Rc::new(move |_| mount_cleanup(&state))
+    };
+    let steps: Vec<PluginFlow> = vec![
+        flow("0-clean", 300, open_page, MountExpect::OnDiskOnly),
+        flow("1-install", 600, install, MountExpect::OnDiskOnly),
+        flow("2-rescan", 900, rescan.clone(), MountExpect::Mounted),
+        flow("3-workbench", 2500, open_workbench, MountExpect::Workbench),
+        flow("4-unload", 900, uninstall, MountExpect::Unmounted),
+        flow("5-rescan-back", 900, rescan, MountExpect::Remounted),
+        flow("6-cleanup", 400, cleanup, MountExpect::DiskClear),
+    ];
+    drive_plugin_flow(
+        views.clone(),
+        Rc::new(steps),
+        Rc::new(Cell::new(0)),
+        application.clone(),
+        mount_shot_dir(),
+    );
+}
+
+/// Where the mount leg writes its screenshots.
+fn mount_shot_dir() -> std::path::PathBuf {
+    let dir = std::env::var_os("EB_PLUGIN_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("eb-plugin-mount"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// The plugin id from a manifest, which is what every shell surface is keyed on.
+fn mount_plugin_id(src: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(src.join("plugin.json")).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The directory a plugin must land in to be discovered: the user's plugin root, or
+/// `EB_PLUGIN_TARGET` when the caller aims the leg at a scratch root instead.
+fn mount_target_root() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("EB_PLUGIN_TARGET") {
+        return std::path::PathBuf::from(dir);
+    }
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".evobuddy")
+        .join("plugins")
+}
+
+/// Install the plugin the way an install script would — copy the tree, then make
+/// the backend executable — and report the path it created so cleanup removes
+/// exactly that.
+fn mount_install(state: &MountState) -> Result<std::path::PathBuf, String> {
+    let id = mount_plugin_id(&state.src).ok_or_else(|| {
+        format!("no id readable in {:?}", state.src.join("plugin.json"))
+    })?;
+    *state.id.borrow_mut() = Some(id.clone());
+    let root = mount_target_root();
+    std::fs::create_dir_all(&root).map_err(|error| format!("mkdir {root:?}: {error}"))?;
+    let target = root.join(&id);
+    if target.exists() {
+        return Err(format!("{target:?} is already installed; this leg needs it absent"));
+    }
+    copy_tree(&state.src, &target)?;
+    if let Ok(entries) = std::fs::read_dir(target.join("bin")) {
+        for entry in entries.flatten() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// A recursive copy: the harness is the only caller that installs a directory at
+/// runtime, so it lives beside the leg that needs it.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(from).map_err(|error| format!("stat {from:?}: {error}"))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let link = std::fs::read_link(from).map_err(|error| format!("readlink {from:?}: {error}"))?;
+            std::os::unix::fs::symlink(&link, to)
+                .map_err(|error| format!("symlink {to:?}: {error}"))?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|error| format!("mkdir {to:?}: {error}"))?;
+        for entry in std::fs::read_dir(from).map_err(|error| format!("ls {from:?}: {error}"))? {
+            let entry = entry.map_err(|error| format!("ls {from:?}: {error}"))?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(from, to).map_err(|error| format!("copy {from:?}: {error}"))?;
+    Ok(())
+}
+
+/// A mount-leg failure. Reported through the same counter as the nine-step flow, so
+/// `EB_ASSERT=1` turns it into an exit status rather than a line of output.
+fn mount_fail(message: &str) {
+    eprintln!("mount: ASSERT {message}");
+    PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Read the shell back and hold it to what the step promised. The row index is the
+/// part worth watching: a remount on a different index means some other row's click
+/// would now open the wrong page.
+fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> String {
+    let id = state.id.borrow().clone();
+    let row = id.as_deref().and_then(|id| views.plugin_nav_index(id));
+    let visible = row
+        .and_then(|row| views.sidebar.nav.borrow().get(row).cloned())
+        .map(|button| button.is_visible())
+        .unwrap_or(false);
+    let surface = id.as_deref().is_some_and(|id| views.has_surface(id));
+    let installed = state.install.borrow().is_some();
+    let on_disk = id
+        .as_deref()
+        .is_some_and(|id| mount_target_root().join(id).join("plugin.json").is_file());
+    match expect {
+        MountExpect::OnDiskOnly => {
+            if surface {
+                mount_fail(&format!("'{id:?}' surfaced without a rescan"));
+            }
+        }
+        MountExpect::Mounted => {
+            if !installed {
+                mount_fail("the install step never produced a directory");
+            } else if row.is_none() || !visible || !surface {
+                mount_fail(&format!(
+                    "a rescan left no live row and surface (row={row:?} visible={visible})"
+                ));
+            }
+            if state.index.borrow().is_none() {
+                *state.index.borrow_mut() = row;
+            }
+        }
+        MountExpect::Workbench => {
+            let shown = views.stack.visible_child_name().map(|name| name.to_string());
+            let want = id.as_ref().map(|id| format!("workbench:{id}"));
+            if shown != want {
+                mount_fail(&format!("the plugin row opened {shown:?}, not {want:?}"));
+            }
+        }
+        MountExpect::Unmounted => {
+            if surface || visible {
+                mount_fail(&format!(
+                    "'{id:?}' kept a surface or a visible row after unload (surface={surface} visible={visible})"
+                ));
+            }
+        }
+        MountExpect::Remounted => {
+            if !surface || !visible {
+                mount_fail(&format!("rescan-back did not restore '{id:?}' (visible={visible} surface={surface})"));
+            }
+            if row != *state.index.borrow() {
+                mount_fail(&format!(
+                    "the remounted row moved from {:?} to {row:?}",
+                    state.index.borrow()
+                ));
+            }
+        }
+        MountExpect::DiskClear => {
+            if on_disk {
+                mount_fail(&format!("{:?} was left installed", mount_target_root()));
+            }
+        }
+    }
+    let shown = views
+        .stack
+        .visible_child_name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "<none>".into());
+    format!(
+        "id={:?} row={row:?} visible={visible} surface={surface} stack={shown} on_disk={on_disk} helpers={}",
+        id.unwrap_or_default(),
+        host_children().len()
+    )
+}
+
+/// Take the installed copy away, so a mount leg leaves nothing behind.
+fn mount_cleanup(state: &MountState) {
+    if let Some(path) = state.install.borrow_mut().take() {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 // ------------------------------------------------------- the plugin page flow
 //
 // `EB_PLUGIN_FLOW=<dir>` walks the 插件 page the way the M1.8 gate asks it to:
@@ -2036,18 +2332,21 @@ fn drive_plugin_flow(
 /// The row list keeps the nav index, so a disabled row is skipped: only a visible
 /// row can be clicked into a route.
 fn plugin_nav_button(views: &Views) -> Option<(gtk::Button, String)> {
-    views
+    let row = views
         .sidebar
         .plugin_rows
+        .borrow()
         .iter()
         .find(|(_, id)| eb_plugin_ext_loader::is_enabled(id))
-        .and_then(|(index, id)| {
-            views
-                .sidebar
-                .nav
-                .get(*index)
-                .map(|button| (button.clone(), id.clone()))
-        })
+        .cloned();
+    row.and_then(|(index, id)| {
+        views
+            .sidebar
+            .nav
+            .borrow()
+            .get(index)
+            .map(|button| (button.clone(), id))
+    })
 }
 
 /// Whether the shell should have handed a Linux workbench pane a real web host.
@@ -2122,14 +2421,12 @@ fn observe_plugins(views: &Views) -> String {
         .filter(|label| label.style_context().has_class("eb-plugin-note"))
         .map(|label| label.text().to_string())
         .collect();
-    let nav: Vec<String> = views
-        .sidebar
-        .plugin_rows
+    let plugin_rows = views.sidebar.plugin_rows.borrow().clone();
+    let buttons = views.sidebar.nav.borrow().clone();
+    let nav: Vec<String> = plugin_rows
         .iter()
         .filter_map(|(index, id)| {
-            views
-                .sidebar
-                .nav
+            buttons
                 .get(*index)
                 .map(|button| format!("{id}={}", button.is_visible()))
         })
@@ -2175,7 +2472,8 @@ fn button(views: &Views, label: &str) -> Option<gtk::Widget> {
 }
 
 fn nav_row(views: &Views, label: &str) -> Option<gtk::Button> {
-    views.sidebar.nav.iter().find_map(|row| {
+    let rows = views.sidebar.nav.borrow().clone();
+    rows.iter().find_map(|row| {
         let mut found = Vec::new();
         walk(&row.clone().upcast(), &mut found);
         let matched = found.iter().any(|widget| {

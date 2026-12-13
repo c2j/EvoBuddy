@@ -29,7 +29,7 @@ use crate::sidebar::{self, Sidebar, TaskRow};
 use crate::spec;
 use crate::welcome::{self, Welcome};
 use crate::widgets::*;
-use eb_api::contrib::{Contribs, LayoutMode, WorkbenchSpec};
+use eb_api::contrib::{Contribs, LayoutMode, WebAssetBundle, WorkbenchSpec};
 use eb_api::AnswerSource;
 
 /// Widgets worth measuring in the smoke test, addressed by CSS class.
@@ -117,10 +117,27 @@ pub struct Views {
     unbuilt_note: gtk::Label,
     unbuilt_info: gtk::Box,
     unbuilt_body: gtk::Box,
-    /// Plugin workbenches by `WorkbenchSpec::id`.
-    workbenches: HashMap<String, WorkbenchPane>,
+    /// Plugin workbenches by `WorkbenchSpec::id`. Live: a plugin discovered by a
+    /// mid-run rescan gains its pane here, and a disabled or unloaded one loses
+    /// it, with no restart (spec §2.7).
+    workbenches: RefCell<HashMap<String, Rc<WorkbenchPane>>>,
     /// The specs, kept for `layout_mode` / `allow_chat_drawer` lookups.
-    workbench_specs: HashMap<String, WorkbenchSpec>,
+    workbench_specs: RefCell<HashMap<String, WorkbenchSpec>>,
+    /// Nav dispatch, read when a row is clicked rather than captured at build:
+    /// index -> (route name, whether the route is a live workbench). A row only
+    /// ever appends, so an index stays valid for the session.
+    nav_slots: Rc<RefCell<Vec<NavSlot>>>,
+    /// The nav action, so a row mounted at runtime dispatches like a built-in.
+    nav_action: Rc<dyn Fn(usize)>,
+    /// The ids that currently have a pane, shared with the `eb-action` router so
+    /// a page can open a surface that appeared after startup.
+    workbench_id_set: Rc<RefCell<std::collections::HashSet<String>>>,
+    /// One leaked route name per plugin id, so remounting does not leak again.
+    surface_routes: RefCell<HashMap<String, &'static str>>,
+    /// The last loader surface set `reconcile_plugins` acted on.
+    plugin_surfaces: RefCell<String>,
+    /// The "show sidebar" action every pane's reveal button shares.
+    reveal_action: Rc<dyn Fn()>,
     /// Whether the chat drawer is slid out over the active workbench.
     chat_drawer: Rc<Cell<bool>>,
     /// Which workbench id's drawer currently parents `conversation.root`.
@@ -129,9 +146,10 @@ pub struct Views {
     presented_workbench: RefCell<Option<String>>,
     pub welcome_composer: Rc<Composer>,
     pub chat_composer: Rc<Composer>,
-    /// Every "show sidebar" button: one per route's topbar, since only the
-    /// visible route's button can be clicked.
-    pub reveals: Vec<gtk::Button>,
+    /// Every "show sidebar" button: one per visible route's topbar, since only
+    /// the visible route's button can be clicked. Live, because a workbench
+    /// mounted at runtime adds one and unmounting it takes the button away.
+    pub reveals: RefCell<Vec<gtk::Button>>,
     /// Owns the in-flight agent turn and its event drain loop.
     pub agent: Rc<Runner>,
     refresher: Refresher,
@@ -162,6 +180,17 @@ struct Unbuilt {
     info: gtk::Box,
     body: gtk::Box,
     reveal: gtk::Button,
+}
+
+/// What a sidebar nav row dispatches to. Kept in a live table because a plugin
+/// can gain or lose its surface while the host runs; the row's index into that
+/// table is the argument the nav action takes.
+#[derive(Clone, Copy)]
+struct NavSlot {
+    /// `NavRow::unbuilt_route`: a built-in screen name, or a plugin id.
+    route: &'static str,
+    /// Whether this row opens a plugin web surface rather than the placeholder.
+    workbench: bool,
 }
 
 /// A plugin-declared workbench: a topbar plus the web surface, with an
@@ -398,13 +427,13 @@ fn parse_eb_action_uri(uri: &str) -> Option<(String, serde_json::Value)> {
 /// Returns whether the URI named a registered workbench.
 fn route_eb_action_uri(
     app: &mut eb_api::model::App,
-    workbench_ids: &std::collections::HashSet<String>,
+    workbench_ids: &RefCell<std::collections::HashSet<String>>,
     uri: &str,
 ) -> bool {
     let Some((id, params)) = parse_eb_action_uri(uri) else {
         return false;
     };
-    if !workbench_ids.contains(&id) {
+    if !workbench_ids.borrow().contains(&id) {
         return false;
     }
     app.route = Route::Workbench(id.clone());
@@ -418,7 +447,7 @@ fn route_eb_action_uri(
 fn install_nav_bridge(
     store: Store,
     refresher: Refresher,
-    workbench_ids: Rc<std::collections::HashSet<String>>,
+    workbench_ids: Rc<RefCell<std::collections::HashSet<String>>>,
 ) {
     NAV_APPLY.with(|slot| {
         *slot.borrow_mut() = Some(Rc::new(move || {
@@ -583,34 +612,43 @@ pub fn build(
     class(&window, "eb-window");
 
     // ---- actions --------------------------------------------------------
-    // The nav rows come from the nav plugin; their route names are copied into
-    // the handler because GTK handlers are 'static.
-    let routes: Vec<&'static str> = contribs.nav.iter().map(|row| row.unbuilt_route).collect();
-    let workbench_ids: Vec<String> = contribs
-        .workbenches
-        .iter()
-        .map(|spec| spec.id.clone())
-        .collect();
-    let workbench_id_set: Rc<std::collections::HashSet<String>> = Rc::new(
+    // The nav rows come from the nav plugin, and a plugin mounted later appends
+    // to the same table. The handler reads it on click rather than capturing a
+    // snapshot, which is what lets a row discovered mid-run route anywhere.
+    let live_ids: std::collections::HashSet<String> =
+        contribs.workbenches.iter().map(|spec| spec.id.clone()).collect();
+    let workbench_id_set: Rc<RefCell<std::collections::HashSet<String>>> =
+        Rc::new(RefCell::new(live_ids));
+    let nav_slots: Rc<RefCell<Vec<NavSlot>>> = Rc::new(RefCell::new(
         contribs
-            .workbenches
+            .nav
             .iter()
-            .map(|spec| spec.id.clone())
+            .map(|row| NavSlot {
+                route: row.unbuilt_route,
+                workbench: workbench_id_set.borrow().contains(row.unbuilt_route),
+            })
             .collect(),
-    );
-    let nav = act1(store, &refresher, move |app, index: usize| {
-        let route = routes.get(index).copied().unwrap_or("");
-        app.select_nav(index, route);
-        // A nav row backed by a workbench spec routes to the web surface,
-        // not the "not built" pane. `warm` is a no-op for built-in plugins.
-        if workbench_ids.iter().any(|id| id == route) {
-            app.route = Route::Workbench(route.to_string());
-            eb_plugin_ext_loader::warm(route);
-        }
-        if index == 0 {
-            crate::preview_web_server::clear_stack();
-        }
-    });
+    ));
+    let nav = {
+        let slots = nav_slots.clone();
+        act1(store, &refresher, move |app, index: usize| {
+            let slot = slots.borrow().get(index).copied();
+            let Some(NavSlot { route, workbench }) = slot else {
+                return;
+            };
+            app.select_nav(index, route);
+            // A nav row backed by a mounted workbench spec routes to the web
+            // surface, not the "not built" pane. `warm` is a no-op for
+            // built-in plugins.
+            if workbench {
+                app.route = Route::Workbench(route.to_string());
+                eb_plugin_ext_loader::warm(route);
+            }
+            if index == 0 {
+                crate::preview_web_server::clear_stack();
+            }
+        })
+    };
     let open_task = {
         let store = store.clone();
         let refresher = refresher.clone();
@@ -1517,11 +1555,13 @@ pub fn build(
     // ---- plugin workbenches --------------------------------------------
     // One stack child per contributed spec. The web surface is created once
     // and only shown/hidden afterwards — `Views::refresh` never rebuilds it.
+    // Plugins discovered after startup take the same path through
+    // `Views::mount_plugin`, so the table is mutable from the first build.
     let chat_drawer = Rc::new(Cell::new(false));
     let mut workbenches = HashMap::new();
     let mut workbench_specs = HashMap::new();
     for spec in &contribs.workbenches {
-        let pane = workbench_pane(spec, &reveal, &chat_drawer, &refresher);
+        let pane = Rc::new(workbench_pane(spec, &reveal, &chat_drawer, &refresher));
         workbenches.insert(spec.id.clone(), pane);
         workbench_specs.insert(spec.id.clone(), spec.clone());
     }
@@ -1583,14 +1623,20 @@ pub fn build(
         unbuilt_note: unbuilt.note,
         unbuilt_info: unbuilt.info,
         unbuilt_body: unbuilt.body,
-        workbenches,
-        workbench_specs,
+        workbenches: RefCell::new(workbenches),
+        workbench_specs: RefCell::new(workbench_specs),
+        nav_slots,
+        nav_action: nav.clone(),
+        workbench_id_set: workbench_id_set.clone(),
+        surface_routes: RefCell::new(HashMap::new()),
+        plugin_surfaces: RefCell::new(String::new()),
+        reveal_action: reveal.clone(),
         chat_drawer,
         drawer_owner: RefCell::new(None),
         presented_workbench: RefCell::new(None),
         welcome_composer,
         chat_composer,
-        reveals,
+        reveals: RefCell::new(reveals),
         agent,
         refresher,
         open_task,
@@ -1876,7 +1922,186 @@ pub fn finish(views: &Rc<Views>, store: &Store) {
 }
 
 impl Views {
-    /// Repaint everything from application state.
+    /// The pane mounted for a plugin id. Cloned out so a repaint never holds a
+    /// borrow of the table across a GTK call that could re-enter it.
+    fn pane(&self, id: &str) -> Option<Rc<WorkbenchPane>> {
+        self.workbenches.borrow().get(id).cloned()
+    }
+
+    /// The spec a mounted pane was built from.
+    fn pane_spec(&self, id: &str) -> Option<WorkbenchSpec> {
+        self.workbench_specs.borrow().get(id).cloned()
+    }
+
+    /// Whether a plugin's workbench surface exists, which is what makes
+    /// `Route::Workbench(id)` openable. Read by the self-test harness to tell a
+    /// mounted plugin from one the loader knows but the shell has not surfaced.
+    pub fn has_surface(&self, id: &str) -> bool {
+        self.workbenches.borrow().contains_key(id)
+    }
+
+    /// Every mounted pane, in a stable order, so a repaint presents and dismisses
+    /// surfaces the same way each pass.
+    fn mounted_panes(&self) -> Vec<(String, Rc<WorkbenchPane>)> {
+        let mut panes: Vec<(String, Rc<WorkbenchPane>)> = self
+            .workbenches
+            .borrow()
+            .iter()
+            .map(|(id, pane)| (id.clone(), pane.clone()))
+            .collect();
+        panes.sort_by(|a, b| a.0.cmp(&b.0));
+        panes
+    }
+
+    /// Give an out-of-process plugin its sidebar row, stack child, and reveal
+    /// button while the host is running. Idempotent, and it re-reads the loader,
+    /// so a plugin whose manifest moved is mounted from what it now reports.
+    /// Returns false when the plugin has no workbench to mount.
+    pub fn mount_plugin(&self, id: &str) -> bool {
+        if self.workbenches.borrow().contains_key(id) {
+            return true;
+        }
+        let Some(spec) = eb_plugin_ext_loader::workbench_specs()
+            .into_iter()
+            .find(|candidate| candidate.id == id)
+        else {
+            return false;
+        };
+        // A plugin with no `navLabel` is reached by `eb-action`, not by a row:
+        // mount its surface, but do not invent a sidebar entry it never asked for.
+        if let Some(row) = eb_plugin_ext_loader::nav_specs()
+            .into_iter()
+            .find(|row| row.id == id)
+        {
+            self.append_plugin_slot(id, &row);
+        }
+        let pane = Rc::new(workbench_pane(
+            &spec,
+            &self.reveal_action,
+            &self.chat_drawer,
+            &self.refresher,
+        ));
+        self.stack.add_named(&pane.root, &format!("workbench:{id}"));
+        pane.root.set_visible(false);
+        self.workbenches.borrow_mut().insert(id.to_string(), pane.clone());
+        self.workbench_specs
+            .borrow_mut()
+            .insert(id.to_string(), spec);
+        self.reveals.borrow_mut().push(pane.reveal.clone());
+        self.workbench_id_set.borrow_mut().insert(id.to_string());
+        true
+    }
+
+    /// Take a plugin's surfaces away: the stack child, the reveal button, and the
+    /// route its nav row dispatches to. The row itself stays in the list, hidden,
+    /// so the index of every other row keeps meaning what it meant before.
+    pub fn unmount_plugin(&self, id: &str) {
+        let pane = self.workbenches.borrow_mut().remove(id);
+        self.workbench_specs.borrow_mut().remove(id);
+        self.workbench_id_set.borrow_mut().remove(id);
+        if let Some(index) = self.plugin_nav_index(id) {
+            if let Some(slot) = self.nav_slots.borrow_mut().get_mut(index) {
+                slot.workbench = false;
+            }
+        }
+        sidebar::unmount_plugin_row(&self.sidebar, id);
+        let Some(pane) = pane else { return };
+        crate::preview_host::dismiss_for(&crate::preview_host::SurfaceKey::workbench(id));
+        if self.presented_workbench.borrow().as_deref() == Some(id) {
+            *self.presented_workbench.borrow_mut() = None;
+        }
+        // The conversation lives in this pane's drawer slot; give it back to the
+        // stack before the pane goes away, or the view is destroyed with it.
+        if self.drawer_owner.borrow().as_deref() == Some(id) {
+            pane.drawer.remove(&self.conversation.root);
+            *self.drawer_owner.borrow_mut() = None;
+            self.stack.add_named(&self.conversation.root, "conversation");
+            self.conversation.root.set_size_request(-1, -1);
+            self.conversation.root.set_halign(gtk::Align::Fill);
+        }
+        self.reveals
+            .borrow_mut()
+            .retain(|button| *button != pane.reveal);
+        self.stack.remove(&pane.root);
+    }
+
+    /// The nav row a plugin id owns, if the sidebar has one.
+    pub fn plugin_nav_index(&self, id: &str) -> Option<usize> {
+        self.sidebar
+            .plugin_rows
+            .borrow()
+            .iter()
+            .find(|(_, known)| known == id)
+            .map(|(index, _)| *index)
+    }
+
+    /// Append the nav row and dispatch slot for a plugin mounted at runtime, or
+    /// mark the existing slot live again. A row is never removed, so the index a
+    /// click closure captured keeps pointing at the same slot.
+    fn append_plugin_slot(&self, id: &str, row: &eb_plugin_ext_loader::NavSpec) {
+        let mut routes = self.surface_routes.borrow_mut();
+        let route: &'static str = routes.get(id).copied().unwrap_or_else(|| {
+            let leaked: &'static str = Box::leak(id.to_string().into_boxed_str());
+            routes.insert(id.to_string(), leaked);
+            leaked
+        });
+        drop(routes);
+        let index = sidebar::mount_plugin_row(
+            &self.sidebar,
+            id,
+            &row.glyph,
+            &row.label,
+            &row.badge,
+            &self.nav_action,
+        );
+        let mut slots = self.nav_slots.borrow_mut();
+        if index == slots.len() {
+            slots.push(NavSlot {
+                route,
+                workbench: true,
+            });
+        } else if let Some(slot) = slots.get_mut(index) {
+            slot.workbench = true;
+        }
+    }
+
+    /// Reconcile the surfaces with what the loader currently has: a plugin
+    /// installed and rescanned while the host runs gains its row and pane, and a
+    /// disabled or unloaded one loses them. Driven from `refresh`, so every
+    /// control on the 插件 page repaints through the same path a click does.
+    fn reconcile_plugins(self: &Rc<Self>) {
+        let live: Vec<WorkbenchSpec> = eb_plugin_ext_loader::workbench_specs()
+            .into_iter()
+            .filter(|spec| eb_plugin_ext_loader::is_enabled(&spec.id))
+            .collect();
+        let signature = live
+            .iter()
+            .map(|spec| spec.id.clone())
+            .collect::<Vec<_>>()
+            .join("|");
+        if signature == self.plugin_surfaces.borrow().as_str() {
+            return;
+        }
+        *self.plugin_surfaces.borrow_mut() = signature;
+        for spec in &live {
+            self.mount_plugin(&spec.id);
+        }
+        // Built-in surfaces are contributed at mount and never reconciled away;
+        // an out-of-process one is recognised by where its assets live.
+        let stale: Vec<String> = self
+            .workbench_specs
+            .borrow()
+            .iter()
+            .filter(|(_, spec)| matches!(spec.assets, WebAssetBundle::Directory { .. }))
+            .filter(|(id, _)| !live.iter().any(|spec| spec.id == **id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.unmount_plugin(&id);
+        }
+    }
+
+
     ///
     /// Regions are rebuilt rather than diffed. That is cheap at this scale and
     /// removes a whole class of "the widget and the state disagree" bugs.
@@ -1891,6 +2116,9 @@ impl Views {
         }
         // The one-shot tab pick from a clicked artifact card, taken before the
         // state borrow below pins the store.
+        // A plugin installed, rescanned, switched, or unloaded since the last
+        // repaint changes the surfaces before anything here reads them.
+        self.reconcile_plugins();
         let artifact_select = store.borrow_mut().artifact_select.take();
         let mut app = store.borrow();
         if std::env::var_os("EB_DEBUG").is_some() {
@@ -1900,14 +2128,14 @@ impl Views {
         // The active plugin workbench, if the route is one and its pane was
         // actually registered (a stale id degrades to the landing page).
         let active_workbench = match &app.route {
-            Route::Workbench(id) if self.workbenches.contains_key(id) => Some(id.clone()),
+            Route::Workbench(id) if self.pane(id).is_some() => Some(id.clone()),
             _ => None,
         };
         // `TakeoverMain` collapses the artifact panel so the workbench gets
         // the full width; `SplitRight` leaves the normal detail logic alone.
         let workbench_takeover = active_workbench
             .as_ref()
-            .and_then(|id| self.workbench_specs.get(id))
+            .and_then(|id| self.pane_spec(id))
             .is_some_and(|spec| spec.layout_mode == LayoutMode::TakeoverMain);
 
         // Draft prompts queued by plugin `host.action` / bridge `/action`
@@ -1924,8 +2152,7 @@ impl Views {
         if drafts_pending {
             if let Some(id) = &active_workbench {
                 if self
-                    .workbench_specs
-                    .get(id)
+                    .pane_spec(id)
                     .is_some_and(|spec| spec.allow_chat_drawer)
                 {
                     self.chat_drawer.set(true);
@@ -1951,7 +2178,7 @@ impl Views {
         self.chat_composer.set_streaming(streaming);
 
         // ---- selection classes ------------------------------------------
-        paint(&self.sidebar.nav, app.nav, "eb-nav-active");
+        paint(&self.sidebar.nav.borrow(), app.nav, "eb-nav-active");
         let scene = match app.scene {
             Scene::Work => 0,
             Scene::Code => 1,
@@ -2161,7 +2388,7 @@ impl Views {
                 // An id with no registered pane (stale route, plugin
                 // unloaded) falls back to the landing page rather than
                 // asking the stack for a child that does not exist.
-                if self.workbenches.contains_key(id) {
+                if self.pane(id).is_some() {
                     // `on_open` activation: the first visit spawns the plugin
                     // process; later visits are no-ops inside the runtime.
                     eb_plugin_ext_loader::warm(id);
@@ -2192,10 +2419,13 @@ impl Views {
         // an unbuilt pane leaves them where they are.
 
         // ---- workbench surfaces & chat drawer -----------------------------
+        // Snapshot the mounted panes once: a surface can come and go between
+        // repaints, and this pass must not act on a table that moved under it.
+        let panes = self.mounted_panes();
         // Present the active workbench's web surface and dismiss the rest.
         // `present_for` runs once per activation; later refreshes only
         // re-apply bounds, so the page never reloads.
-        for (id, pane) in &self.workbenches {
+        for (id, pane) in &panes {
             let key = crate::preview_host::SurfaceKey::workbench(id);
             if active_workbench.as_deref() == Some(id.as_str()) {
                 if self.presented_workbench.borrow().as_deref() != Some(id.as_str()) {
@@ -2216,18 +2446,14 @@ impl Views {
         // workbench's 400px slot — the view itself is never rebuilt.
         let want_drawer = self.chat_drawer.get()
             && active_workbench.as_ref().is_some_and(|id| {
-                self.workbenches.contains_key(id)
-                    && self
-                        .workbench_specs
-                        .get(id)
-                        .is_some_and(|spec| spec.allow_chat_drawer)
+                self.pane_spec(id).is_some_and(|spec| spec.allow_chat_drawer)
             });
         let conv = self.conversation.root.clone();
         let drawer_owner = self.drawer_owner.borrow().clone();
         if want_drawer {
             if drawer_owner.as_deref() != active_workbench.as_deref() {
                 if let Some(old) = drawer_owner {
-                    if let Some(pane) = self.workbenches.get(&old) {
+                    if let Some(pane) = self.pane(&old) {
                         pane.drawer.remove(&conv);
                         pane.drawer.set_visible(false);
                     }
@@ -2235,10 +2461,7 @@ impl Views {
                     // First opening: the conversation still lives in the stack.
                     self.stack.remove(&conv);
                 }
-                if let Some(pane) = active_workbench
-                    .as_ref()
-                    .and_then(|id| self.workbenches.get(id))
-                {
+                if let Some(pane) = active_workbench.as_ref().and_then(|id| self.pane(id)) {
                     pane.drawer.pack_start(&conv, true, true, 0);
                     pane.drawer.set_visible(true);
                 }
@@ -2246,7 +2469,7 @@ impl Views {
             }
             conv.set_visible(true);
         } else if let Some(old) = drawer_owner {
-            if let Some(pane) = self.workbenches.get(&old) {
+            if let Some(pane) = self.pane(&old) {
                 pane.drawer.remove(&conv);
                 pane.drawer.set_visible(false);
             }
@@ -2263,7 +2486,7 @@ impl Views {
         self.welcome.root.set_visible(shown == "welcome");
         self.conversation.root.set_visible(shown == "conversation" || conv_in_drawer);
         self.unbuilt_root.set_visible(shown == "unbuilt");
-        for (id, pane) in &self.workbenches {
+        for (id, pane) in &panes {
             pane.root.set_visible(shown == format!("workbench:{id}"));
         }
         self.stack.set_visible_child_name(shown.as_str());
@@ -2406,7 +2629,8 @@ impl Views {
 
         // ---- panes --------------------------------------------------------
         self.sidebar.root.set_visible(app.sidebar_visible);
-        for button in &self.reveals {
+        let reveals = self.reveals.borrow().clone();
+        for button in &reveals {
             button.set_visible(!app.sidebar_visible);
         }
 
