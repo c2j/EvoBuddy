@@ -240,10 +240,19 @@ loader 自己的记账为准。第九步额外打印 `host_expected=`（Linux �
 要像素证据得抓 X11 根窗口（`import -window root`）。
 
 挂载腿的每一步打印 `row=`（侧栏行的索引）、`visible=`、`surface=`（面板是否已注册）、
-`stack=`（当前可见的 stack 子页）、`on_disk=`，外加两个**分开数**的子进程计数：
+`pane_shown=`、`stack=`（当前可见的 stack 子页）、`on_disk=`，外加两个**分开数**的子进程计数：
 `helper_children=` 只数 `eb-preview-helper`（Linux 的 XEmbed 页面宿主，macOS 走进程内
-WKWebView 所以恒为 0），`backend_children=` 只数插件自己的 stdio 后端。把两者混成一个计数
-会在麒麟上读出“两个 helper”的假象——多的那个其实是后端。
+WKWebView 所以恒为 0），`backend_children=` 只数插件自己的 stdio 后端，并把它读到的命令行原样
+打在 `backend_cmds=` 里。后端不是靠二进制名认的——名字来自各插件 `plugin.json` 的
+`backend.command`，写死成示例插件的名字会对任何别的插件恒报 0，而那和“后端没起来”长得一模一样。
+规则用的是 loader 自己的保证：`backend.command` 一定规范化在该插件的安装根之内，所以
+「argv[0] 落在某个已登记插件根目录下」才是诚实的判据（`ps` 因此带 `-ww`，否则长路径会被截断）。
+把 helper 与 backend 混成一个计数会在麒麟上读出“两个 helper”的假象——多的那个其实是后端。
+`pane_shown=` 是宿主自己就能报的第三态（`Views::surface_shown()` 读 `pane.surface.is_visible()`，
+即“自身和所有祖先都可见”）：**挂上面板、页面装上了，都还不等于面板画出来了**。窗口的
+`show_all()` 跑在挂载之前，之后新建的子树不继承任何可见性，于是 `stack=workbench:…`、
+`helper_children=1`、`page=200/…` 能同时成立而画面整块全白——`3-workbench` 与流程腿第 9 步
+现在都断言 `pane_shown=`，`EB_ASSERT=1` 下不成立即退出 1。
 `3-workbench` 还打印 `page={status}/{字节数}`：宿主自己按工作台 URL 向本机插件服务发一次 GET
 （`fetch_workbench_page`，字节数是含响应头的整条响应）。**面板挂上不等于页面装上了**——URL 里的
 token 是按插件 id 派生的（§3），派生错了页面就是 404，而 `surface=`/`stack=` 与 GTK 快照都看不出来，

@@ -2198,15 +2198,46 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .iter()
         .filter(|line| line.contains("eb-preview-helper"))
         .count();
-    let backend = children
-        .iter()
-        .filter(|line| line.contains("evobuddy-ext-workbench-example"))
-        .count();
+    let backends = plugin_backends(&children);
+    let id = id.unwrap_or_default();
     format!(
-        "id={:?} row={row:?} visible={visible} surface={surface} pane_shown={pane_shown} stack={shown} on_disk={on_disk} \
-         helper_children={helper} backend_children={backend}{page_note}",
-        id.unwrap_or_default(),
+        "id={id:?} row={row:?} visible={visible} surface={surface} pane_shown={pane_shown} stack={shown} on_disk={on_disk} \
+         helper_children={helper} backend_children={} backend_cmds={backends:?}{page_note}",
+        backends.len(),
     )
+}
+
+/// Which of the host's children are plugin backends — deliberately not by binary
+/// name. The reference example's name reported 0 for every other plugin, which is
+/// indistinguishable from a backend that never started. The loader guarantees a
+/// manifest's `backend.command` canonicalizes inside its own install root, so
+/// containment there is the rule, and returning the command lines lets a reader
+/// check it instead of trusting the count.
+fn plugin_backends(children: &[String]) -> Vec<&String> {
+    // Compare canonical paths, not the strings the loader happens to hold: it keeps
+    // the install root as it was handed over while the backend it spawns is
+    // canonicalized, so on macOS a plugin under `/tmp` (a symlink to `/private/tmp`)
+    // matched nothing and the column read as "no backend is running".
+    let roots: Vec<std::path::PathBuf> = eb_plugin_ext_loader::list()
+        .into_iter()
+        .map(|entry| {
+            entry
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| entry.root.clone())
+        })
+        .collect();
+    children
+        .iter()
+        .filter(|line| {
+            let Some(program) = line.split_whitespace().next() else {
+                return false;
+            };
+            let path = std::path::Path::new(program);
+            let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            roots.iter().any(|root| path.starts_with(root))
+        })
+        .collect()
 }
 
 /// Take the installed copy away, so a mount leg leaves nothing behind.
@@ -2510,8 +2541,12 @@ fn observe_plugins(views: &Views) -> String {
         .first()
         .map(|switch| switch.is_active())
         .unwrap_or(false);
+    // Both columns: `children` is every direct child, `backends` is the subset the
+    // install-root rule claims, so a rule matching nothing reads as an empty list
+    // here instead of as "no backend is running".
+    let backends = plugin_backends(&children);
     format!(
-        "route={} rows={rows} switch={shown} entries=[{}] pluginNav=[{}] notes={notes:?} children={children:?}",
+        "route={} rows={rows} switch={shown} entries=[{}] pluginNav=[{}] notes={notes:?} children={children:?} backends={backends:?}",
         views
             .stack
             .visible_child_name()
@@ -2562,8 +2597,11 @@ fn nav_row(views: &Views, label: &str) -> Option<gtk::Button> {
 /// Direct children of the host, read off the process table. A leaked plugin
 /// child shows up here even when the loader's own registry has forgotten it.
 fn host_children() -> Vec<String> {
+    // `-ww` because a plugin's canonical backend path easily exceeds one default
+    // terminal width, and a truncated line is indistinguishable from a child that
+    // does not belong to the plugin.
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,command="])
         .output()
     else {
         return Vec::new();
@@ -2576,7 +2614,7 @@ fn host_children() -> Vec<String> {
             let _pid = fields.next()?;
             (fields.next()?.parse::<u32>().ok()? == me)
                 .then(|| fields.collect::<Vec<_>>().join(" "))
-                .filter(|command| !command.starts_with("ps -axo"))
+                .filter(|command| !command.starts_with("ps "))
         })
         .collect()
 }
