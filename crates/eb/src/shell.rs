@@ -1940,6 +1940,14 @@ impl Views {
         self.workbenches.borrow().contains_key(id)
     }
 
+    /// Whether a mounted pane's own interior is on screen. A pane added to the
+    /// stack after the window's `show_all` is in the table and can be the visible
+    /// stack child while every widget inside it stays unshown, so `has_surface`
+    /// alone cannot tell that apart.
+    pub fn surface_shown(&self, id: &str) -> bool {
+        self.pane(id).is_some_and(|pane| pane.surface.is_visible())
+    }
+
     /// Every mounted pane, in a stable order, so a repaint presents and dismisses
     /// surfaces the same way each pass.
     fn mounted_panes(&self) -> Vec<(String, Rc<WorkbenchPane>)> {
@@ -1981,6 +1989,11 @@ impl Views {
             &self.chat_drawer,
             &self.refresher,
         ));
+        // A pane built after the window's `show_all` inherits nothing from an
+        // ancestor, so its topbar and web surface would stay unshown forever.
+        // Show the interior once, then put back the two things that start hidden.
+        pane.root.show_all();
+        pane.drawer.set_visible(false);
         self.stack.add_named(&pane.root, &format!("workbench:{id}"));
         pane.root.set_visible(false);
         self.workbenches.borrow_mut().insert(id.to_string(), pane.clone());

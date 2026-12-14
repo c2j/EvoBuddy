@@ -2107,6 +2107,7 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .map(|button| button.is_visible())
         .unwrap_or(false);
     let surface = id.as_deref().is_some_and(|id| views.has_surface(id));
+    let pane_shown = id.as_deref().is_some_and(|id| views.surface_shown(id));
     let mut page_note = String::new();
     let installed = state.install.borrow().is_some();
     let on_disk = id
@@ -2135,6 +2136,13 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
             let want = id.as_ref().map(|id| format!("workbench:{id}"));
             if shown != want {
                 mount_fail(&format!("the plugin row opened {shown:?}, not {want:?}"));
+            }
+            // The stack child being named is not the page being on screen. A pane
+            // mounted after the window's `show_all` can be the visible child with
+            // every widget inside it still unshown, and a root-window grab is the
+            // only other thing that would notice.
+            if !pane_shown {
+                mount_fail("the workbench pane is the visible child but its interior is unshown");
             }
             // The pane mounting is not the same as the page loading: the document
             // URL carries a token derived from this plugin's id, so a derivation
@@ -2195,7 +2203,7 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .filter(|line| line.contains("evobuddy-ext-workbench-example"))
         .count();
     format!(
-        "id={:?} row={row:?} visible={visible} surface={surface} stack={shown} on_disk={on_disk} \
+        "id={:?} row={row:?} visible={visible} surface={surface} pane_shown={pane_shown} stack={shown} on_disk={on_disk} \
          helper_children={helper} backend_children={backend}{page_note}",
         id.unwrap_or_default(),
     )
@@ -2448,7 +2456,14 @@ fn observe_workbench(views: &Views) -> String {
                 eprintln!("plugin: ASSERT open '{id}' shows stack child '{shown}', want '{want}'");
                 PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
             }
-            format!("route={shown} want={want} host_expected={host} helper_children={helpers}")
+            // Same reason as the mount leg: an unmounted-then-remounted pane is in
+            // the table and on the route while its widgets stay invisible.
+            let interior = views.surface_shown(&id);
+            if shown == want && !interior {
+                eprintln!("plugin: ASSERT the '{id}' pane is the visible child but its interior is unshown");
+                PLUGIN_FAILURES.fetch_add(1, Ordering::SeqCst);
+            }
+            format!("route={shown} want={want} pane_shown={interior} host_expected={host} helper_children={helpers}")
         }
         None => {
             // Registered, enabled, no row: the sidebar and the loader disagree.
