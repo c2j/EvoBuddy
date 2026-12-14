@@ -252,22 +252,8 @@ fn compact_messages(messages: &mut Vec<serde_json::Value>, budget_tokens: f64) -
 /// return neither (OpenAI itself, bigmodel.cn) yield `None` and the
 /// error-driven detection covers them later.
 fn probe_models_limit(base_url: &str, key: &str, model: &str) -> Option<u64> {
-    let base = base_url.trim().trim_end_matches('/');
-    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
-    let mut command = Command::new("curl");
-    command
-        .args(["-sS", "--max-time", "8", &format!("{base}/models")])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if !key.trim().is_empty() {
-        command.arg("-H").arg(format!("Authorization: Bearer {key}"));
-    }
-    let Ok(output) = command.output() else {
-        return None;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return None;
-    };
+    let reply = curl_request(&models_endpoint(base_url), key, None, "8").ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&reply.body).ok()?;
     let entries = value["data"].as_array()?;
     let matching = entries
         .iter()
@@ -276,6 +262,183 @@ fn probe_models_limit(base_url: &str, key: &str, model: &str) -> Option<u64> {
     ["context_length", "max_model_len", "context_window"]
         .iter()
         .find_map(|field| matching[field].as_u64())
+}
+
+/// `{base}/chat/completions`, tolerating a base that already spells the path
+/// out. The base URL is expected to carry its own version segment
+/// (`.../v1`, `.../v4`, ...): appending a hardcoded `/v1` turned
+/// bigmodel.cn's `/api/paas/v4` into `/v4/v1/chat/completions`.
+fn chat_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+/// The sibling listing endpoint, from the same base.
+fn models_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    format!("{base}/models")
+}
+
+struct HttpReply {
+    status: u16,
+    body: String,
+}
+
+/// One curl round trip. The `Authorization` header is fed on stdin (`-H @-`)
+/// so the key never shows up in the process list; the body is not a secret and
+/// stays on argv. `-w` appends the HTTP status as the last line, because a
+/// gateway that answers 200 with an error payload must not pass for success.
+fn curl_request(
+    url: &str,
+    key: &str,
+    body: Option<&str>,
+    max_time: &str,
+) -> Result<HttpReply, String> {
+    let key = key.trim();
+    let mut command = Command::new("curl");
+    command.args(["-sS", "--max-time", max_time, "-w", "\n%{http_code}"]);
+    if let Some(body) = body {
+        command.args(["-X", "POST", "-H", "Content-Type: application/json", "-d", body]);
+    }
+    command.arg("-H").arg("Accept: application/json");
+    if key.is_empty() {
+        command.stdin(Stdio::null());
+    } else {
+        command.arg("-H").arg("@-").stdin(Stdio::piped());
+    }
+    command.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut process = command
+        .spawn()
+        .map_err(|error| format!("cannot start curl: {error}"))?;
+    if !key.is_empty() {
+        if let Some(mut stdin) = process.stdin.take() {
+            let _ = stdin.write_all(format!("Authorization: Bearer {key}\n").as_bytes());
+        }
+    }
+    let output = process
+        .wait_with_output()
+        .map_err(|error| format!("curl failed: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        return Err(if stderr.is_empty() {
+            format!("curl exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let (body, status) = stdout
+        .rsplit_once('\n')
+        .ok_or_else(|| "curl printed no status line".to_string())?;
+    let status = status
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("unreadable HTTP status {status:?}"))?;
+    Ok(HttpReply {
+        status,
+        body: body.to_string(),
+    })
+}
+
+/// A short, single-line excerpt of a response body, for the status line.
+fn snippet(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 200 {
+        format!("{}…", flat.chars().take(200).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// Model ids advertised by `{base}/models`.
+pub fn list_models(base_url: &str, key: &str) -> Result<Vec<String>, String> {
+    let reply = curl_request(&models_endpoint(base_url), key, None, "15")?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("HTTP {}: {}", reply.status, snippet(&reply.body)));
+    }
+    parse_model_ids(&reply.body)
+}
+
+fn parse_model_ids(body: &str) -> Result<Vec<String>, String> {
+    let value = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|error| format!("not JSON: {error}"))?;
+    if let Some(message) = value["error"]["message"].as_str() {
+        return Err(message.to_string());
+    }
+    let entries = value["data"]
+        .as_array()
+        .ok_or_else(|| format!("no data[] list in the answer: {}", snippet(body)))?;
+    let mut ids: Vec<String> = Vec::new();
+    for entry in entries {
+        if let Some(id) = entry["id"].as_str() {
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err("the endpoint lists no model ids".into());
+    }
+    Ok(ids)
+}
+
+/// One minimal round trip: proves the base URL, the key and the model id work
+/// together. Only a 2xx whose answer carries `choices` and no error payload
+/// passes — a gateway that answers 200 with `{"error": …}` must not.
+pub fn test_connection(config: &CustomConfig, key: &str) -> Result<(), String> {
+    validate(config)?;
+    let body = serde_json::json!({
+        "model": config.model.trim(),
+        "messages": [{ "role": "user", "content": "ping" }],
+        "stream": false,
+    });
+    let reply = curl_request(
+        &chat_endpoint(&config.base_url),
+        key,
+        Some(&body.to_string()),
+        "30",
+    )?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("HTTP {}: {}", reply.status, snippet(&reply.body)));
+    }
+    judge_answer(&reply.body)
+}
+
+/// A completion answer is either one JSON object or an SSE stream of `data:`
+/// payloads (servers that ignore `stream: false`). An error payload anywhere
+/// fails the test, even under HTTP 200.
+fn judge_answer(body: &str) -> Result<(), String> {
+    let payloads: Vec<String> = if body.trim_start().starts_with('{') {
+        vec![body.to_string()]
+    } else {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|payload| payload.trim().to_string())
+            .filter(|payload| !payload.is_empty() && payload != "[DONE]")
+            .collect()
+    };
+    let mut answered = false;
+    for payload in &payloads {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        if let Some(message) = value["error"]["message"].as_str() {
+            return Err(message.to_string());
+        }
+        if value["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+            answered = true;
+        }
+    }
+    if answered {
+        Ok(())
+    } else {
+        Err(format!("no choices in the answer: {}", snippet(body)))
+    }
 }
 
 pub struct CustomModel {
@@ -288,15 +451,7 @@ impl CustomModel {
     }
 
     fn endpoint(&self) -> String {
-        // The base URL is expected to carry its own version segment
-        // (`.../v1`, `.../v4`, ...): appending a hardcoded `/v1` turned
-        // bigmodel.cn's `/api/paas/v4` into `/v4/v1/chat/completions`.
-        let base = self.config.base_url.trim().trim_end_matches('/');
-        if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        }
+        chat_endpoint(&self.config.base_url)
     }
 }
 
@@ -1465,5 +1620,112 @@ hi");
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn the_sibling_endpoints_share_one_base_normalization() {
+        assert_eq!(chat_endpoint("https://api.test/v1"), "https://api.test/v1/chat/completions");
+        assert_eq!(models_endpoint("https://api.test/v1"), "https://api.test/v1/models");
+        // A base that already spells the chat path out must not grow a second
+        // one, and its listing endpoint must still be the sibling.
+        assert_eq!(
+            chat_endpoint("https://api.test/v1/chat/completions/"),
+            "https://api.test/v1/chat/completions"
+        );
+        assert_eq!(
+            models_endpoint("https://api.test/v1/chat/completions"),
+            "https://api.test/v1/models"
+        );
+        // A non-v1 version segment survives on both.
+        assert_eq!(
+            models_endpoint("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/models"
+        );
+    }
+
+    #[test]
+    fn a_listing_answer_becomes_ids_and_an_error_payload_fails() {
+        let body = r#"{"object":"list","data":[{"id":"b"},{"id":"a"},{"id":"b"},{"no_id":1}]}"#;
+        // Server order, deduplicated.
+        assert_eq!(parse_model_ids(body).unwrap(), ["b", "a"]);
+
+        assert!(parse_model_ids(r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err()
+            .contains("bad key"));
+        assert!(parse_model_ids(r#"{"object":"list"}"#).is_err());
+        assert!(parse_model_ids(r#"{"data":[]}"#).is_err());
+        assert!(parse_model_ids("not json").is_err());
+    }
+
+    #[test]
+    fn an_answer_passes_only_with_choices_and_no_error() {
+        assert!(judge_answer(r#"{"choices":[{"message":{"content":"pong"}}]}"#).is_ok());
+        // Servers that ignore `stream: false` answer in SSE; the chunks carry
+        // the choices, and [DONE] must not be mistaken for a payload.
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(judge_answer(sse).is_ok());
+        // HTTP 200 with an error payload is a failure, not a pass.
+        assert_eq!(
+            judge_answer(r#"{"error":{"message":"mock: bad auth"}}"#).unwrap_err(),
+            "mock: bad auth"
+        );
+        let sse_error = "data: {\"error\":{\"message\":\"context length exceeded\"}}\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            judge_answer(sse_error).unwrap_err(),
+            "context length exceeded"
+        );
+        assert!(judge_answer(r#"{"choices":[]}"#).is_err());
+        assert!(judge_answer("<html>gateway timeout</html>").is_err());
+    }
+
+    /// The listing and the test request against the repo's mock: a good key
+    /// passes, a bad key fails even though the mock answers HTTP 200, and a
+    /// model id the endpoint does not know fails too.
+    #[test]
+    fn listing_and_testing_against_the_mock() {
+        if !python_available() {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let mut server = Command::new("python3")
+            .args(["tests/fixtures/openai_mock.py"])
+            .env("MOCK_MODE", "plain")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start mock server");
+        let address = {
+            let stdout = server.stdout.take().expect("mock server stdout");
+            let mut lines = BufReader::new(stdout).lines();
+            lines.next().expect("mock server prints its address").unwrap()
+        };
+        let base = format!("http://{address}/v1");
+        let config = CustomConfig {
+            name: "mock".into(),
+            base_url: base.clone(),
+            api_key: "test-key".into(),
+            model: "mock-model".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(list_models(&base, "test-key").unwrap(), ["mock-model"]);
+        assert!(test_connection(&config, "test-key").is_ok());
+
+        let bad_key = test_connection(&config, "wrong-key").unwrap_err();
+        assert!(bad_key.contains("bad auth"), "unexpected error: {bad_key}");
+
+        let unknown = CustomConfig {
+            model: "not-a-model".into(),
+            ..config.clone()
+        };
+        assert!(test_connection(&unknown, "test-key").is_err());
+
+        // The listing endpoint needs no key on this mock, but a base URL that
+        // is not http(s) must be refused before any request goes out.
+        let mut invalid = config.clone();
+        invalid.base_url = "ftp://example.test/v1".into();
+        assert!(test_connection(&invalid, "test-key").is_err());
+
+        let _ = server.kill();
     }
 }

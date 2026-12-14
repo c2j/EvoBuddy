@@ -24,6 +24,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use gtk::glib::translate::{ToGlibPtr, ToGlibPtrMut};
 use gtk::prelude::*;
@@ -35,12 +36,13 @@ use crate::spec;
 /// The first five come from the generated token set; the last three are the
 /// component-level alpha values measured off the live renderer, which are not in
 /// `tokens.css` and so are defined locally in `ui/gtk.css`.
-const COLOURS: [&str; 8] = [
+const COLOURS: [&str; 9] = [
     "bg_secondary",
     "bg_tertiary",
     "bg_hover_light",
     "bg_card",
     "border_strong",
+    "color_bg_card_hover",
     "eb_text_primary",
     "eb_text_secondary",
     "eb_text_tertiary",
@@ -307,7 +309,18 @@ fn expected_click(label: &str) -> &'static [&'static str] {
         "sidebar mini programs" => &["notice=\"Mini programs"],
         "sidebar filter menu" => &["11 of 11 menu rows visible"],
         "composer '+' menu" => &["4 of 4 menu rows visible"],
-        "model selector menu" => &["7 of 7 menu rows visible"],
+        "model selector menu" => {
+            // Default + one row per manifest entry + dsh + Custom Model, so the
+            // count follows the table instead of a number kept in step by hand.
+            static ROWS: OnceLock<Vec<&'static str>> = OnceLock::new();
+            ROWS.get_or_init(|| {
+                let rows = crate::router::menu_labels().len();
+                vec![Box::leak(
+                    format!("{rows} of {rows} menu rows visible").into_boxed_str(),
+                )]
+            })
+            .as_slice()
+        }
         "Enter (submit via chip text)" => &["route=conversation", "Ask anything"],
         "chat search" => &["search bar visible=true"],
         "chat search close" => &["search bar visible=false"],

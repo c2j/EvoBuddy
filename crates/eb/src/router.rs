@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use eb_api::{AgentSink, AnswerHandle, AnswerSource, PermissionPrompter};
 use eb_plugin_acp_agent::{AcpAgent, AcpConfig, TailPolicy};
 
-use crate::agents::{self, AcpAgent as AcpChoice};
+use crate::agents::{self, AgentEntry};
 use crate::custom_model::{CustomConfig, CustomModel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,10 @@ impl DefaultRoute {
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
     pub default: DefaultRoute,
-    pub acp: AcpChoice,
+    /// The selected ACP agent's manifest id. A string rather than an enum: the
+    /// set of agents is data (`agents::all()`), and `router.json` already
+    /// stored the id.
+    pub acp: String,
     pub custom: CustomConfig,
 }
 
@@ -64,8 +67,10 @@ impl Default for RouterConfig {
         let env_agent = std::env::var("EVOBUDDY_ACP_AGENT").ok();
         let acp = env_agent
             .as_deref()
-            .and_then(AcpChoice::parse)
-            .unwrap_or(AcpChoice::Opencode);
+            .and_then(agents::find)
+            .unwrap_or_else(agents::default_entry)
+            .id()
+            .to_string();
         let default = if std::env::var("EB_AGENT").ok().as_deref() == Some("demo")
             || crate::selftest::requested()
         {
@@ -110,8 +115,8 @@ pub fn load() -> RouterConfig {
             if let Some(default) = value["default"].as_str() {
                 config.default = DefaultRoute::parse(default);
             }
-            if let Some(acp) = value["acp"].as_str().and_then(AcpChoice::parse) {
-                config.acp = acp;
+            if let Some(acp) = value["acp"].as_str().and_then(agents::find) {
+                config.acp = acp.id().to_string();
             }
             set_permission_mode(value["permission_mode"].as_u64().unwrap_or(0) as usize);
             match serde_json::from_value::<CustomConfig>(value["custom"].clone()) {
@@ -135,8 +140,8 @@ pub fn load() -> RouterConfig {
     // verification recipe sets EVOBUDDY_ACP_AGENT precisely to *not* get Demo.
     if let Ok(agent) = std::env::var("EVOBUDDY_ACP_AGENT") {
         config.default = DefaultRoute::Acp;
-        if let Some(choice) = AcpChoice::parse(&agent) {
-            config.acp = choice;
+        if let Some(entry) = agents::find(&agent) {
+            config.acp = entry.id().to_string();
         }
     } else if crate::selftest::requested()
         || std::env::var("EB_AGENT").ok().as_deref() == Some("demo")
@@ -169,12 +174,19 @@ fn credential(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
 }
 
+/// The stored custom-model key, or the environment fallback. Settings needs it
+/// to list models and to test a connection with exactly the key that
+/// [`Router::set_custom`] would save when the key field is left blank.
+pub fn custom_key() -> String {
+    credential("CUSTOM_MODEL_API_KEY")
+}
+
 fn save(config: &RouterConfig) -> Result<(), String> {
     let root = home().join(".evobuddy");
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let value = serde_json::json!({
         "default": config.default.id(),
-        "acp": config.acp.id(),
+        "acp": config.acp,
         "permission_mode": PERMISSION_MODE.load(Ordering::SeqCst),
         "custom": {
             "name": config.custom.name,
@@ -207,11 +219,26 @@ fn save(config: &RouterConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// The spawn configuration for one ACP slot. Shared by the router's session
-/// cache and the `EB_ACP_PROBE` harness, so a probe tests exactly what a real
-/// turn would run.
-pub fn acp_config(choice: AcpChoice) -> AcpConfig {
-    let (program, args) = choice.launch();
+/// The spawn configuration for one manifest entry. Shared by the router's
+/// session cache and the `EB_ACP_PROBE` harness, so a probe tests exactly what
+/// a real turn would run.
+pub fn acp_config(entry: &AgentEntry) -> AcpConfig {
+    let (program, args) = match entry.launch() {
+        Some(launch) => launch,
+        // Nothing resolved: keep the first candidate so the spawn failure names
+        // the path we looked for instead of an empty command.
+        None => (
+            PathBuf::from(entry.commands().first().map_or(entry.id(), String::as_str)),
+            entry.args().to_vec(),
+        ),
+    };
+    let mut env = crate::agents::external_env();
+    env.extend(
+        entry
+            .env()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     AcpConfig {
         program: program.to_string_lossy().to_string(),
         args,
@@ -219,22 +246,18 @@ pub fn acp_config(choice: AcpChoice) -> AcpConfig {
         auto_approve: std::env::var("EVOBUDDY_ACP_AUTO_APPROVE")
             .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false),
-        name: choice.label().into(),
+        name: entry.label().into(),
         debug: std::env::var_os("EVOBUDDY_ACP_DEBUG").is_some(),
-        env: crate::agents::external_env(),
+        env,
         auth_method: std::env::var("EVOBUDDY_ACP_AUTH_METHOD").ok(),
         tail: TailPolicy::from_env(),
         log: AcpConfig::log_from_env(),
     }
 }
 
-fn acp_source(choice: AcpChoice) -> Arc<AcpAgent> {
-    Arc::new(AcpAgent::new(acp_config(choice)))
-}
-
 pub struct AgentRouter {
     config: RwLock<RouterConfig>,
-    acp: Mutex<HashMap<AcpChoice, Arc<AcpAgent>>>,
+    acp: Mutex<HashMap<String, Arc<AcpAgent>>>,
     dsh: Arc<crate::dsh_agent::DshAgent>,
     demo: Arc<eb_plugin_demo_agent::DemoAgent>,
 }
@@ -265,12 +288,13 @@ impl AgentRouter {
         Ok(())
     }
 
-    pub fn set_acp(&self, choice: AcpChoice) -> Result<(), String> {
+    pub fn set_acp(&self, entry: &AgentEntry) -> Result<(), String> {
         let mut config = self.config.write().unwrap();
-        config.acp = choice;
+        config.acp = entry.id().to_string();
         config.default = DefaultRoute::Acp;
         save(&config)?;
-        self.acp.lock().unwrap().retain(|cached, _| *cached == choice);
+        let id = config.acp.clone();
+        self.acp.lock().unwrap().retain(|cached, _| *cached == id);
         Ok(())
     }
 
@@ -286,14 +310,21 @@ impl AgentRouter {
         Ok(())
     }
 
-    fn acp_source(&self, choice: AcpChoice) -> Arc<AcpAgent> {
+    fn acp_source(&self, entry: &AgentEntry) -> Arc<AcpAgent> {
         let mut cache = self.acp.lock().unwrap();
-        cache.entry(choice).or_insert_with(|| acp_source(choice)).clone()
+        if let Some(agent) = cache.get(entry.id()) {
+            return agent.clone();
+        }
+        let agent = Arc::new(AcpAgent::new(acp_config(entry)));
+        cache.insert(entry.id().to_string(), agent.clone());
+        agent
     }
 
     fn source(&self, config: &RouterConfig) -> Arc<dyn AnswerSource> {
         match config.default {
-            DefaultRoute::Acp => self.acp_source(config.acp),
+            DefaultRoute::Acp => self.acp_source(
+                agents::find(&config.acp).unwrap_or_else(agents::default_entry),
+            ),
             DefaultRoute::Dsh => self.dsh.clone(),
             DefaultRoute::Custom => Arc::new(CustomModel::new(config.custom.clone())),
             DefaultRoute::Demo => self.demo.clone(),
@@ -330,8 +361,8 @@ impl AnswerSource for AgentRouter {
     ) -> Box<dyn AnswerHandle> {
         let config = self.config();
         let source: Arc<dyn AnswerSource> = match route {
-            Some(route) => match route.strip_prefix("acp:").and_then(AcpChoice::parse) {
-                Some(choice) => self.acp_source(choice),
+            Some(route) => match route.strip_prefix("acp:").and_then(agents::find) {
+                Some(entry) => self.acp_source(entry),
                 None => self.fallback(route, &config),
             },
             None => self.source(&config),
@@ -350,8 +381,8 @@ impl AnswerSource for AgentRouter {
     ) -> Box<dyn AnswerHandle> {
         let config = self.config();
         let source: Arc<dyn AnswerSource> = match route {
-            Some(route) => match route.strip_prefix("acp:").and_then(AcpChoice::parse) {
-                Some(choice) => self.acp_source(choice),
+            Some(route) => match route.strip_prefix("acp:").and_then(agents::find) {
+                Some(entry) => self.acp_source(entry),
                 None => self.fallback(route, &config),
             },
             None => self.source(&config),
@@ -411,9 +442,9 @@ pub fn set_default(route: DefaultRoute) -> Result<(), String> {
     }
 }
 
-pub fn set_acp(choice: AcpChoice) -> Result<(), String> {
+pub fn set_acp(entry: &AgentEntry) -> Result<(), String> {
     match router() {
-        Some(router) => router.set_acp(choice),
+        Some(router) => router.set_acp(entry),
         None => Err("agent router is not installed yet".into()),
     }
 }
@@ -432,7 +463,10 @@ pub fn current() -> RouterConfig {
 pub fn label() -> String {
     let config = current();
     match config.default {
-        DefaultRoute::Acp => format!("ACP · {}", config.acp.label()),
+        DefaultRoute::Acp => format!(
+            "ACP · {}",
+            agents::find(&config.acp).map_or(config.acp.as_str(), AgentEntry::label)
+        ),
         DefaultRoute::Dsh => format!("dsh · {}", crate::models::active_label()),
         DefaultRoute::Custom => format!(
             "Custom · {}",
@@ -492,16 +526,17 @@ mod tests {
         }
     }
 
-    /// The route menu is built from a table, so a new ACP slot has to show up in
-    /// it — and the labels must be the ones `AcpAgent` reports.
+    /// The route menu is built from the manifest, so a new entry has to show up
+    /// in it — and the labels must be the ones the entry reports.
     #[test]
-    fn the_route_menu_lists_every_acp_slot() {
+    fn the_route_menu_lists_every_manifest_entry() {
+        let rows = menu_rows();
+        assert_eq!(rows.len(), agents::all().len());
         for (position, agent) in agents::all().iter().enumerate() {
-            let (route, label) = ACP_MENU[position];
-            assert_eq!(route, format!("acp:{}", agent.id()));
-            assert_eq!(label, format!("ACP · {}", agent.label()));
+            assert_eq!(rows[position].route, format!("acp:{}", agent.id()));
+            assert_eq!(rows[position].label, format!("ACP · {}", agent.label()));
         }
-        assert_eq!(menu_labels().len(), ACP_MENU.len() + 3);
+        assert_eq!(menu_labels().len(), rows.len() + 3);
         for index in 0..menu_labels().len() {
             let route = route_for_menu(index).map(str::to_string);
             assert_eq!(menu_index(route.as_deref()), index, "menu index {index}");
@@ -513,32 +548,51 @@ mod tests {
 }
 
 
-/// The ACP rows of the route menu, in menu order: route id plus label. Keeping
-/// them in one table is what stops the composer's index-based lookup and
-/// `route_label` from drifting apart when a slot is added.
-const ACP_MENU: [(&str, &str); 4] = [
-    ("acp:opencode", "ACP · opencode"),
-    ("acp:grok", "ACP · Grok Build"),
-    ("acp:jcode", "ACP · jcode"),
-    ("acp:pi", "ACP · pi"),
-];
-const DSH_MENU_INDEX: usize = ACP_MENU.len() + 1;
-const CUSTOM_MENU_INDEX: usize = DSH_MENU_INDEX + 1;
+/// One ACP row of the route menu: route id plus label. Built once from the
+/// manifest — keeping them in one table is what stops the composer's
+/// index-based lookup and `route_label` from drifting apart when an entry is
+/// added.
+struct MenuRow {
+    route: &'static str,
+    label: &'static str,
+}
+
+fn menu_rows() -> &'static [MenuRow] {
+    static ROWS: OnceLock<Vec<MenuRow>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        agents::all()
+            .iter()
+            .map(|entry| MenuRow {
+                route: leak(&format!("acp:{}", entry.id())),
+                label: leak(&format!("ACP · {}", entry.label())),
+            })
+            .collect()
+    })
+    .as_slice()
+}
+
+/// `Contribs::menus` holds `&'static str`, so the labels outlive the table
+/// they were built from. The manifest is read once per process, so this leaks a
+/// handful of short strings exactly once.
+fn leak(text: &str) -> &'static str {
+    Box::leak(text.to_string().into_boxed_str())
+}
 
 /// Menu order shared by the composer selector and Settings labels.
 pub fn menu_labels() -> Vec<&'static str> {
     let mut labels = vec!["Default"];
-    labels.extend(ACP_MENU.iter().map(|(_, label)| *label));
+    labels.extend(menu_rows().iter().map(|row| row.label));
     labels.extend(["dsh", "Custom Model"]);
     labels
 }
 
 pub fn route_for_menu(index: usize) -> Option<&'static str> {
+    let rows = menu_rows();
     match index {
         0 => None,
-        i if i <= ACP_MENU.len() => Some(ACP_MENU[i - 1].0),
-        i if i == DSH_MENU_INDEX => Some("dsh"),
-        i if i == CUSTOM_MENU_INDEX => Some("custom"),
+        i if i <= rows.len() => Some(rows[i - 1].route),
+        i if i == rows.len() + 1 => Some("dsh"),
+        i if i == rows.len() + 2 => Some("custom"),
         _ => None,
     }
 }
@@ -548,13 +602,13 @@ pub fn menu_index(route: Option<&str>) -> usize {
         Some(route) => route,
         None => return 0,
     };
-    ACP_MENU
-        .iter()
-        .position(|(id, _)| *id == route)
+    let rows = menu_rows();
+    rows.iter()
+        .position(|row| row.route == route)
         .map_or_else(
             || match route {
-                "dsh" => DSH_MENU_INDEX,
-                "custom" => CUSTOM_MENU_INDEX,
+                "dsh" => rows.len() + 1,
+                "custom" => rows.len() + 2,
                 _ => 0,
             },
             |position| position + 1,
@@ -572,10 +626,10 @@ pub fn route_label(route: Option<&str>) -> String {
                 custom.name
             }
         }
-        Some(route) => ACP_MENU
+        Some(route) => menu_rows()
             .iter()
-            .find(|(id, _)| *id == route)
-            .map(|(_, label)| (*label).to_string())
+            .find(|row| row.route == route)
+            .map(|row| row.label.to_string())
             .unwrap_or_else(|| format!("Default · {}", label())),
         None => format!("Default · {}", label()),
     }
@@ -589,7 +643,7 @@ pub fn effective_route(override_route: Option<&str>) -> String {
     }
     let config = current();
     match config.default {
-        DefaultRoute::Acp => format!("acp:{}", config.acp.id()),
+        DefaultRoute::Acp => format!("acp:{}", config.acp),
         DefaultRoute::Dsh => "dsh".into(),
         DefaultRoute::Custom => "custom".into(),
         DefaultRoute::Demo => "demo".into(),

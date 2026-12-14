@@ -34,6 +34,7 @@
 //! `gap`; colours live in CSS because they are what the token pipeline produces.
 
 mod agent;
+mod agent_scan;
 mod agents;
 mod bridge;
 mod catalog;
@@ -273,18 +274,19 @@ fn run_schedule_due_locked() -> i32 {
     0
 }
 
-/// `EB_ACP_PROBE=1` probes the selected ACP slot; `EB_ACP_PROBE=jcode` probes a
+/// `EB_ACP_PROBE=1` probes the selected ACP agent; `EB_ACP_PROBE=jcode` probes a
 /// named one. Handshake only — `initialize` and `session/new`, never
 /// `session/prompt` — so it answers "does this agent speak ACP here?" without
 /// spending a token or needing GTK. Exit 0 on a completed handshake, 1 when the
-/// agent refuses, 2 on an unknown slot.
+/// agent refuses or is not installed, 2 on an unknown id.
 fn acp_probe(requested: &str) -> i32 {
-    let choice = match requested {
+    let entry = match requested {
         "" | "1" => agents::selected(),
-        other => match agents::AcpAgent::parse(other) {
-            Some(agent) => agent,
+        other => match agents::lookup(other) {
+            Some(entry) => entry,
             None => {
-                let ids: Vec<&str> = agents::all().iter().map(|agent| agent.id()).collect();
+                let mut ids: Vec<&str> = agents::all().iter().map(|agent| agent.id()).collect();
+                ids.extend(agents::candidates().iter().map(|agent| agent.id()));
                 eprintln!(
                     "acp-probe: unknown agent '{other}' (try: {})",
                     ids.join(" ")
@@ -293,35 +295,44 @@ fn acp_probe(requested: &str) -> i32 {
             }
         },
     };
-    let (program, args) = choice.launch();
+    let Some((program, args)) = entry.launch() else {
+        eprintln!(
+            "acp-probe: {} failed: not installed (looked for {})",
+            entry.id(),
+            entry.commands().join(", ")
+        );
+        return 1;
+    };
     println!(
         "acp-probe: {} -> {} {}",
-        choice.id(),
+        entry.id(),
         program.display(),
         args.join(" ")
     );
-    if !program.is_file() {
-        eprintln!(
-            "acp-probe: {} failed: {} is not an executable file",
-            choice.id(),
-            program.display()
+    if !entry.home().is_empty() {
+        println!(
+            "acp-probe: {} home={}",
+            entry.id(),
+            match entry.home_found().first() {
+                Some(path) => agents::shorten_home(path),
+                None => format!("missing ({})", entry.home().join(", ")),
+            }
         );
-        return 1;
     }
     let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let agent = eb_plugin_acp_agent::AcpAgent::new(router::acp_config(choice));
+    let agent = eb_plugin_acp_agent::AcpAgent::new(router::acp_config(entry));
     match agent.probe(&workspace) {
         Ok(probe) => {
-            println!("acp-probe: {} ok name={}", choice.id(), probe.agent_name);
+            println!("acp-probe: {} ok name={}", entry.id(), probe.agent_name);
             println!(
                 "acp-probe: {} capabilities={}",
-                choice.id(),
+                entry.id(),
                 probe.capabilities
             );
             0
         }
         Err(error) => {
-            eprintln!("acp-probe: {} failed: {error}", choice.id());
+            eprintln!("acp-probe: {} failed: {error}", entry.id());
             1
         }
     }

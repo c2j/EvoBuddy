@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "agents": [
+    {
+      "id": "opencode",
+      "label": "opencode",
+      "description": "opencode acp — local coding agent",
+      "commands": ["~/.opencode/bin/opencode", "opencode"],
+      "args": ["acp"],
+      "home": ["~/.opencode", "~/.config/opencode", "~/.local/share/opencode"],
+      "source": { "kind": "registry", "id": "opencode" }
+    },
+    {
+      "id": "grok",
+      "label": "Grok Build",
+      "description": "Grok Build — agent stdio",
+      "commands": ["~/.grok/bin/grok", "grok"],
+      "args": ["agent", "stdio"],
+      "home": ["~/.grok"],
+      "hint": "Needs a Grok sign-in; an unauthenticated run fails the handshake.",
+      "source": { "kind": "registry", "id": "grok-build" }
+    },
+    {
+      "id": "jcode",
+      "label": "jcode",
+      "description": "jcode acp — native ACP on the jcode daemon",
+      "commands": ["~/.local/bin/jcode", "jcode"],
+      "args": ["acp"],
+      "home": ["~/.jcode", "~/Library/Application Support/jcode"],
+      "source": { "kind": "builtin" }
+    },
+    {
+      "id": "pi",
+      "label": "pi",
+      "description": "pi through the pi-acp adapter (pi has no ACP entry point)",
+      "commands": ["pi-acp"],
+      "args": [],
+      "requires": ["pi"],
+      "home": ["~/.pi"],
+      "hint": "Needs the pi-acp adapter on PATH. EvoBuddy never installs it for you.",
+      "source": { "kind": "registry", "id": "pi-acp" }
+    },
+    {
+      "id": "minimax-code",
+      "label": "MiniMax Code",
+      "description": "mcode acp — native ACP over stdio",
+      "commands": ["~/.minimax-code/bin/mcode", "mcode"],
+      "args": ["acp"],
+      "home": ["~/.minimax-code"],
+      "source": { "kind": "registry", "id": "minimax-code" }
+    },
+    {
+      "id": "qoder",
+      "label": "Qoder CLI",
+      "description": "qodercli --acp",
+      "commands": ["~/.local/bin/qodercli", "qodercli"],
+      "args": ["--acp"],
+      "home": ["~/.qoder", "~/Library/Application Support/qoder"],
+      "hint": "Needs qodercli with --acp (verified with 1.1.106). EvoBuddy never installs or upgrades it for you.",
+      "source": { "kind": "registry", "id": "qoder" }
+    },
+    {
+      "id": "github-copilot-cli",
+      "label": "GitHub Copilot",
+      "description": "copilot --acp — GitHub Copilot CLI as an ACP server",
+      "commands": ["copilot"],
+      "args": ["--acp", "--no-auto-update"],
+      "home": ["~/.copilot"],
+      "source": { "kind": "registry", "id": "github-copilot-cli" }
+    }
+  ],
+  "candidates": [
+    {
+      "id": "claude-acp",
+      "label": "Claude Code",
+      "description": "Claude Code through the claude-agent-acp adapter",
+      "commands": ["claude-agent-acp"],
+      "args": [],
+      "requires": ["claude"],
+      "home": ["~/.claude", "~/.local/share/claude"],
+      "hint": "claude itself speaks no ACP. Install @agentclientprotocol/claude-agent-acp yourself; EvoBuddy never installs it for you.",
+      "source": { "kind": "registry", "id": "claude-acp" }
+    },
+    {
+      "id": "codex-acp",
+      "label": "Codex",
+      "description": "Codex through the codex-acp adapter",
+      "commands": ["codex-acp"],
+      "args": [],
+      "requires": ["codex"],
+      "home": ["~/.codex", "~/Library/Application Support/codex"],
+      "hint": "codex itself speaks no ACP. Install @agentclientprotocol/codex-acp yourself; EvoBuddy never installs it for you.",
+      "source": { "kind": "registry", "id": "codex-acp" }
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini CLI",
+      "description": "gemini --acp — Google's CLI as an ACP server",
+      "commands": ["gemini"],
+      "args": ["--acp"],
+      "home": ["~/.gemini"],
+      "source": { "kind": "registry", "id": "gemini" }
+    },
+    {
+      "id": "cursor",
+      "label": "Cursor",
+      "description": "cursor-agent acp — Cursor's coding agent",
+      "commands": ["cursor-agent"],
+      "args": ["acp"],
+      "source": { "kind": "registry", "id": "cursor" }
+    },
+    {
+      "id": "kiro",
+      "label": "Kiro CLI",
+      "description": "kiro-cli acp — Amazon's Kiro agent",
+      "commands": ["kiro-cli"],
+      "args": ["acp"],
+      "source": { "kind": "registry", "id": "kiro" }
+    },
+    {
+      "id": "goose",
+      "label": "goose",
+      "description": "goose acp — Block's agent",
+      "commands": ["goose"],
+      "args": ["acp"],
+      "source": { "kind": "registry", "id": "goose" }
+    },
+    {
+      "id": "qwen-code",
+      "label": "Qwen Code",
+      "description": "qwen --acp — Alibaba's Qwen Code",
+      "commands": ["qwen", "qwen-code"],
+      "args": ["--acp", "--experimental-skills"],
+      "source": { "kind": "registry", "id": "qwen-code" }
+    },
+    {
+      "id": "amp-acp",
+      "label": "Amp",
+      "description": "amp-acp — ACP wrapper for Amp",
+      "commands": ["amp-acp"],
+      "args": [],
+      "source": { "kind": "registry", "id": "amp-acp" }
+    },
+    {
+      "id": "cline",
+      "label": "Cline",
+      "description": "cline --acp — Cline as an ACP server",
+      "commands": ["cline"],
+      "args": ["--acp"],
+      "source": { "kind": "registry", "id": "cline" }
+    },
+    {
+      "id": "auggie",
+      "label": "Auggie",
+      "description": "auggie --acp — Augment's CLI as an ACP server",
+      "commands": ["auggie"],
+      "args": ["--acp"],
+      "source": { "kind": "registry", "id": "auggie" }
+    }
+  ]
+}

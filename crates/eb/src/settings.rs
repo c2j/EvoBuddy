@@ -508,7 +508,7 @@ fn model_section() -> gtk::Box {
     header.pack_end(&dsh_web, false, false, 0);
     page.pack_start(&header, false, false, 0);
     page.pack_start(
-        &text(
+        &wrap(
             "Fill in a provider's API key to use its models. Keys are write-only and stored under ~/.evobuddy. Open dsh Models uses the real dsh web plugin when the dsh web host is running.",
             "eb-settings-subtitle",
         ),
@@ -522,7 +522,7 @@ fn model_section() -> gtk::Box {
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let use_dsh = flat_button("eb-settings-apply");
     use_dsh.add(&text("Use dsh as default", "eb-settings-apply-label"));
-    let status = text("", "eb-settings-status");
+    let status = wrap("", "eb-settings-status");
     actions.pack_start(&use_dsh, false, false, 0);
     actions.pack_start(&status, true, true, 0);
     page.pack_start(&actions, false, false, 0);
@@ -537,6 +537,62 @@ fn clear_children(container: &gtk::Box) {
     for child in container.children() {
         container.remove(&child);
     }
+}
+
+/// A label that wraps instead of widening its parent. An unwrapped sentence or
+/// path sets the window's minimum width, and a window whose minimum is wider
+/// than the screen cannot be dragged back inside.
+fn wrap(value: &str, class_name: &str) -> gtk::Label {
+    let label = text(value, class_name);
+    label.set_line_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label
+}
+
+/// Swap a mutually exclusive pair of CSS classes. `widgets::class` only ever
+/// adds one, so a button that has been active once stays active forever.
+fn exclusive_class<W: WidgetExt>(widget: &W, active: bool, on: &str, off: &str) {
+    let context = widget.style_context();
+    context.remove_class(on);
+    context.remove_class(off);
+    context.add_class(if active { on } else { off });
+}
+
+/// Every "Default route" chip in Settings, so a click on one page also updates
+/// the chips on the other.
+type RouteChips = Rc<RefCell<Vec<(gtk::Button, crate::router::DefaultRoute)>>>;
+
+fn refresh_route_chips(chips: &RouteChips) {
+    let current = crate::router::current().default;
+    for (button, route) in chips.borrow().iter() {
+        exclusive_class(button, *route == current, "eb-chip-active", "eb-chip");
+    }
+}
+
+fn route_chip(
+    route: crate::router::DefaultRoute,
+    label: &str,
+    chips: &RouteChips,
+    status: &gtk::Label,
+) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    exclusive_class(
+        &button,
+        crate::router::current().default == route,
+        "eb-chip-active",
+        "eb-chip",
+    );
+    let chips_for_click = chips.clone();
+    let status_for_click = status.clone();
+    button.connect_clicked(move |_| {
+        match crate::router::set_default(route) {
+            Ok(()) => status_for_click.set_text(""),
+            Err(error) => status_for_click.set_text(&format!("Default failed: {error}")),
+        }
+        refresh_route_chips(&chips_for_click);
+    });
+    chips.borrow_mut().push((button.clone(), route));
+    button
 }
 
 fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
@@ -624,7 +680,7 @@ fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::m
         row.pack_start(entry, true, true, 0);
         root.pack_start(&row, false, false, 0);
     }
-    let error = text("", "eb-settings-model-error");
+    let error = wrap("", "eb-settings-model-error");
     root.pack_start(&error, false, false, 0);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let cancel = flat_button("eb-settings-preview");
@@ -686,7 +742,7 @@ fn acp_page() -> gtk::Box {
     let page = vbox(8);
     page.pack_start(&text("ACP agents", "eb-settings-title-small"), false, false, 0);
     page.pack_start(
-        &text(
+        &wrap(
             "Choose the external ACP agent. The next message uses it; the current turn is not interrupted.",
             "eb-settings-description",
         ),
@@ -694,43 +750,209 @@ fn acp_page() -> gtk::Box {
         false,
         0,
     );
-    let selected = crate::agents::selected();
-    let mut group: Option<gtk::RadioButton> = None;
-    for agent in crate::agents::all() {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        class(&row, "eb-settings-row");
-        let radio = if let Some(first) = &group {
-            gtk::RadioButton::from_widget(first)
-        } else {
-            let first = gtk::RadioButton::new();
-            group = Some(first.clone());
-            first
-        };
-        radio.set_active(agent == selected);
-        row.pack_start(&radio, false, false, 0);
-        let copy = vbox(2);
-        copy.pack_start(&text(agent.label(), "eb-settings-name"), false, false, 0);
-        copy.pack_start(&text(agent.description(), "eb-settings-description"), false, false, 0);
-        copy.pack_start(&text(&agent.command(), "eb-settings-status"), false, false, 0);
-        row.pack_start(&copy, true, true, 0);
-        let state = if agent.installed() { "installed" } else { "not found" };
-        row.pack_end(&text(state, "eb-settings-status"), false, false, 0);
-        let status = text("", "eb-settings-status");
-        let status_for_toggle = status.clone();
-        let agent_for_toggle = agent;
-        radio.connect_toggled(move |radio| {
-            if !radio.is_active() {
-                return;
-            }
-            match crate::agents::save(agent_for_toggle).and_then(|_| crate::router::set_acp(agent_for_toggle)) {
-                Ok(()) => status_for_toggle.set_text("Default set"),
-                Err(error) => status_for_toggle.set_text(&format!("Save failed: {error}")),
-            }
-        });
-        row.pack_start(&status, false, false, 0);
-        page.pack_start(&row, false, false, 0);
-    }
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let rescan = flat_button("eb-settings-apply");
+    rescan.add(&text("Rescan this machine", "eb-settings-apply-label"));
+    let status = wrap("", "eb-settings-status");
+    actions.pack_start(&rescan, false, false, 0);
+    actions.pack_start(&status, true, true, 0);
+    page.pack_start(&actions, false, false, 0);
+    let list = vbox(6);
+    page.pack_start(&list, false, false, 0);
+    fill_acp_rows(&list, &status);
+    let list_for_click = list.clone();
+    let status_for_click = status.clone();
+    rescan.connect_clicked(move |_| fill_acp_rows(&list_for_click, &status_for_click));
     page
+}
+
+/// Every manifest entry in one table — routable agents and scan-only entries
+/// alike — with the facts that decide whether a row can be selected: is any
+/// part of the agent on disk, can EvoBuddy start its ACP entry point, and does
+/// the state directory that identifies it exist. Split out so the rescan button
+/// can rebuild it in place, the way `fill_model_rows` does.
+fn fill_acp_rows(list: &gtk::Box, status: &gtk::Label) {
+    clear_children(list);
+    let report = crate::agent_scan::scan();
+    let selected = crate::agents::selected();
+
+    let mut entries: Vec<&'static crate::agents::AgentEntry> = crate::agents::all().iter().collect();
+    entries.extend(crate::agents::candidates());
+    // Selectable rows first, then the ones that start but cannot be identified,
+    // then the ones that are here but cannot speak ACP, then the ones that are
+    // not here at all. Manifest order inside each group.
+    entries.sort_by_key(|entry| {
+        if entry.verified() {
+            0
+        } else if entry.installed() {
+            1
+        } else if report.candidate_present(entry) {
+            2
+        } else {
+            3
+        }
+    });
+
+    let grid = gtk::Grid::new();
+    grid.set_row_spacing(10);
+    grid.set_column_spacing(18);
+    for (column, title) in ["Agent", "Installed", "ACP support", "Select"].iter().enumerate() {
+        let head = text(title, "eb-settings-table-head");
+        if column > 0 {
+            head.set_size_request(96, -1);
+        }
+        grid.attach(&head, column as i32, 0, 1, 1);
+    }
+
+    // A radio group with no active member still paints its leader as selected,
+    // so the group always carries a hidden leader: it stands in for "the
+    // current default is not one of the selectable rows".
+    let leader = gtk::RadioButton::new();
+    leader.set_no_show_all(true);
+    leader.set_visible(false);
+    grid.attach(&leader, 3, 0, 1, 1);
+    let mut default_shown = false;
+
+    let last = entries.len().saturating_sub(1);
+    for (position, entry) in entries.into_iter().enumerate() {
+        let row = (position * 2 + 1) as i32;
+        let installed = entry.installed();
+        let verified = entry.verified();
+        let on_disk = report.candidate_present(entry);
+
+        let copy = vbox(2);
+        copy.set_hexpand(true);
+        // The wrapped labels could shrink this column to one character, which
+        // turns "opencode" into "ope-nco-de"; the window may get narrow, the
+        // agent column may not.
+        copy.set_size_request(260, -1);
+        copy.pack_start(&wrap(entry.label(), "eb-settings-name"), false, false, 0);
+        copy.pack_start(&wrap(entry.description(), "eb-settings-description"), false, false, 0);
+        copy.pack_start(&wrap(&entry.command(), "eb-settings-status"), false, false, 0);
+        let home_line = match entry.home_found().first() {
+            Some(path) => format!("home: {}", crate::agents::shorten_home(path)),
+            None if entry.home().is_empty() => {
+                "home: not declared — no $HOME check for this entry".to_string()
+            }
+            None => format!("home: none of {} exists", entry.home().join(", ")),
+        };
+        copy.pack_start(&wrap(&home_line, "eb-settings-status"), false, false, 0);
+        if installed && !entry.home_ok() {
+            copy.pack_start(
+                &wrap(
+                    "A same-named program on PATH may not be this agent. Override this entry in ~/.evobuddy/agents.d to drop the check.",
+                    "eb-settings-status",
+                ),
+                false,
+                false,
+                0,
+            );
+        }
+        if !installed {
+            if let Some(hit) = report.hit(entry.id()) {
+                copy.pack_start(
+                    &wrap(
+                        &format!(
+                            "On disk at {}, but not on PATH — put that directory on PATH or override this entry in ~/.evobuddy/agents.d.",
+                            hit.path.display()
+                        ),
+                        "eb-settings-status",
+                    ),
+                    false,
+                    false,
+                    0,
+                );
+            } else if let Some(host) = entry.requires().iter().find_map(|name| report.locate(name)) {
+                copy.pack_start(
+                    &wrap(
+                        &format!(
+                            "{} is installed at {}, but its ACP entry point ({}) is not. EvoBuddy never installs it for you.",
+                            entry.requires().join(", "),
+                            host.display(),
+                            entry.commands().join(" | ")
+                        ),
+                        "eb-settings-status",
+                    ),
+                    false,
+                    false,
+                    0,
+                );
+            }
+        }
+        if let Some(hint) = entry.hint() {
+            copy.pack_start(&wrap(hint, "eb-settings-status"), false, false, 0);
+        }
+        copy.pack_start(
+            &wrap(&format!("source: {}", entry.source_label()), "eb-settings-status"),
+            false,
+            false,
+            0,
+        );
+        grid.attach(&copy, 0, row, 1, 1);
+
+        for (column, yes) in [(1, on_disk), (2, installed)] {
+            let cell = text(if yes { "yes" } else { "no" }, "eb-settings-status");
+            cell.set_size_request(96, -1);
+            grid.attach(&cell, column, row, 1, 1);
+        }
+
+        let cell = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cell.set_size_request(96, -1);
+        if verified {
+            let radio = gtk::RadioButton::from_widget(&leader);
+            if entry.id() == selected.id() {
+                radio.set_active(true);
+                default_shown = true;
+            }
+            cell.pack_start(&radio, false, false, 0);
+            let row_status = wrap("", "eb-settings-status");
+            let status_for_toggle = row_status.clone();
+            let agent_for_toggle = entry;
+            radio.connect_toggled(move |radio| {
+                if !radio.is_active() {
+                    return;
+                }
+                match crate::agents::save(agent_for_toggle).and_then(|_| crate::router::set_acp(agent_for_toggle)) {
+                    Ok(()) => status_for_toggle.set_text("Default set"),
+                    Err(error) => status_for_toggle.set_text(&format!("Save failed: {error}")),
+                }
+            });
+            cell.pack_start(&row_status, false, false, 0);
+        } else {
+            let reason = if installed {
+                "home not found"
+            } else if on_disk {
+                "no ACP entry point"
+            } else {
+                "not installed"
+            };
+            let reason = if entry.id() == selected.id() {
+                format!("{reason} · current default")
+            } else {
+                reason.to_string()
+            };
+            cell.pack_start(&wrap(&reason, "eb-settings-status"), false, false, 0);
+        }
+        grid.attach(&cell, 3, row, 1, 1);
+
+        if position < last {
+            let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+            grid.attach(&separator, 0, row + 1, 4, 1);
+        }
+    }
+
+    if !default_shown {
+        leader.set_active(true);
+    }
+
+    // The table keeps readable column minimums, so it scrolls sideways instead
+    // of pinning the window's minimum width — the window has to stay resizable
+    // on a small screen.
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    scroller.add(&grid);
+    list.pack_start(&scroller, false, false, 0);
+    status.set_text(&report.summary());
 }
 
 fn custom_model_page() -> gtk::Box {
@@ -738,8 +960,8 @@ fn custom_model_page() -> gtk::Box {
     let config = crate::router::current().custom;
     page.pack_start(&text("Custom Model", "eb-settings-title-small"), false, false, 0);
     page.pack_start(
-        &text(
-            "An OpenAI-compatible endpoint. Requests go through curl against {base}/v1/chat/completions.",
+        &wrap(
+            "An OpenAI-compatible endpoint. The Base URL carries its own version segment (e.g. .../v1): requests go through curl against {base}/chat/completions, and Load models reads {base}/models. Save & Use tests the endpoint with the chosen model first; nothing is saved unless the test passes.",
             "eb-settings-description",
         ),
         false,
@@ -752,9 +974,15 @@ fn custom_model_page() -> gtk::Box {
     let base_url = gtk::Entry::new();
     base_url.set_text(&config.base_url);
     base_url.set_placeholder_text(Some("Base URL, e.g. https://api.example.com/v1"));
-    let model = gtk::Entry::new();
-    model.set_text(&config.model);
-    model.set_placeholder_text(Some("Model id"));
+    // A combo with an entry: pick one of the ids the endpoint lists, or type an
+    // id the endpoint does not advertise.
+    let model = gtk::ComboBoxText::with_entry();
+    let model_entry = model
+        .child()
+        .and_then(|child| child.downcast::<gtk::Entry>().ok())
+        .expect("a combo with an entry has an entry");
+    model_entry.set_text(&config.model);
+    model_entry.set_placeholder_text(Some("Model id"));
     let key = gtk::Entry::new();
     key.set_visibility(false);
     key.set_placeholder_text(Some(if config.api_key.is_empty() {
@@ -773,7 +1001,6 @@ fn custom_model_page() -> gtk::Box {
     for (label, entry) in [
         ("Name", &name),
         ("Base URL", &base_url),
-        ("Model", &model),
         ("API key", &key),
         ("Context", &context),
     ] {
@@ -784,30 +1011,152 @@ fn custom_model_page() -> gtk::Box {
         row.pack_start(entry, true, true, 0);
         page.pack_start(&row, false, false, 0);
     }
+
+    let status = wrap("", "eb-settings-status");
+    let model_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let model_label = text("Model", "eb-settings-model-label");
+    model_label.set_size_request(80, -1);
+    let load = flat_button("eb-settings-apply");
+    load.add(&text("Load models", "eb-settings-apply-label"));
+    model_row.pack_start(&model_label, false, false, 0);
+    model_row.pack_start(&model, true, true, 0);
+    model_row.pack_start(&load, false, false, 0);
+    page.pack_start(&model_row, false, false, 0);
+
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let save = flat_button("eb-settings-apply");
     save.add(&text("Save & Use", "eb-settings-apply-label"));
-    let status = text("", "eb-settings-status");
     actions.pack_start(&save, false, false, 0);
     actions.pack_start(&status, true, true, 0);
     page.pack_start(&actions, false, false, 0);
-    save.connect_clicked(move |_| {
-        let custom = crate::custom_model::CustomConfig {
-            name: name.text().to_string(),
-            base_url: base_url.text().to_string(),
-            api_key: key.text().to_string(),
-            model: model.text().to_string(),
-            context_length: context.text().trim().parse::<u64>().ok(),
-        };
-        match crate::router::set_custom(custom) {
-            Ok(()) => status.set_text("Saved. The next message uses this custom model."),
-            Err(error) => status.set_text(&format!("Save failed: {error}")),
+
+    // The key field is write-only, so a blank field means "the stored key" —
+    // the same fallback `router::set_custom` applies when it saves.
+    let effective_key = |field: &str| -> String {
+        if field.trim().is_empty() {
+            crate::router::custom_key()
+        } else {
+            field.trim().to_string()
         }
-    });
+    };
+
+    {
+        let base_url = base_url.clone();
+        let key = key.clone();
+        let model = model.clone();
+        let model_entry = model_entry.clone();
+        let status = status.clone();
+        let load_for_click = load.clone();
+        load.connect_clicked(move |_| {
+            let url = base_url.text().to_string();
+            let api_key = effective_key(&key.text());
+            let listed_from = url.trim().trim_end_matches('/').to_string();
+            load_for_click.set_sensitive(false);
+            status.set_text("Loading models…");
+            let model = model.clone();
+            let model_entry = model_entry.clone();
+            let status = status.clone();
+            let load = load_for_click.clone();
+            off_thread(
+                move || crate::custom_model::list_models(&url, &api_key),
+                move |result| {
+                    load.set_sensitive(true);
+                    match result {
+                        Ok(ids) => {
+                            model.remove_all();
+                            for id in &ids {
+                                model.append_text(id);
+                            }
+                            // Keep whatever the user typed; only fill an empty
+                            // field, so a model the endpoint does not list
+                            // survives a refresh.
+                            if model_entry.text().trim().is_empty() {
+                                model_entry.set_text(&ids[0]);
+                            }
+                            status.set_text(&format!(
+                                "Loaded {} model(s) from {listed_from}/models.",
+                                ids.len()
+                            ));
+                        }
+                        Err(error) => status.set_text(&format!("Could not list models: {error}")),
+                    }
+                },
+            );
+        });
+    }
+
+    {
+        let name = name.clone();
+        let base_url = base_url.clone();
+        let key = key.clone();
+        let model_entry = model_entry.clone();
+        let context = context.clone();
+        let status = status.clone();
+        let save_for_click = save.clone();
+        save.connect_clicked(move |_| {
+            let custom = crate::custom_model::CustomConfig {
+                name: name.text().to_string(),
+                base_url: base_url.text().to_string(),
+                api_key: key.text().to_string(),
+                model: model_entry.text().to_string(),
+                context_length: context.text().trim().parse::<u64>().ok(),
+            };
+            let api_key = effective_key(&custom.api_key);
+            let tested = custom.clone();
+            save_for_click.set_sensitive(false);
+            status.set_text(&format!("Testing {}…", custom.model.trim()));
+            let status = status.clone();
+            let save = save_for_click.clone();
+            off_thread(
+                move || crate::custom_model::test_connection(&tested, &api_key),
+                move |result| {
+                    save.set_sensitive(true);
+                    match result {
+                        // Only a passing test may reach the router: a config
+                        // that cannot answer would silently break every later
+                        // message.
+                        Ok(()) => match crate::router::set_custom(custom) {
+                            Ok(()) => {
+                                status.set_text("Test passed. Saved. The next message uses this custom model.")
+                            }
+                            Err(error) => status.set_text(&format!("Test passed, but save failed: {error}")),
+                        },
+                        Err(error) => status.set_text(&format!("Test failed: {error} — not saved.")),
+                    }
+                },
+            );
+        });
+    }
+
     page
 }
 
-fn models_page() -> gtk::Box {
+/// Run a blocking call off the GTK thread and deliver its result on the main
+/// loop, so the window keeps painting while curl talks to the endpoint.
+fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    let mut done = Some(done);
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        match receiver.try_recv() {
+            Ok(value) => {
+                if let Some(done) = done.take() {
+                    done(value);
+                }
+                gtk::glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+        }
+    });
+}
+
+fn models_page(chips: RouteChips) -> gtk::Box {
     let page = vbox(8);
     let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -819,38 +1168,25 @@ fn models_page() -> gtk::Box {
     class(&default_group, "eb-settings-group");
     default_group.pack_start(&text("Default route", "eb-settings-title-small"), false, false, 0);
     default_group.pack_start(
-        &text(
-            "Choose which answer source new messages use. dsh and custom model are independent of the ACP agent below.",
+        &wrap(
+            "Choose which model source new messages use. The ACP agent is chosen on the Agent presets page.",
             "eb-settings-description",
         ),
         false,
         false,
         0,
     );
-    let current_label = text(&format!("Current: {}", crate::router::label()), "eb-settings-default-value");
-    default_group.pack_start(&current_label, false, false, 0);
+    let status = wrap("", "eb-settings-status");
     let route_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     for (route, label) in [
-        (crate::router::DefaultRoute::Acp, "ACP agent"),
         (crate::router::DefaultRoute::Dsh, "dsh"),
         (crate::router::DefaultRoute::Custom, "Custom Model"),
     ] {
-        let button = gtk::Button::with_label(label);
-        let active = crate::router::current().default == route;
-        class(&button, if active { "eb-chip-active" } else { "eb-chip" });
-        let current_label = current_label.clone();
-        button.connect_clicked(move |_| match crate::router::set_default(route) {
-            Ok(()) => current_label.set_text(&format!("Current: {}", crate::router::label())),
-            Err(error) => current_label.set_text(&format!("Default failed: {error}")),
-        });
-        route_row.pack_start(&button, false, false, 0);
+        route_row.pack_start(&route_chip(route, label, &chips, &status), false, false, 0);
     }
     default_group.pack_start(&route_row, false, false, 0);
+    default_group.pack_start(&status, false, false, 0);
     body.pack_start(&default_group, false, false, 0);
-
-    let acp = acp_page();
-    class(&acp, "eb-settings-group");
-    body.pack_start(&acp, false, false, 0);
 
     let dsh = model_section();
     class(&dsh, "eb-settings-group");
@@ -862,8 +1198,58 @@ fn models_page() -> gtk::Box {
 
     scroller.add(&body);
     page.pack_start(&scroller, true, true, 0);
+    page
+}
 
-    // Keep the default label fresh even when a provider/ACP row changes it.
+/// Agent presets: whether new messages go to an ACP agent, and which one.
+fn presets_page(chips: RouteChips) -> gtk::Box {
+    let page = vbox(8);
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    let body = vbox(14);
+    class(&body, "eb-settings-groups");
+
+    let default_group = vbox(6);
+    class(&default_group, "eb-settings-group");
+    default_group.pack_start(&text("Default route", "eb-settings-title-small"), false, false, 0);
+    default_group.pack_start(
+        &wrap(
+            "Send new messages to the ACP agent below. dsh and Custom Model are chosen on the Models page.",
+            "eb-settings-description",
+        ),
+        false,
+        false,
+        0,
+    );
+    let current_label = wrap(&format!("Current: {}", crate::router::label()), "eb-settings-default-value");
+    default_group.pack_start(&current_label, false, false, 0);
+    let status = wrap("", "eb-settings-status");
+    let route_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let route = crate::router::DefaultRoute::Acp;
+    route_row.pack_start(&route_chip(route, route.label(), &chips, &status), false, false, 0);
+    default_group.pack_start(&route_row, false, false, 0);
+    default_group.pack_start(&status, false, false, 0);
+    body.pack_start(&default_group, false, false, 0);
+
+    let acp = acp_page();
+    class(&acp, "eb-settings-group");
+    body.pack_start(&acp, false, false, 0);
+
+    let experts = vbox(6);
+    class(&experts, "eb-settings-group");
+    experts.pack_start(&text("Experts & skills", "eb-settings-title-small"), false, false, 0);
+    let note = wrap(
+        "Experts and skills live in the main window under Experts · Skills · Connectors. Active expert and enabled skills are applied to the next prompt.",
+        "eb-settings-description",
+    );
+    experts.pack_start(&note, false, false, 0);
+    body.pack_start(&experts, false, false, 0);
+
+    scroller.add(&body);
+    page.pack_start(&scroller, true, true, 0);
+
+    // Keep the default label fresh even when an ACP row changes it.
     let current_label_for_timer = current_label.clone();
     gtk::glib::timeout_add_seconds_local(1, move || {
         current_label_for_timer.set_text(&format!("Current: {}", crate::router::label()));
@@ -995,12 +1381,10 @@ fn general_page() -> gtk::Box {
 
     let title = text("Default workspace storage path", "eb-settings-name");
     card.pack_start(&title, false, false, 0);
-    let description = gtk::Label::new(Some(
+    let description = wrap(
         "New tasks and workspaces will be stored under this path by default; changes do not affect existing data.",
-    ));
-    description.set_line_wrap(true);
-    description.set_xalign(0.0);
-    class(&description, "eb-settings-description");
+        "eb-settings-description",
+    );
     card.pack_start(&description, false, false, 0);
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1043,10 +1427,7 @@ fn general_page() -> gtk::Box {
 
 fn simple_page(_title: &str, body: &str) -> gtk::Box {
     let page = vbox(8);
-    let label = text(body, "eb-settings-description");
-    label.set_line_wrap(true);
-    label.set_xalign(0.0);
-    page.pack_start(&label, false, false, 0);
+    page.pack_start(&wrap(body, "eb-settings-description"), false, false, 0);
     page
 }
 
@@ -1055,7 +1436,15 @@ fn simple_page(_title: &str, body: &str) -> gtk::Box {
 pub fn open() {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Settings");
-    window.set_default_size(1040, 760);
+    // Never open larger than the screen it lands on: a window wider than the
+    // display cannot be dragged back inside.
+    let (mut width, mut height) = (1040, 760);
+    if let Some(monitor) = gtk::gdk::Display::default().and_then(|display| display.primary_monitor()) {
+        let geometry = monitor.geometry();
+        width = width.min(geometry.width() - 40).max(560);
+        height = height.min(geometry.height() - 80).max(420);
+    }
+    window.set_default_size(width, height);
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     class(&root, "eb-settings");
     window.add(&root);
@@ -1086,16 +1475,11 @@ pub fn open() {
     stack.set_vexpand(true);
 
     let controller = Controller::new();
+    let route_chips: RouteChips = Rc::new(RefCell::new(Vec::new()));
     stack.add_named(&general_page(), "general");
-    stack.add_named(&models_page(), "models");
+    stack.add_named(&models_page(route_chips.clone()), "models");
     stack.add_named(&plugins_page(controller.clone()), "plugins");
-    stack.add_named(
-        &simple_page(
-            "Agent presets",
-            "Experts and skills live in the main window under Experts · Skills · Connectors. Active expert and enabled skills are applied to the next prompt.",
-        ),
-        "presets",
-    );
+    stack.add_named(&presets_page(route_chips.clone()), "presets");
     stack.add_named(
         &simple_page("About", concat!("EvoBuddy ", env!("CARGO_PKG_VERSION"), " — WorkBuddy-style GTK client.")),
         "about",
@@ -1106,15 +1490,15 @@ pub fn open() {
 
     let entries = [
         ("general", "General", "Settings", "Overview"),
-        ("models", "Models", "Models", "ACP agents or custom dsh providers"),
+        ("models", "Models", "Models", "dsh providers and custom models"),
         ("plugins", "Built-in plugins", "Built-in plugins", "Runtime dsh host plugins"),
-        ("presets", "Agent presets", "Agent presets", "Experts and skills"),
+        ("presets", "Agent presets", "Agent presets", "ACP agents, experts and skills"),
         ("about", "About", "About", "Application information"),
     ];
     let nav_buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::new(RefCell::new(Vec::new()));
-    for (index, (page, label, title, subtitle)) in entries.iter().enumerate() {
+    for (page, label, title, subtitle) in entries.iter() {
         let button = gtk::Button::with_label(label);
-        class(&button, if index == 0 { "eb-settings-nav-active" } else { "eb-settings-nav" });
+        class(&button, "eb-settings-nav");
         let stack = stack.clone();
         let page = page.to_string();
         let title = title.to_string();
@@ -1122,18 +1506,15 @@ pub fn open() {
         let title_label = page_title.clone();
         let subtitle_label = page_subtitle.clone();
         let buttons = nav_buttons.clone();
+        let clicked = button.clone();
         button.connect_clicked(move |_| {
             stack.set_visible_child_name(&page);
             title_label.set_text(&title);
             subtitle_label.set_text(&subtitle);
-            for button in buttons.borrow().iter() {
-                class(button, "eb-settings-nav");
+            for other in buttons.borrow().iter() {
+                exclusive_class(other, false, "eb-settings-nav-active", "eb-settings-nav");
             }
-            for button in buttons.borrow().iter() {
-                if button.label().as_deref() == Some(&title) {
-                    class(button, "eb-settings-nav-active");
-                }
-            }
+            exclusive_class(&clicked, true, "eb-settings-nav-active", "eb-settings-nav");
         });
         sidebar.pack_start(&button, false, false, 0);
         nav_buttons.borrow_mut().push(button);
@@ -1159,6 +1540,19 @@ pub fn open() {
     }
     let _ = alive;
     window.show_all();
+    // Harness only: open a page by its sidebar label, so a screenshot can show
+    // something other than the default page. The click has to happen after
+    // show_all — the stack ignores a visible child set before the window is up.
+    if let Ok(page) = std::env::var("EB_SETTINGS_PAGE") {
+        if let Some(button) = nav_buttons
+            .borrow()
+            .iter()
+            .find(|button| button.label().as_deref() == Some(page.as_str()))
+            .cloned()
+        {
+            button.clicked();
+        }
+    }
     if let Ok(path) = std::env::var("EB_SETTINGS_SHOT") {
         let window = window.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
