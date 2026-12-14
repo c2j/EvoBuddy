@@ -14,10 +14,12 @@
 `mount_plugin()` 新建的那棵子树从没被显示过（窗口的 `show_all()` 早跑完了，后加的子树不继承可见性），
 于是第 9 步日志照样 `route=workbench:hello-workbench … helper_children=1`、照样 `assertions passed (9 steps)`，
 根窗口里整块正文全白：同一份参考插件，帧尺寸从 `2213b86` 的 59973 B 掉到 28644 B。
-**本 kit 的宿主 `14827973dd98…`（head `0c6332f`）正落在这个窗口里**，拿它上真机一定会看到空白正文。
+**那段窗口里的任何一个 head 上了真机都会看到空白正文**，`0c6332f` 那份 kit 就是（宿主 `14827973dd98…`）。
 `22f8582` 修好了：挂载时对新面板 `show_all()`，并把两处本来该隐藏的状态放回去；自测同时多出一列 `pane_shown=`
-（挂载腿第 3 步、流程腿第 9 步都断言它），别再拿"路由对了"当"画出来了"。定位过程与像素对照见
-`evidence-s24/PROVENANCE.md`。
+（挂载腿第 3 步、流程腿第 9 步都断言它），别再拿"路由对了"当"画出来了"。
+本 kit 的 head 是 `__HEAD__`——`22f8582` 及之后都在窗口外。拿到包先这样自证：
+`sha256sum app/bin/evobuddy`，再跑挂载腿，日志里必须出现 `pane_shown=true`，缺这一列就说明宿主比 `22f8582` 旧。
+定位过程与像素对照见 `evidence-s24/PROVENANCE.md`。
 
 **这一版内置了麒麟真机的合成开关**：helper 在 GTK 启动前非覆盖式设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
 第一轮真机反馈是"只有标题、正文空白"，stderr `[evobuddy] preview web process crashed`——那台机器的 WebKitGTK 2.38.6
