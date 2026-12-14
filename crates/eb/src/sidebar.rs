@@ -9,7 +9,9 @@
 //! needs: the content box to refill, and the nav buttons whose active class it
 //! repaints.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use gtk::prelude::*;
 
@@ -70,12 +72,15 @@ pub struct Sidebar {
     /// The scroll region the shell repopulates on every refresh.
     pub content: gtk::Box,
     pub footer: gtk::Box,
-    pub nav: Vec<gtk::Button>,
+    pub nav: RefCell<Vec<gtk::Button>>,
+    /// The box `nav` rows are packed into, kept so a plugin discovered at
+    /// runtime can gain a row without a restart (spec §2.7).
+    pub nav_list: gtk::Box,
     /// Which nav rows belong to an out-of-process plugin, as `(row index, plugin
     /// id)`. The shell hides a row whose plugin is switched off or unloaded, so
     /// enabling and disabling need no restart (spec §2.7). The index stays
     /// stable, which is what keeps the route table in step with the rows.
-    pub plugin_rows: Vec<(usize, String)>,
+    pub plugin_rows: RefCell<Vec<(usize, String)>>,
 }
 
 /// One row of the task list, flattened from application state.
@@ -124,7 +129,7 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
     let topbar = topbar(&collapse, &filter, &search_button, contribs);
     root.pack_start(&topbar, false, false, 0);
 
-    let (header, nav) = header(wiring, contribs);
+    let (header, nav_list, nav) = header(wiring, contribs);
     root.pack_start(&header, false, false, 0);
 
     let content = vbox(0);
@@ -144,8 +149,9 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
         header,
         content,
         footer,
-        nav,
-        plugin_rows: plugin_rows(contribs),
+        nav_list,
+        nav: RefCell::new(nav),
+        plugin_rows: RefCell::new(plugin_rows(contribs)),
     }
 }
 
@@ -176,8 +182,8 @@ fn plugin_rows(contribs: &Contribs) -> Vec<(usize, String)> {
 /// Hiding rather than removing keeps every row's index, which is how the shell
 /// maps a click to a route.
 pub fn sync_plugin_rows(sidebar: &Sidebar) {
-    for (index, id) in &sidebar.plugin_rows {
-        let Some(button) = sidebar.nav.get(*index) else {
+    for (index, id) in sidebar.plugin_rows.borrow().iter() {
+        let Some(button) = sidebar.nav.borrow().get(*index).cloned() else {
             continue;
         };
         let visible = eb_plugin_ext_loader::is_enabled(id);
@@ -317,24 +323,101 @@ fn build_filter_menu(button: &gtk::Button, wiring: &Wiring) {
 }
 
 /// The header is just the nav list now: the brand lives on the topbar row.
-fn header(wiring: &Wiring, contribs: &Contribs) -> (gtk::Box, Vec<gtk::Button>) {
+/// The inner list box is returned too: a plugin mounted at runtime appends its
+/// row there, and the row's index is the nav index the shell dispatches on.
+fn header(wiring: &Wiring, contribs: &Contribs) -> (gtk::Box, gtk::Box, Vec<gtk::Button>) {
     let header = vbox(2);
     class(&header, "eb-sidebar-header");
 
     let nav = vbox(2);
     let mut buttons = Vec::new();
     for (index, row) in contribs.nav.iter().enumerate() {
-        let button = nav_row(row.glyph, row.label, row.badge);
-        button.connect_clicked({
-            let nav = wiring.nav.clone();
-            move |_| nav(index)
-        });
-        nav.pack_start(&button, false, false, 0);
-        buttons.push(button);
+        buttons.push(append_nav_row(&nav, row.glyph, row.label, row.badge, index, &wiring.nav));
     }
     header.pack_start(&nav, false, false, 0);
 
-    (header, buttons)
+    (header, nav, buttons)
+}
+
+/// Build a nav row, wire its click, and pack it at the end of `list`. Rows are
+/// only ever appended, so the index a closure captures stays true for the
+/// session — which is what lets a mid-run mount reuse the click path a built-in
+/// row takes.
+pub fn append_nav_row(
+    list: &gtk::Box,
+    glyph: &str,
+    label: &str,
+    badge: &str,
+    index: usize,
+    nav: &Rc<dyn Fn(usize)>,
+) -> gtk::Button {
+    let button = nav_row(glyph, label, badge);
+    button.connect_clicked({
+        let nav = nav.clone();
+        move |_| nav(index)
+    });
+    list.pack_start(&button, false, false, 0);
+    // A row packed after the window was shown never sees an ancestor
+    // `show_all`, so this one shows itself; a startup row is already visible.
+    button.show_all();
+    button
+}
+
+/// Give a plugin discovered while the host runs its own sidebar row, and record
+/// it as a plugin row so the switch follows the same hide/show rule as the
+/// plugins present at startup. Returns the row's nav index. Re-mounting an id
+/// that already has a row returns the original index, so the row keeps its
+/// place in the list.
+pub fn mount_plugin_row(
+    sidebar: &Sidebar,
+    id: &str,
+    glyph: &str,
+    label: &str,
+    badge: &str,
+    nav: &Rc<dyn Fn(usize)>,
+) -> usize {
+    let mut buttons = sidebar.nav.borrow_mut();
+    if let Some(existing) = sidebar
+        .plugin_rows
+        .borrow()
+        .iter()
+        .find(|(_, known)| known == id)
+        .map(|(index, _)| *index)
+    {
+        if let Some(button) = buttons.get(existing) {
+            button.set_no_show_all(false);
+            button.set_visible(true);
+            return existing;
+        }
+    }
+    let index = buttons.len();
+    buttons.push(append_nav_row(
+        &sidebar.nav_list, glyph, label, badge, index, nav,
+    ));
+    drop(buttons);
+    sidebar
+        .plugin_rows
+        .borrow_mut()
+        .push((index, id.to_string()));
+    index
+}
+
+/// Retire a plugin's sidebar row for as long as its surface is unmounted. The
+/// row and its index survive, so switching the plugin back on puts it where it
+/// was.
+pub fn unmount_plugin_row(sidebar: &Sidebar, id: &str) {
+    let row = sidebar
+        .plugin_rows
+        .borrow()
+        .iter()
+        .find(|(_, known)| known == id)
+        .map(|(index, _)| *index);
+    if let Some(index) = row {
+        if let Some(button) = sidebar.nav.borrow().get(index) {
+            button.set_no_show_all(true);
+            button.set_visible(false);
+        }
+    }
 }
 
 /// Measured: 255x32, radius 8px, `padding: 0 12px`, 8px icon/label gap. The

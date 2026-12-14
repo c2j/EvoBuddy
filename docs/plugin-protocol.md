@@ -68,6 +68,8 @@ NDJSON 流：**一行一帧，UTF-8，单帧上限 8 MiB**（`MAX_FRAME`；换�
 子进程的**工作目录是插件根**（`SidecarSpec.cwd` 由 loader 传入，与 `backend.command` 的
 相对语义一致），环境变量继承宿主（`env` 目前为空）。后端因此可以用相对路径定位自身资源；
 需要写入的数据请放 `system.init` 的 `data_dir`，不要写插件根（升级会被覆盖）。
+**唯一已知的例外**是 Step 2.4 的 EvoQA 试点把导出批次写进 `workbench.web_dir/exports/`，
+为的是让页面用既有的 token 静态路由直接下载；代价写在 §3.5，不要照抄成通用做法。
 
 请求 id 由宿主自增、**多路复用**：并发 RPC 各持独立 id 与等待者，慢请求不会阻塞其他请求；
 写端由**专职写线程**（`evobuddy-plugin-write-<id>`）串行化，调用方只把帧放进一个
@@ -103,6 +105,14 @@ Windows 用 Job Object，宿主退出时整组回收。
 调用 `warm()` 异步拉起并握手；即便没有 warm，第一次 `rpc.invoke` 也会 `ensure_started()`
 兜底自启。`Ready` 与 `Degraded` 都可正常调用，只是能力集不同（§2.6）。进程退出后相位转
 `Dead`，后续 invoke 立即失败。宿主退出时对所有运行时 `shutdown_all()`。
+
+“进程退出”有两条独立的检测路径。**快路径**是 `read_loop` 读到 stdout EOF；**慢路径**是每个在册插件
+一条 500 ms 的存活轮询，它问的是进程而不是管道（`ProcessSupervisor::poll_managed`，§5）。后者专为
+「后端 fork 出一个继承了自己 stdout 的子进程，随后自身退出」这种 EOF 永不到达的情形：在此之前，
+宿主会一直把 `Ready` 挂在一个死进程上，每次调用都要等满 60 s RPC 超时，插件页的徽标仍写着「就绪」
+（正确读数是 `Dead` → 「已退出」，§2.7 的徽标表）。轮询到退出时 supervisor 顺手 `waitpid` 回收并把
+条目从在册表里摘掉，因此自杀的后端既不留僵尸，也不再算在册进程；宿主答不上来（`None`，契约的默认
+实现）时轮询者**不**据此判定死亡，而是结束这条轮询线程。
 
 ### 2.4 错误码
 
@@ -194,12 +204,16 @@ Windows 用 Job Object，宿主退出时整组回收。
 
 * 启停与卸载对**已在侧边栏出现的插件**是完全动态的（隐藏/恢复行、断进程、拒调用），
   不需要重启宿主。
-* 反过来，一个在**启动时就处于禁用**的插件没有侧边栏行可隐藏：中途启用它只能恢复
-  后端与页面，入口要等下次启动才出现（同一处边界，原因见下条）。
-* 重新扫描新装的插件会立刻拿到运行时注册（后端可被 `invoke`、页面可被服务），但它的
-  **侧边栏入口与 workbench 面板要等下次启动**：面板集合在 `Views` 建好之后不可增删
-  （`workbenches` 是普通 `HashMap`，导航闭包按启动时的 index→route 表工作）。把面板
-  改成可增删需要 `RefCell` 化 `Views` 的三处集合与导航索引表，属于 Step 2 的 UI 改造。
+* ~~反过来，一个在**启动时就处于禁用**的插件没有侧边栏行可隐藏~~ —— Step 2 起这条不再成立：
+  拨到开的那一刻 `reconcile_plugins` 会给它补上行与面板，见下。
+* ~~重新扫描新装的插件……**侧边栏入口与 workbench 面板要等下次启动**~~ —— Step 2 起
+  一次重新扫描就到位。面板集合现在是运行时可读的表：`Views` 的 `workbenches` /
+  `workbench_specs` / `reveals` 改成 `RefCell`，导航的 index→route 快照改成同一张
+  `nav_slots` 表，`refresh` 在读取任何状态之前先按 loader 的实时注册对齐一次
+  （`mount_plugin` / `unmount_plugin`）。行的**索引只增不移**：卸载只是把行藏起来（沿用
+  §2.7 的隐藏策略），别的行因此照样落到原来的页面；重新挂载回到它原来那一格——
+  `EB_PLUGIN_MOUNT` 的 `5-rescan-back` 断言的就是这个索引不变。
+* 没有面板时 `Route::Workbench(id)` 退化到欢迎页（既有行为），所以下面这条不变。
 * 禁用或卸载之后，插件页面的 `/action` 一起 404：`action_response` 与页面同源地问一次
   `resolve_web_root()`，入口没了就没有对宿主说话的资格，不存在“看不见的插件仍在
   往对话里塞草稿”。
@@ -208,6 +222,10 @@ Windows 用 Job Object，宿主退出时整组回收。
 
 ```bash
 EVOBUDDY_PLUGIN_DIRS=<插件根> EB_PLUGIN_FLOW=<截图目录> cargo run
+# Step 2 新增：宿主已经在跑、插件此刻还不存在，腿自己把它装进去
+EB_PLUGIN_MOUNT=<插件目录> EB_PLUGIN_SHOTS=<截图目录> cargo run
+# debug 构建想把安装位置挪出 ~/.evobuddy/plugins 时，两个变量得指同一处：
+EB_PLUGIN_TARGET=<临时根> EVOBUDDY_PLUGIN_DIRS=<临时根> EB_PLUGIN_MOUNT=<插件目录> cargo run
 ```
 
 它依次打开「插件」页、拉起后端、关掉开关、重新扫描、打开开关、再拉起、卸载、再扫描，
@@ -221,14 +239,68 @@ loader 自己的记账为准。第九步额外打印 `host_expected=`（Linux �
 **别用这些 PNG 判断页面有没有渲染**：它们是宿主侧的 GTK 快照，拍不到外来的 XEmbed 子窗口；
 要像素证据得抓 X11 根窗口（`import -window root`）。
 
+挂载腿的每一步打印 `row=`（侧栏行的索引）、`visible=`、`surface=`（面板是否已注册）、
+`pane_shown=`、`stack=`（当前可见的 stack 子页）、`on_disk=`，外加两个**分开数**的子进程计数：
+`helper_children=` 只数 `eb-preview-helper`（Linux 的 XEmbed 页面宿主，macOS 走进程内
+WKWebView 所以恒为 0），`backend_children=` 只数插件自己的 stdio 后端，并把它读到的命令行原样
+打在 `backend_cmds=` 里。后端不是靠二进制名认的——名字来自各插件 `plugin.json` 的
+`backend.command`，写死成示例插件的名字会对任何别的插件恒报 0，而那和“后端没起来”长得一模一样。
+规则用的是 loader 自己的保证：`backend.command` 一定规范化在该插件的安装根之内，所以
+「argv[0] 落在某个已登记插件根目录下」才是诚实的判据（`ps` 因此带 `-ww`，否则长路径会被截断）。
+把 helper 与 backend 混成一个计数会在麒麟上读出“两个 helper”的假象——多的那个其实是后端。
+`pane_shown=` 是宿主自己就能报的第三态（`Views::surface_shown()` 读 `pane.surface.is_visible()`，
+即“自身和所有祖先都可见”）：**挂上面板、页面装上了，都还不等于面板画出来了**。窗口的
+`show_all()` 跑在挂载之前，之后新建的子树不继承任何可见性，于是 `stack=workbench:…`、
+`helper_children=1`、`page=200/…` 能同时成立而画面整块全白——`3-workbench` 与流程腿第 9 步
+现在都断言 `pane_shown=`，`EB_ASSERT=1` 下不成立即退出 1。
+`3-workbench` 还打印 `page={status}/{字节数}`：宿主自己按工作台 URL 向本机插件服务发一次 GET
+（`fetch_workbench_page`，字节数是含响应头的整条响应）。**面板挂上不等于页面装上了**——URL 里的
+token 是按插件 id 派生的（§3），派生错了页面就是 404，而 `surface=`/`stack=` 与 GTK 快照都看不出来，
+所以这条断言只在这里成立：非 200 或响应体里没有 `<html` 即 `EB_ASSERT` 退出 1。
+
+挂载腿现在是**九步**：`3-workbench` 之后插入 `4-drawer-on` 与 `5-drawer-off`，走
+`Views::set_chat_drawer()`——即面板上那颗聊天抽屉切换钮改的同一份状态（原本是 Chat 文本钮，
+现为 ◫ 图标钮，样式沿用 `eb-icon` 幽灵态；合成点击不可靠，要证的
+是点完之后的布局），然后才卸载、再扫描、清理。每一步多打印四列**分配到的像素**而不是请求值：
+`pane_w=`、`surface_w=`、`drawer_w=`、`drawer_shown=`。它们不是装饰：GTK3 的
+`set_size_request` 只是下限、没有 max-width，而抽屉里装的是整个会话视图，它会按自己的自然宽度
+把插槽撑开、把插件挤成一条，同时 `stack=`、`surface=`、`pane_shown=` 和两个进程计数全都绿。
+`4-drawer-on` 因此断言 `drawer_w>0` 且 `surface_w>=drawer_w`；`5-drawer-off` 断言的是
+`drawer_shown=false`——藏起来的控件仍保留上一次的分配，`drawer_w=` 会停在一个旧值上，拿它判
+“抽屉关了”是假的。
+
+**抽屉宽度的规则**（Step 2 修）：`chat_drawer_width(pane) = min(CHAT_DRAWER_WIDTH_MAX,
+pane/2 - SASH)`，抽屉最多拿面板的一半。这两个常量不是一条区间：`CHAT_DRAWER_WIDTH_MAX` 是挂载时
+的上限，`CHAT_DRAWER_REST_WIDTH`（420）只是抽屉空着时的请求值——窄面板下挂载宽度会低于它，
+`chat_drawer_never_takes_more_than_half_the_pane` 里钉住了这一点，免得日后再把它当最小宽度改名回去。
+会话视图进抽屉时 `Composer::set_compact(true)` 把三个
+pill 标签省略号化（用 `max_width_chars`，**不是** `width_chars`——后者把最小宽度一起抬上去，
+抽屉反而更宽），并让 AI 提示换行。1440 窗口实测：修前 `drawer_w=1005 surface_w=154` 且腿退出 1，
+修后 `drawer_w=560 surface_w=599` 且 `plugin: assertions passed (9 steps)`。
+`eb-workbench-chat` / `eb-workbench-title` 此前在仓库里**没有任何 CSS 规则**，继承主题默认按钮，
+所以那颗 Chat 比插件自己的标题还显眼；现在按 `button.eb-icon` 的 ghost 样式收紧成 12px 药丸，
+抽屉打开时再叠一个 `eb-workbench-chat-on`（状态类由 `refresh` 依据 `drawer_owner` 上，而不是
+依据点击——草稿也能自己把抽屉拉开）。
+
+**启动路径的同类坑**（`6bf06c8` 之后一次真机点击才暴露）：`window.show_all()` 在面板构建
+**之后**跑，会把启动期就登记的插件面板的空抽屉重新显示出来（`show_all` 强制显示一切，除非
+`no_show_all`），于是首次点开插件时右侧是一条 ~420px 的死空白、表面只有一半；挂载腿测不到它，
+因为腿走的是运行时安装路径，`mount_plugin` 在 `show_all` 后显式把抽屉藏了回去。修法：抽屉在
+构建时 `hide_from_show_all`（即 `no_show_all`），`refresh` 再按 `drawer_owner` 重申一次
+可见性——只有 owner 的抽屉可见，且永远不显示一条空抽屉。
+
 
 ---
 
 ## 3. 页面协议：capability URL + HTTP + SSE
 
 工作台 WebView 加载 `http://127.0.0.1:{port}/t/{token}/plugins/{id}/{entry_html}`，
-`token` 为每次启动随机生成的 32 位十六进制（16 字节），按常量时间比较。**token 在路径前缀里**，
+`token` 为**每插件一个**的 32 位十六进制（16 字节）：服务启动时随机取一个 16 字节
+`server_secret`，某插件的 token = `SHA-256(server_secret ‖ plugin_id)` 的前 16 字节（`derive_token`），
+按常量时间比较。**token 在路径前缀里**，
 因此 Vite 多文件产物的 `./assets/*` 子资源天然带鉴权（清单侧要求 `base: "./"`）。
+身份编码在 token 里意味着校验必须**先解析路径中的 `{id}` 再比对 token**：拿 A 的 token 把路径改成
+`/plugins/B/…` 与改成一个乱码 token 得到同一个 404，因此探测既越不过去，也枚举不出装了哪些插件。
 
 ### 3.1 路由
 
@@ -247,7 +319,8 @@ canonicalize 发现逃出 `web_dir`）、`404 not found`、`405 method not allow
 `missing cmd`、`500 read failed`、`503 too many connections`（带 `Retry-After: 1`）。所有响应带
 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。token 段先按**字节**校验
 （须为 32 个 ASCII 十六进制字符），随后才做常量时间比较——非 ASCII 的路径段是 404，不会在任何
-鉴权之前解析失败。
+鉴权之前解析失败。插件 id 段同理：字符集不合法（§1 的 manifest 规则）与 token 不匹配都是 404，
+`PluginServer::token_for` 对不合法的 id 直接返回 `None`，所以调用方构造不出服务端不认的 URL。
 
 静态路径先百分号解码，含 `..`、以 `/` 开头或含 `\` 一律 403；命中文件后仍要 canonicalize
 校验，逃逸同样返回 403。目录形式（含裸 entry URL 与结尾 `/`）先尝试该目录下的 `index.html`：
@@ -267,7 +340,8 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 宿主对任何 `text/html` 的 200 响应注入
 `<script src="/t/{token}/plugins/{id}/__eb_bridge.js"></script>`：插在 `<head>` 开标签之后
 （无 `<head>` 时退到 `<html>` 之后，再无则置于最前），且**文档已引用 `__eb_bridge.js` 时不重复注入**。
-脚本/样式响应保持字节级原样。
+注入用的 token 就是该 `{id}` 自己的 token（`route()` 现场派生，不共享），否则页面加载后立刻发现
+桥接子资源是自己的 404。脚本/样式响应保持字节级原样。
 
 | 方法 | 语义 |
 | :-- | :-- |
@@ -293,6 +367,25 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 | 反方向 | 对话回答里的 `eb-action:` URI 由 shell 交给同一个 `route_eb_action_uri`，因此"聊天 → 工作台"与"工作台 → 工作台"共用一条路径 |
 | 草稿队列 | `draft_chat_prompt` 入 `PENDING_DRAFTS`，主线程排空后拼接填入对话输入框——**只预填、不发送**，同时请求刷新以展开抽屉；`DRAFTS_PENDING` 这个独立信号保证"该不该展开抽屉"的判断不会被排空动作先一步吃掉 |
 
+### 3.5 导出落点：`web_dir/exports` 这条试点约定（Step 2.4）
+
+协议里**没有**"页面下载插件产出的文件"这条通道：静态服务只解析 `workbench.web_dir`（§3.1），
+`data_dir` 与 `spool_dir` 都没有任何 HTTP 路由；file-ref（§2.5）也只是 RPC 帧里的引用，换不成字节。
+EvoQA 试点要在页面里点一下就拿到一份标准 Git/Gerrit 仓库结构的导出，而 Step 2.4 明确不改宿主，
+于是约定：**后端把批次写进 `<插件根>/web-dist/exports/export-<ts>-<asset>/`，RPC 结果里返回相对 URL，
+页面按相对路径下载**——用的就是 §3.1 那条带 token 的静态路由。
+
+这是取舍，不是推荐做法，三条代价都得知道：
+
+| 代价 | 说明 |
+| :-- | :-- |
+| 违反 §2 的写入纪律 | 导出写在插件根里，插件升级/重装会覆盖它，历史批次不保证还在。真正该放的地方是 `data_dir`。 |
+| 扩大读取面 | `web_dir` 整棵子树（含点文件）对**任何持有该插件 token 的页面**可读（§4）。导出内容因此从"本机用户的数据文件"变成"该插件页面可枚举的资源"。目录列表没有开，但文件名带时间戳，而同一次 RPC 结果里就有这些名字。 |
+| 打包纪律 | 安装包里的 `web-dist/exports` 必须是空的，否则上一轮的批次会跟着版本走。试点的 `plugin/build.sh bundle()` 显式清空该目录。 |
+
+协议层的正解（留给后续里程碑）：给 `data_dir` 加一条宿主签发、一次性、绑定单个文件的下载路由，
+或把 §2.5 的 file-ref 扩展成可直接换字节的 HTTP 引用；两条都要保持"路由只认本插件的数据目录"。
+
 ---
 
 ## 4. 安全模型
@@ -306,19 +399,24 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 * `host.action` 的能力面刻意收窄为 §2.6 的两个 type（预填草稿、跳转工作台），不允许插件静默
   触发高权限本地工具；跳转目标还要经 shell 的 workbench 注册表校验（§3.4）。
 * 开发挂载 `EVOBUDDY_PLUGIN_DIRS` 仅 debug 构建读取。
+* **已知回归（Step 2.4 试点，非放宽）**：EvoQA 试点把导出批次写进 `web_dir/exports` 而不是
+  `data_dir`，于是这些文件落在上一条里"整棵 web 根对该插件 token 可读"的范围内，并且会随升级被覆盖。
+  宿主侧没有为它放宽任何检查——让步发生在插件自己的落盘位置，代价清单见 §3.5。
 * 已知边界：macOS 没有 `PR_SET_PDEATHSIG`，宿主被 `SIGKILL` 时无法级联回收；正常退出、
   SIGTERM、Ctrl+C 都经 `killpg` 回收。
-* **已知边界：token 认证的是服务器，不是插件。** 所有插件页面共享同一个
-  `http://127.0.0.1:{port}` origin，插件身份取自 URL 路径里的 `{id}`，因此**已安装的插件 A 的页面
-  可以访问插件 B 的静态文件、以 B 的 id 调 `POST rpc`、订阅 B 的事件总线、并以 B 的名义发
-  `POST action`**——Origin/`Sec-Fetch-Site` 检查在这里帮不上忙，因为 A 访问 B 本来就是同源。
-  Step 1 刻意接受这一现状，理由：(1) 能装插件本身就是用户动作，插件之间不是对抗性信任域，而
-  宿主已经假定每个插件完全可信（它们能以宿主权限执行任意代码）；(2) 真正的隔离来自 per-plugin
-  token 或 per-plugin 端口，两者都要改动 URL 方案与参考实现，属于 Step 2 的插件权限模型。
-  要收紧时的最小方案是把身份编进 token（`H(server_token ‖ plugin_id)` 截 16 字节）并由 token
-  反查插件，使 A 无法构造指向 B 的合法前缀；彻底方案是每插件一个临时端口，得到真正的 origin 隔离。
-  在此之前，**不要把敏感数据放进插件的 `web_dir`**（§3.1 的静态服务对任何持有 token 的页面开放
-  全部插件根，且 dotfile 也会被服务）。
+* **插件身份编在 capability token 里（Step 2.2，`derive_token`）。** 每个插件的 token 是
+  `SHA-256(server_secret ‖ plugin_id)` 的前 16 字节，`capability_path` 用**路径里的 id 现场重算**再常量时间比对，
+  不匹配即 404（形状与坏 token 一致，不泄露装了哪些 id）。因此插件 A 的页面虽然与 B 同源，也只能
+  访问自己的前缀：读 B 的静态文件、以 B 的 id `POST rpc`/`POST action`、订阅 B 的事件总线全部失败
+  （用例 `a_plugin_token_only_reaches_its_own_plugin` 逐条断言四类越权 + 反向 B-token-on-A-id，
+  `tokens_are_derived_from_the_secret_and_the_id` 断言"换服务器即换 token"）。
+  仍**没有**的隔离：所有插件共享一个 origin 与同一份连接/流预算（§3.2），所以 A 能对 B 做拒绝服务式
+  的流量压力，而 `server_secret` 一旦泄露给某页面就等于全插件泄露——但页面从来拿不到它，URL 里只有
+  派生值。彻底独立 origin 需要每插件一个端口，仍未做。
+  运行中的宿主另有一条端到端断言兜住"派生错了页面就装不上"：§2.7 挂载腿的 `page=200/…`。
+* **仍然成立的边界：token 不区分插件后端。** 后端进程能以宿主权限执行任意代码（§1 的 `backend.command`），
+  本节能挡的是"页面越权读别家 `web_dir`"，挡不住"后端读别家目录"——那需要 OS 级沙箱，超出本项目范围。
+  另外**不要把敏感数据放进插件的 `web_dir`**：静态服务对持有该插件 token 的页面开放整个根，dotfile 也会服务。
 * 表变更（`rescan`/`enable`/`disable`/`unload`）只**交接**要收尾的 runtime，不在
   `registry()` 全局锁内等它退：调用方放锁后才逐个 `shutdown`（最坏 2s 宽限 + `killpg`）。
   一个赖着不退的插件因此只拖累自己的收尾时间，不会把 `invoke`/`list`/`web_root` 全量卡住，
@@ -332,10 +430,12 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   因此停读的客户端积压的是**一条会自己结束的流**，而不是宿主内存，`emit()` 也不会
   反过来卡住 ext-loader 的事件线程。`serve_sse` 另有 5s `set_write_timeout`
   （`set_read_timeout` 管不到写），写不进就断流并归还 §3.2 的槽位。
-* **已知边界：回收是被动的。** `phase()` 只读存储的状态，子进程的 `waitpid` 只在
-  `list_managed()` 与 `shutdown()` 里做，所以一个自己退出的插件会先以僵尸留在登记表里，
-  等下一次扫描或宿主退出才被收。`killpg` 不会漏（卸载与 `shutdown_all` 都会自己发），
-  滞后的只是显示与 reap。缺一个周期性 reaper，留待 Step 2 与 per-plugin origin 一起处理。
+* **回收有两条路，不靠下一次扫描。** 快路径是 `read_loop` 读到 stdout EOF；慢路径是每个在册插件一条
+  500 ms 的存活轮询（§2.3），它问的是进程而不是管道，所以"后端 fork 出继承 stdout 的子进程后自己退出"
+  这种 EOF 永不到达的情形也会在半秒内变成 `Dead`。`waitpid` 由轮询者经 `poll_managed` 顺手做掉，条目随即
+  从登记表摘除，因此既不留僵尸也不再算在册进程。`killpg` 本来就不会漏（卸载与 `shutdown_all` 都会自己发）。
+  仍然存在的边界是：supervisor 答不上来时（`poll_managed` 的默认实现返回 `None`）轮询线程只是结束，
+  不会替它判死；`list_managed` 目前也只有测试在用。
 
 ---
 
@@ -357,6 +457,11 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   溢写、认领与能力裁剪、`host.action` 的同一套 type 校验与拒绝事件），
   `vite build` 产物不含它。
 * 纯协议调试：向 `bin/<backend> --stdio` 管道喂 NDJSON；后端读到 stdin EOF 后 join 工作线程再退出。
+* 页面宿主 `eb-preview-helper` 的归属：它只属于那条 stdin 管道——管道一关就退出 GTK 主循环，并且自己
+  武装 `PR_SET_PDEATHSIG`，所以宿主被硬杀（没有任何收尾路径）时窗口跟着消失。宿主把该二进制解到
+  `/tmp/evobuddy-preview-$(id -u)/`，手工喂它一行 `PLUG_URL <url>` 是区分“系统 WebKit 坏了”与
+  “我们的嵌入坏了”最省事的办法；`packaging/linux/kylin/kylin-run.sh` 末尾的 `helper lifecycle`
+  段把这两条各做成一个探针，在容器与真机上都跑得到。
 
 ---
 
@@ -380,9 +485,13 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 | M1.5 | 本文 | 与 `runtime.rs` / `spool.rs` / `plugin_web_server.rs` 逐条对照；示例只读本文与本仓库 |
 | M1.6 | §2.5 + `crates/plugins/eb-plugin-ext-loader/src/spool.rs` | ext-loader 51/0：12 MiB 参数、3 MiB 结果、2 MiB 事件均经引用送达；逃逸、符号链接、半写、超限、畸形、TTL 清扫、并发溢写各有用例；浏览器实测 spool 事后为空 |
 | M1.7 | `crates/eb/assets/eb-bridge.js` ↔ 示例 `web/eb-bridge.js` | 同一份字节；`vite build` 产物不含 dev 代码（grep `dev-bridge` / `child_process` 为 0） |
-| M1.8 | §2.7 + `eb-plugin-ext-loader/src/{lib,state}.rs`、`crates/eb/src/{shell,sidebar,plugin_web_server}.rs`、`eb-plugin-nav`、`selftest.rs` 的 `EB_PLUGIN_FLOW` | 启停/重扫/卸载成为 loader 出口并有表级用例：卸载与禁用都真正回收子进程（`a_vanished_plugin_is_unloaded_and_its_child_reaped`、`disabling_ends_the_child_and_hides_every_surface` 用真实 fork+`stop_managed` 计数断言无残留）；重扫只认 `root`/`version` 变化，同名同版本不动；禁用记录在重扫后仍然生效、插件消失后自动清除；状态文件原子写、损坏时退回“全部启用”并显示原因；`/action` 随页面可达性一起失效。**GTK 真机点验已过**（macOS，九步链路见 §2.7）：`ps` 只在 `warm` 之后看到 `bin/evobuddy-ext-workbench-example --stdio`，禁用与卸载后宿主子进程为 0；「插件」页的开关即时隐藏/恢复 Hello台 行，重扫保持禁用状态，卸载后重扫回“扫描：新增 hello-workbench”；预置 `disabled` 再启动则页面为关、后端拒绝拉起、且没有侧边栏行（§2.7 边界）。Kylin 桌面容器里已过九步并看到页面渲染（见下），真机与 Win10 仍未点验 |
+| M1.8 | §2.7 + `eb-plugin-ext-loader/src/{lib,state}.rs`、`crates/eb/src/{shell,sidebar,plugin_web_server}.rs`、`eb-plugin-nav`、`selftest.rs` 的 `EB_PLUGIN_FLOW` | 启停/重扫/卸载成为 loader 出口并有表级用例：卸载与禁用都真正回收子进程（`a_vanished_plugin_is_unloaded_and_its_child_reaped`、`disabling_ends_the_child_and_hides_every_surface` 用真实 fork+`stop_managed` 计数断言无残留）；重扫只认 `root`/`version` 变化，同名同版本不动；禁用记录在重扫后仍然生效、插件消失后自动清除；状态文件原子写、损坏时退回“全部启用”并显示原因；`/action` 随页面可达性一起失效。**GTK 真机点验已过**（macOS，九步链路见 §2.7）：`ps` 只在 `warm` 之后看到 `bin/evobuddy-ext-workbench-example --stdio`，禁用与卸载后宿主子进程为 0；「插件」页的开关即时隐藏/恢复 Hello台 行，重扫保持禁用状态，卸载后重扫回“扫描：新增 hello-workbench”；预置 `disabled` 再启动则页面为关、后端拒绝拉起、且没有侧边栏行（§2.7 边界）。Kylin 桌面容器里已过九步并看到页面渲染（见下），真机与 Win10 仍未点验；Step 2.1 起同一容器还多跑一条七步挂载腿（见 M2.1） |
 | M1.9 | §2.6 + §3.4 | `Phase::Degraded` 取代判死；能力交集**真正生效**（file.ref、host.action 在 runtime 内被裁剪，非装饰）；`host.action` 两个 type + `plugin.action_rejected` / `plugin.degraded` 事件；宿主侧页面动作与后端动作合并进同一条 `apply_action` 路由。测试：ext-loader 51/0（含降级 not-dead、降级拒引用、降级拒动作、动作集送达）、evobuddy 143/0（`a_backend_action_and_a_page_action_queue_the_same_way`） |
 | M1.10 | `SidecarSpec.cwd` = 插件根 | loader 用例断言子进程 cwd；示例后端用相对路径自检 |
+| M2.1 | §2.7 的“面板要等下次启动”边界被移除 + `crates/eb/src/{shell,sidebar,selftest}.rs`、`packaging/linux/kylin/kylin-run.sh` | 宿主运行中装插件：一次重新扫描就得到 `row=Some(5) visible=true surface=true`，点开是 `stack=workbench:hello-workbench`；卸载收回行与面板（`surface=false`、`helper_children=0 backend_children=0`）且**不重启宿主**；再扫描行回到**同一索引**。macOS debug 构建与麒麟桌面 V10 SP1 容器各自 `plugin: assertions passed (7 steps)`（`EB_ASSERT=1`、腿退出 0），九步 `EB_PLUGIN_FLOW` 无退化，Linux 产物符号上限仍 `GLIBC_2.28`。真机、纯 Wayland、Win10 未点验 |
+| M2.2 | §4「token 认证的是服务器」这条边界移除 + `crates/eb/src/plugin_web_server.rs`、`crates/eb/Cargo.toml`（`sha2`）、`selftest.rs` 挂载腿的 `page=` | token 变成 `SHA-256(server_secret ‖ plugin_id)` 前 16 字节，`capability_path` 用路径里的 id 现场重算再常量时间比对，不匹配即 404（与坏 token 同形状，枚举不出装了哪些插件）。用例 `a_plugin_token_only_reaches_its_own_plugin` 逐条打 A-token→B 的静态/桥接/深链/`rpc`/`action`/`events` 与反向，`tokens_are_derived_from_the_secret_and_the_id` 管派生本身；macOS 与 glibc-2.28 aarch64（release）各 13/13，workspace 262/0，合规清单无变化。挂载腿新增 `page=200/689B`，麒麟桌面容器与发布 tarball 两种形态都过，符号上限仍 `GLIBC_2.28`。**未做**：每插件独立端口（真 origin 隔离）、后端侧越权、真机点验 |
+
+| M2.3 | §2.3 的“退出只靠管道 EOF”边界移除 + `crates/eb-api/src/process.rs`（`poll_managed`）、`crates/eb/src/process_supervisor.rs`、`crates/plugins/eb-plugin-ext-loader/src/runtime.rs`、`crates/eb/src/preview_helper_linux.c`、`packaging/linux/kylin/kylin-run.sh` | 后端 fork 出继承 stdout 的子进程后自杀，宿主仍能在 **500 ms 轮询**里按进程本身判定 `Dead("plugin process exited")`，徽标从「就绪」变「已退出」，不再让每次调用等满 60 s；supervisor 顺手 `waitpid` 回收并摘掉在册条目。helper 侧：管道关闭即 `gtk_main_quit()`，并自武装 `PR_SET_PDEATHSIG`（含 `getppid()==1` 的接管兜底）。用例 `poll_managed_reaps_a_self_exited_child_and_forgets_it`、`a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan`；麒麟桌面容器新增两段 helper 探针（改前字节 FAIL/SURVIVED，改后 ok），真机与 Win10 未点验 |
 
 Step 1 整体仍有一处**本机不可验证**：M1.4 的验收口径要求参考实例跑在 Kylin（glibc 2.28 /
 Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编译该路径）。这两项应记为
@@ -420,3 +529,118 @@ Xvfb 给的是 llvmpipe 软件渲染，压根不走硬件合成路径。同机 A
 设这个变量无效，因为 helper 由 `env_clear()` + `forward_helper_env` 白名单起进程，白名单里当时没有任何 `WEBKIT_` 名字。
 SELinux 为 Disabled、`/dev/shm` 7.7G，排除这两项。修法在内嵌 helper 里：GTK 启动前非覆盖式设默认 `1`，并把该名字
 放进白名单，使显式 `0` 还能恢复硬件合成。**根因由真机数据确立；修好后的包在同一台机器上的复核仍是这一轮要做的动作**。
+
+**Step 2.1（head `d7277d2`，2026-12-13）的 Linux 腿**：面板可增删之后，同一条 kit 流程重跑了
+glibc-2.28 编译、麒麟服务器 V10（无 X）与麒麟桌面 V10 SP1（Xvfb）两条容器腿。
+
+* 编译：`kitbuild`（debian:10，aarch64）里 `cargo build --release --bin evobuddy` 出
+  `2442a775eb3bc9b4508cf76ac17e1b00`，`objdump -T` 上限仍是 `GLIBC_2.28`。`bundle.sh` 会
+  `strip --strip-unneeded`，所以**包内** `app/bin/evobuddy` 是 `2926ccc5fecd394ed6905f260c448539`
+  ——桌面腿与服务器腿跑的都是这一份（容器内 md5 复核一致），符号上限 `2.17×137 / 2.18 / 2.25 /
+  2.27 / 2.28`，无 ≥2.29。包内二进制 `strings` 命中 `EB_PLUGIN_MOUNT=1`、`EB_PLUGIN_SHOTS=1`、
+  `backend_children=1`，即新腿在 Linux 产物里而不是只在 macOS 的 debug 构建里。
+* 服务器 V10（glibc 2.28，无 X 无 GTK）：`unresolved: 0`，只从宿主取 6 个 glibc 家族库，启动走到
+  `cannot open display` 而没有 `GLIBC_2.xx not found`，示例后端握手 + 4 条 `event.emit` 正常
+  → 这一轮改动没有抬高符号下限。
+* 桌面 V10 SP1（glibc 2.31，WebKitGTK 2.38.6）：`EB_PLUGIN_MOUNT` 腿 `leg exit: 0` 且
+  `plugin: assertions passed (7 steps)`——`2-rescan` 拿到 `row=Some(5) visible=true surface=true`，
+  `3-workbench` 变 `stack=workbench:hello-workbench helper_children=1 backend_children=1`，
+  `4-unload` 回到 `visible=false surface=false stack=welcome` 且两个子进程计数归零，`5-rescan-back`
+  的行落回**同一个索引 5**；九步 `EB_PLUGIN_FLOW` 同时通过（末步 `helper_children=1`），腿结束后
+  插件根为空。
+* 像素侧：腿跑在脚本自持的 `Xvfb :99` 上，`import -window root` 连拍 19 帧、7 种不同渲染；对侧栏
+  那一格取原始像素带哈希（`-crop 190x44+0+232` → raw RGB，避开 ImageMagick 写进 PNG 的时间戳）
+  得到的时间线是「无行 → 有行 → 无行 → 有行 → 无行」，与断言一致。宿主自己的 GTK 快照依旧拍不到
+  外来的 XEmbed 子窗口。
+* 这两条腿各暴露一个问题。一是腿原先把输出接给 `sed`：孤儿 `eb-preview-helper` 继承管道写端，
+  `sed` 永远等不到 EOF，整条脚本卡住——这正是 §2.3 那个缺口的现场复现，已改为落文件 + `timeout`。
+  二是树版与 AppImage 的十张 PNG 这轮有一张不再逐字节相同，但**同一份二进制连跑两次也是同样 46 个
+  像素、同样落在 `256x32+12+200`**（侧栏头部一行），所以它是同版本内的瞬时像素，不能当作
+  树↔AppImage 的行为差异；比较已改成报像素数而不只是报“不同”。
+* **仍未验证**：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）上跑挂载腿、页面内部的桥接点击、
+  纯 Wayland、Win10。
+
+**Step 2.2（head `0590d1c`，2026-12-14）的 token 绑定**：capability token 从"每服务器一个随机值"
+改为"每插件派生值"（`SHA-256(server_secret ‖ plugin_id)[0..16]`），§4 那条"token 认证的是服务器"
+的已知边界因此被移除。改的是宿主自己发 URL 与验 URL 的两端，示例插件与桥接脚本一字未动
+（页面只用 `./rpc`/`./events`/`./action` 相对路径，token 跟着文档 URL 走）。
+
+* 新增依赖只有一个 `sha2 = "0.10"`，且它早在树里（经 `wry`）：`Cargo.lock` 只多一条边，
+  `generate_compliance.py` 后 `git diff --exit-code SBOM.json THIRD_PARTY_NOTICES.md` 干净；
+  `kitbuild:/vendor-crates` 里 `sha2-0.10.9` 与其依赖闭包齐全，离线编译无碍。
+* 越权用例是**真 socket**、两个已登记的插件根：`a_plugin_token_only_reaches_its_own_plugin` 用 A 的
+  token 打 B 的 `index.html`/贴脸文件/`__eb_bridge.js`/SPA 深链/`POST rpc`/`POST action`/`GET events`
+  逐条断言 404，反向 B-token-on-A-id 也 404；同一用例先用 B 自己的 token 读到那个文件（200 且响应体就是
+  那张贴脸文件），所以 404 不是恒 404。`tokens_are_derived_from_the_secret_and_the_id` 断言换服务器即换 token、
+  非法 id 直接拿不到 token。**本机 macOS 与 glibc-2.28 aarch64 的 release profile 各 13/13 通过**；
+  workspace 门 `262 passed / 0 failed`。
+* 发布产物侧：`kitbuild` 编译 `fe1c2cbab040bbcf52a739e72115a731`，strip 后包内
+  `9221aab621935ebae2a933d07f771597`（桌面腿与"从发布 tarball 解出来再跑"的腿复核同一个值），
+  `objdump -T` 上限仍 `GLIBC_2.28`、无 ≥2.29；服务器 V10 腿 `unresolved: 0` 且 `not found` 计数 0。
+* 挂载腿新增 `page=`：面板挂上 ≠ 页面装上，所以 `3-workbench` 由宿主自己对 `workbench_url(id)` 发一次
+  GET 并断言 200 且响应体含 `<html`。麒麟桌面 V10 SP1 上 `helper_children=1 backend_children=1
+  page=200/689B` + `assertions passed (7 steps)`、九步无退化、树版与 AppImage 的 PNG 本轮逐字节相同；
+  侧栏像素带哈希仍是同一组 `af082adc`/`7dc2d33a`/`e90504c4`（无行→有行→无行→有行）。
+* **仍未验证**：真机上这条 `page=` 断言；后端侧越权（后端仍以宿主权限运行，读本插件之外的目录不受本
+  节约束）；每插件独立 origin（端口仍共享，A 可对 B 做流量压力）；以及 S2.1 那份未验证清单原样保留。
+  日志与像素带哈希在 `../evobuddy-kylin-kit-0590d1c/evidence-s22/PROVENANCE.md`。
+
+**Step 2.3（二进制 head `0c6332f`，腿脚本 head `27ea2f6`，2026-12-14）的退出回收**：本轮不动协议，
+只补两处生命周期——§2.3 的"进程死了但管道没断"，和 §5 的 helper 归属。
+
+* 现状核对先推翻了一个想当然：后端自杀**本来**就能发现，`read_loop` 读到 stdout EOF 即
+  `die("plugin closed stdout")`。缺口是**只依赖管道**：夹具新增 `{"cmd":"leak"}` 分支，fork 一个持有
+  stdout 的 `sleep 5` 再 `exit 0`，管道永不 EOF，宿主于是把 `Ready` 挂在死进程上、每次调用等满 60 s。
+  修法是给每个在册插件一条 500 ms 存活轮询，问的是进程（`poll_managed` → `try_wait`）而不是管道。
+* 契约用**带默认实现的方法**扩展（`None`＝"这个 supervisor 答不上来"＝**没有证据**，轮询线程据此退出
+  而不判死），所以既有实现与 mock 一字未改仍在编译。回收后 supervisor 把进程组置空并从在册表摘除条目
+  （与 `list_managed` 同一条 pid 复用规则），因此自杀的后端既不留僵尸也不再算在册进程，随后的
+  `stop_managed` 返回 `Err`（调用方本就忽略）。`list_managed` 目前**只有测试在用**，所以摘除条目没有
+  生产侧行为可依赖——这点记下来，别把它当成已接线的能力。
+* 两条用例：`poll_managed_reaps_a_self_exited_child_and_forgets_it`（活的 `sleep 30` 得 `Some(true)`；
+  自退的轮询到 `Some(false)` 且答案稳定、行消失、`stop_managed` 报错）和
+  `a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan`——后者**故意不走 `invoke`**（那会坐满
+  60 s 超时），改用带 300 ms 的 `request`，再断言相位是 `Dead` 且理由串含 `exited`：只有轮询者会给这个
+  词，管道路径满足不了它，所以用例非空洞。**macOS workspace 门 264 passed / 0 failed**（S2.2 是 262，
+  多的正是这两条）；glibc-2.28 aarch64 的 release 容器里 ext-loader `60 passed / 0 failed`、
+  `process_supervisor::` 单独跑 `10 passed / 0 failed`，两条新用例都按名字通过。
+* helper 侧把归属写进进程自己：stdin 的 EOF/HUP/ERR 一律 `gtk_main_quit()`（只摘 watch 会让窗口永久
+  mapped，还握着自己的 stdout 写端——那正是腿脚本必须落文件而不是接 `sed` 的原因），并在 `main()` 里
+  自武装 `PR_SET_PDEATHSIG=SIGKILL`，加 `getppid()==1` 的接管兜底。武装点选在 helper 而不是 spawn 侧，
+  因为 §5 记的排查路径是"手工喂它一行 `PLUG_URL`"，那条路上根本没有宿主。
+* A/B 是真对着两份字节做的（探针脚本 `helper-ab-probes.sh`，容器内 `Xvfb :99`）：改前的 helper
+  md5 `357f65fa004f8de97b4f10fd7447a55f`，`nm -D` 里 `prctl` 与 `gtk_main_quit` 命中 **0** →
+  `probe1 FAIL: the helper outlived its stdin (state Sl)`、`probe2 FAIL: the helper survived a SIGKILL
+  of its parent (state Sl)`；腿解出来的那份 md5 `fb8ca7a49de075eb597369082d1f3218`（两个符号各命中 1）→
+  两条都 `ok`。
+* 判"死"要看进程状态而不是 `kill -0`：容器里 PID 1 不回收子进程，被杀的 helper 留成 `Z`/`<defunct>`，
+  而 `kill -0` 对僵尸仍返回真——第一轮据此把**修好之后**的字节报成了 FAIL。改读 `ps -o stat=`（空或
+  `Z` 前缀即已死）后同一条腿报 `ok: the helper died with its parent (left as Z here: no reaper in this
+  init)`；残留计数同理只数没退出的（脚本里的 `live_helpers()`），否则我诊断期间攒下的 29 个僵尸会被
+  当成泄漏。真宿主不会这样：`read_helper` 走 `child.wait()`。
+* 腿（重启容器后的干净起点，`helpers before the leg: 0`）：麒麟桌面 V10 SP1 的 `desktop-leg.log` 是
+  `leg exit: 0` + `plugin: assertions passed (7 steps)`，`3-workbench` 读到 `helper_children=1
+  backend_children=1 page=200/689B`，四条 selftest 与九步 `EB_PLUGIN_FLOW` 同过，两条 helper 探针 `ok`，
+  `helpers this host left behind: 0` 与 `helpers after both probes: 0`，根窗口连拍 19 帧 / 7 种整帧渲染；
+  树版与 AppImage 的十张 PNG 本轮逐字节相同。发布 tarball 解出来再跑（`published-tarball-mount-leg.log`）：
+  `bin/evobuddy` md5 与包内一致 `2a257bd85ddfcad500b52929c3b54afb`、上限 `GLIBC_2.28`、`leg exit: 0` +
+  七步 + `page=200/689B`，腿后 `helpers still live: 0` 且插件根为空。macOS debug 构建同样七步
+  `page=200/689B`，`helper_children=0` 是这条路径本来就不经 XEmbed helper。
+* 像素侧没退化：侧栏那一格的原始 RGB 带哈希仍是同一组稳定值——`af082adc`（无行）→ `7dc2d33a`（装盘中）
+  → `e90504c4`（有行）→ `7dc2d33a`（卸载后）→ `e90504c4`（重扫回同一行），边界处另有 `d7111d86`、
+  `0ed6f4fc` 两个只活一两帧的过渡读数。
+* 下限与供应链没动：本轮零新增依赖，`generate_compliance.py` 重跑后
+  `git diff --exit-code SBOM.json THIRD_PARTY_NOTICES.md` 干净；包内与 tarball 内 `evobuddy` 上限仍
+  `GLIBC_2.28`（`2.17×137 / 2.18 / 2.25 / 2.27 / 2.28`，无 ≥2.29），helper 新引用的符号在 `GLIBC_2.17`；
+  麒麟服务器 V10 SP3（glibc 2.28，无 X 无 GTK）腿 `unresolved: 0`、走到 GTK 才因无显示停下且没有
+  `GLIBC_2.xx not found`，握手 + 4 条 `event.emit` 正常。
+* **一条与本步无关的容器缺口**：release 容器里整个 `evobuddy` bin 的 `custom_model::` 有 7 条不过
+  （两条 `the turn never finished` 超时 + 五条共享 `mode_lock` 被毒化后的 `PoisonError` 级联，`--test-threads=1`
+  重跑同样如此）。这些用例用 `python3` 起 mock HTTP 服务（容器是 3.7.3，且整轮跑在模拟层上），而自
+  `888ba29..0c6332f` 只改了六个文件，其中没有 `custom_model.rs`；同一组
+  用例在 macOS 原生 158/0。容器侧这 7 条记为**未通过**，不当作被本轮覆盖。
+* **仍未验证 / 未做**：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）上跑这两条 helper 探针；纯 Wayland
+  （XEmbed 不适用）；Win10；页面内部的桥接点击；以及 **S2.3c**——X11 下 `gtk::Switch` 在合成点击里从不
+  翻转（`selftest.rs` 的 `click()` 把坐标写死成 `x=1, y=1`），本轮没修，§2.7 的开关点验仍按未证明对待。
+  日志、改前/改后两份 helper 字节、七张挂载腿 PNG 加根窗口连拍与带哈希清单在
+  `../evobuddy-kylin-kit-0c6332f/evidence-s23/PROVENANCE.md`。

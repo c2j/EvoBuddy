@@ -10,6 +10,24 @@
 真机上要补的是**页面里的桥接点击**：宿主没法往外来的 XEmbed 子窗口里合成事件，所以按钮得人手点。
 注意 kit 自带的 `kylin/9-workbench.png` 是 GTK 侧快照，**拍不到外来子窗口的像素**，那块区域发白是采集方式的问题，不是没渲染。
 
+**但 `abad84e`…`0c6332f` 这段 head 的白面板是真的坏了，不是采集问题**。Step 2.1 让面板可以在运行中挂载/卸载之后，
+`mount_plugin()` 新建的那棵子树从没被显示过（窗口的 `show_all()` 早跑完了，后加的子树不继承可见性），
+于是第 9 步日志照样 `route=workbench:hello-workbench … helper_children=1`、照样 `assertions passed (9 steps)`，
+根窗口里整块正文全白：同一份参考插件，帧尺寸从 `2213b86` 的 59973 B 掉到 28644 B。
+**那段窗口里的任何一个 head 上了真机都会看到空白正文**，`0c6332f` 那份 kit 就是（宿主 `14827973dd98…`）。
+`22f8582` 修好了：挂载时对新面板 `show_all()`，并把两处本来该隐藏的状态放回去；自测同时多出一列 `pane_shown=`
+（挂载腿第 3 步、流程腿第 9 步都断言它），别再拿"路由对了"当"画出来了"。
+本 kit 的 head 是 `__HEAD__`——`22f8582` 及之后都在窗口外。拿到包先这样自证：
+`sha256sum app/bin/evobuddy`，再跑挂载腿，日志里必须出现 `pane_shown=true`，缺这一列就说明宿主比 `22f8582` 旧。
+定位过程与像素对照见 `evidence-s24/PROVENANCE.md`。
+
+挂载腿从这一版起是**九步**：`3-workbench` 之后加 `4-drawer-on`、`5-drawer-off`（把面板右上角的
+Chat 抽屉拉开再收回），每步多打印 `pane_w=` / `surface_w=` / `drawer_w=` / `drawer_shown=`。
+要看的正是这四列：抽屉里装的是整个会话视图，GTK3 又只有下限没有上限，旧宿主会让它按自己的自然
+宽度把插件挤成一条——1440 窗口实测 `drawer_w=1005 surface_w=154`，且 `EB_ASSERT` 退出 1；
+这一版实测 `drawer_w=560 surface_w=599`（`plugin: assertions passed (9 steps)`）。
+若你跑出的 `4-drawer-on` 是 `surface_w < drawer_w`，说明手上的宿主早于这一版。
+
 **这一版内置了麒麟真机的合成开关**：helper 在 GTK 启动前非覆盖式设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
 第一轮真机反馈是"只有标题、正文空白"，stderr `[evobuddy] preview web process crashed`——那台机器的 WebKitGTK 2.38.6
 一开硬件加速合成就杀自己的 Web 进程。现在不需要在命令前加任何环境变量；要恢复硬件合成（例如换了 GPU 栈）就在宿主环境里

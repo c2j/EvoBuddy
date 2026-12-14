@@ -90,6 +90,25 @@ pub const MESSAGE_GUTTER: i32 = spacing::SPACING_9;
 /// with the panel open the pane itself is 580 and the card 532/531.
 pub const CHAT_INPUT_AREA_WIDTH_CLOSED: i32 = 832;
 
+/// The workbench chat drawer's width band (§3.4). The two ends are not one band:
+///
+/// - `CHAT_DRAWER_WIDTH_MAX` is the cap a *mounted* drawer asks for, and
+///   `chat_drawer_width` can return less than it (and less than the rest width)
+///   when the pane is narrow, because the half-pane clamp wins.
+/// - `CHAT_DRAWER_REST_WIDTH` is what the drawer asks for while it holds nothing,
+///   i.e. before a plugin mounts and after the conversation goes back to the
+///   stack. It is not a lower bound on the mounted width.
+///
+/// Both ends are measured on the compact composer (`Composer::set_compact`)
+/// rather than invented: 395 is the narrowest the conversation column can be drawn
+/// with every picker still visible, 557 is the width it asks for at the captured
+/// 1440 window. The cap also keeps a plugin the majority of its own pane, which a
+/// `size_request` alone cannot do because GTK3 reads a request as a minimum and has
+/// no max-width — the mount leg asserts the allocation the drawer actually got
+/// instead of trusting either end.
+pub const CHAT_DRAWER_REST_WIDTH: i32 = 420;
+pub const CHAT_DRAWER_WIDTH_MAX: i32 = 560;
+
 // ------------------------------------------------------------- welcome page
 
 /// Hero top at y=127, content body starting at y=64.

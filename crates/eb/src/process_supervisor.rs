@@ -215,6 +215,33 @@ impl ProcessSupervisor for HostSupervisor {
         }
         rows
     }
+
+    fn poll_managed(&self, pid: ManagedPid) -> Option<bool> {
+        // One hold of `inner` across the poll: `try_wait` is `waitpid` with
+        // `WNOHANG`, so the child lock is held for microseconds and the
+        // eviction below cannot race a second reporter of the same exit.
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.children.get(&pid) else {
+            // Already stopped, or already reaped by this method. A pid that is
+            // not in the table cannot be a live child.
+            return Some(false);
+        };
+        let exited = entry
+            .child
+            .lock()
+            .map(|mut child| child.try_wait().ok().flatten().is_some())
+            .unwrap_or(true);
+        if exited {
+            // Same rule as `list_managed`: the pid is back in the kernel's pool,
+            // so its group must not outlive it, and the entry leaves the table
+            // so a self-exited plugin stops being counted as managed at all.
+            if let Ok(mut group) = entry.group.lock() {
+                *group = None;
+            }
+            inner.children.remove(&pid);
+        }
+        Some(!exited)
+    }
 }
 
 impl HostSupervisor {
@@ -706,6 +733,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(supervisor.list_managed("test").is_empty());
+    }
+
+    /// The ext loader's liveness poller is only as good as this answer: a child
+    /// that exited on its own must be reported gone, *reaped* rather than left as
+    /// a zombie, and forgotten, so a self-exited plugin stops counting as managed
+    /// without anyone having to stop it or rescan.
+    #[test]
+    fn poll_managed_reaps_a_self_exited_child_and_forgets_it() {
+        let supervisor = HostSupervisor::new();
+        let live = supervisor
+            .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), "sleep 30".into()]))
+            .unwrap();
+        assert_eq!(
+            supervisor.poll_managed(live),
+            Some(true),
+            "a child that just spawned is alive"
+        );
+        let gone = supervisor
+            .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), "exit 0".into()]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match supervisor.poll_managed(gone) {
+                Some(false) => break,
+                Some(true) => {}
+                None => panic!("the host supervisor can always answer"),
+            }
+            assert!(Instant::now() < deadline, "poll never saw the exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(supervisor.poll_managed(gone), Some(false));
+        assert!(
+            supervisor
+                .list_managed("test")
+                .iter()
+                .all(|row| row.pid != gone),
+            "a reaped child must leave the table"
+        );
+        // The reaper already took it, so a later stop has nothing to do; callers
+        // in this codebase ignore that answer.
+        assert!(supervisor.stop_managed(gone).is_err());
+        supervisor.stop_managed(live).unwrap();
     }
 
     #[test]

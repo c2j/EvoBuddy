@@ -709,6 +709,7 @@ dependencies = [
  "rutis",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "webview2-com",
  "windows-core",

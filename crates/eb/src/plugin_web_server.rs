@@ -7,6 +7,11 @@
 //! token on every relative subresource (a `?token=` query would be dropped by
 //! `./assets/*.js`).
 //!
+//! The token is **per plugin**: `SHA-256(server_secret ‖ id)[0..16]`. The id is
+//! inside the token, so a page that keeps its own token but rewrites the path to
+//! another plugin fails the comparison and gets the same 404 as any other bad
+//! token (§4).
+//!
 //! Routes under the capability prefix:
 //!
 //! | path                              | method | purpose                          |
@@ -35,6 +40,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::preview_session::random_16;
 
@@ -230,7 +236,8 @@ fn queue_draft(prompt: &str) {
 }
 
 struct Ctx {
-    token: [u8; 16],
+    /// Per-run secret; each plugin's token is derived from it, never this value.
+    secret: [u8; 16],
     port: u16,
     inflight: AtomicUsize,
     sse_streams: AtomicUsize,
@@ -238,7 +245,6 @@ struct Ctx {
 
 pub struct PluginServer {
     port: u16,
-    token_hex: String,
     inner: Arc<Ctx>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -249,18 +255,24 @@ impl PluginServer {
         self.port
     }
 
-    pub fn token(&self) -> &str {
-        &self.token_hex
+    /// The capability token of one plugin. `None` for an id outside the manifest
+    /// charset, which is what `capability_path` refuses too.
+    pub fn token_for(&self, plugin_id: &str) -> Option<String> {
+        if !valid_plugin_id(plugin_id) {
+            return None;
+        }
+        Some(encode_hex(&derive_token(&self.inner.secret, plugin_id)))
     }
 
     /// `http://127.0.0.1:{port}/t/{token}/plugins/{id}/{entry}` — the URL a
-    /// workbench WebView loads. `None` when the plugin or its web_dir is
-    /// unknown to the ext loader.
+    /// workbench WebView loads, with the token of that plugin only. `None` when
+    /// the plugin or its web_dir is unknown to the ext loader.
     pub fn workbench_url(&self, plugin_id: &str) -> Option<String> {
         let (_, entry) = resolve_web_root(plugin_id)?;
+        let token = self.token_for(plugin_id)?;
         Some(format!(
             "http://127.0.0.1:{}/t/{}/plugins/{}/{}",
-            self.port, self.token_hex, plugin_id, entry
+            self.port, token, plugin_id, entry
         ))
     }
 }
@@ -318,9 +330,9 @@ fn start() -> std::io::Result<PluginServer> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let token = random_16()?;
+    let secret = random_16()?;
     let ctx = Arc::new(Ctx {
-        token,
+        secret,
         port,
         inflight: AtomicUsize::new(0),
         sse_streams: AtomicUsize::new(0),
@@ -331,7 +343,6 @@ fn start() -> std::io::Result<PluginServer> {
     let thread = thread::spawn(move || accept_loop(listener, accept_ctx, accept_shutdown));
     Ok(PluginServer {
         port,
-        token_hex: encode_hex(&token),
         inner: ctx,
         shutdown,
         thread: Some(thread),
@@ -536,21 +547,39 @@ fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
 
 /// Everything under `/t/<token>/plugins/<id>/`. Returns the plugin id and the
 /// in-plugin remainder, or `None` for any other path.
+///
+/// The id is parsed *before* the token is checked, because the token is a
+/// function of the id: every failure below has the same shape (a 404 that looks
+/// like any other bad token), so nothing here reveals which ids exist.
 fn capability_path<'a>(path: &'a str, ctx: &Ctx) -> Option<(&'a str, &'a str)> {
     let rest = path.strip_prefix("/t/")?;
     let (token, rest) = rest.split_once('/')?;
-    // One decode, then a constant-time compare: a malformed token is simply not
-    // a capability URL, and must not be able to fail before the length check.
+    // One decode first: a malformed token is simply not a capability URL, and
+    // must not be able to fail before the length check. The compare happens
+    // against the id parsed below, so it comes last.
     let token = decode_hex_16(token)?;
-    if !same_bytes(&token, &ctx.token) {
-        return None;
-    }
     let rest = rest.strip_prefix("plugins/")?;
     let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
     if !valid_plugin_id(id) {
         return None;
     }
+    if !same_bytes(&token, &derive_token(&ctx.secret, id)) {
+        return None;
+    }
     Some((id, tail))
+}
+
+/// `SHA-256(secret ‖ plugin_id)` truncated to the 16 bytes the URL carries.
+/// Deriving rather than storing per-plugin tokens keeps the server's state at one
+/// random value while still making a token unusable against another id.
+fn derive_token(secret: &[u8; 16], plugin_id: &str) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(secret);
+    hasher.update(plugin_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
 }
 
 fn route(ctx: &Ctx, raw: &RawRequest) -> Route {
@@ -599,7 +628,11 @@ fn route(ctx: &Ctx, raw: &RawRequest) -> Route {
         ("GET", _) => {
             let mut response = static_response(plugin_id, tail);
             if is_html(&response) {
-                attach_bridge(&mut response, &encode_hex(&ctx.token), plugin_id);
+                attach_bridge(
+                    &mut response,
+                    &encode_hex(&derive_token(&ctx.secret, plugin_id)),
+                    plugin_id,
+                );
             }
             Route::Http(response)
         }
@@ -1177,8 +1210,8 @@ mod tests {
             dir.canonicalize().unwrap(),
             "index.html",
         );
-        let token_hex = server.token_hex.clone();
-        (server, dir, token_hex)
+        let token = server.token_for("fixture").unwrap();
+        (server, dir, token)
     }
 
     /// Tests share the "fixture" root override and temp dirs; serialize them.
@@ -1228,10 +1261,14 @@ mod tests {
     #[test]
     fn an_unreachable_plugin_cannot_post_actions() {
         let _serial = SERIAL.lock().unwrap();
-        let (server, _dir, token) = server_with_plugin("action-gate");
+        let (server, _dir, _token) = server_with_plugin("action-gate");
         let body = r#"{"type":"draft_chat_prompt","prompt":"来自页面"}"#;
+        // Each POST carries the token of the plugin it addresses, so the 404
+        // below is the reachability answer rather than the capability gate
+        // (§4 cross-plugin escalation has its own test).
         let post = |plugin: &str| {
             let port = server.port();
+            let token = server.token_for(plugin).unwrap();
             exchange(
                 port,
                 &format!(
@@ -1249,6 +1286,80 @@ mod tests {
             "no web root means no action either"
         );
         let _ = std::fs::remove_dir_all(&_dir);
+    }
+
+    /// Every plugin page shares one origin, so the capability token is the only
+    /// thing separating two plugins (§4). A's token must fail on B's files, B's
+    /// `/rpc`, B's `/action`, and B's SSE stream alike — and fail with the same
+    /// 404 a bad token already gives, so a probe cannot enumerate installed ids.
+    #[test]
+    fn a_plugin_token_only_reaches_its_own_plugin() {
+        let _serial = SERIAL.lock().unwrap();
+        let (server, dir_a, _token) = server_with_plugin("two-a");
+        let dir_b = temp_dir("two-b");
+        write_file(&dir_b, "index.html", b"<html><body>B</body></html>");
+        write_file(&dir_b, "private.txt", b"plugin-b-secret");
+        register_root_override("other", dir_b.canonicalize().unwrap(), "index.html");
+        let a = server.token_for("fixture").unwrap();
+        let b = server.token_for("other").unwrap();
+        assert_ne!(a, b, "the token carries the plugin id");
+        let port = server.port();
+
+        // B is genuinely reachable with B's own token, so the failures below are
+        // the gate rather than a fixture that never worked.
+        let own = get(port, &format!("/t/{b}/plugins/other/private.txt"), "");
+        assert_eq!(own.status, 200);
+        assert_eq!(own.body, b"plugin-b-secret");
+
+        for tail in ["__eb_bridge.js", "private.txt", "index.html", "runs/42"] {
+            let res = get(port, &format!("/t/{a}/plugins/other/{tail}"), "");
+            assert_eq!(res.status, 404, "A's token must not read {tail}");
+        }
+        for body in [
+            r#"{"cmd":"ping","args":{}}"#,
+            r#"{"type":"draft_chat_prompt","prompt":"as B"}"#,
+        ] {
+            for tail in ["rpc", "action"] {
+                let res = exchange(
+                    port,
+                    &format!(
+                        "POST /t/{a}/plugins/other/{tail} HTTP/1.1\r\n\
+                         Host: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                );
+                assert_eq!(res.status, 404, "A's token must not POST {tail} as B");
+            }
+        }
+        // The symmetric direction, and the event bus: B's token on A's id is
+        // equally meaningless, and a refused stream never subscribes.
+        assert_eq!(get(port, &format!("/t/{b}/plugins/fixture/"), "").status, 404);
+        assert_eq!(get(port, &format!("/t/{a}/plugins/other/events"), "").status, 404);
+        assert_eq!(sse_count_for("other"), 0);
+        // A is unaffected.
+        let home = get(port, &format!("/t/{a}/plugins/fixture/index.html"), "");
+        assert_eq!(home.status, 200);
+        assert!(home.body.windows(3).any(|w| w == b"SPA"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// Two servers over the same id differ, because the secret is the key; one
+    /// server over two ids differ, because the id is inside the token.
+    #[test]
+    fn tokens_are_derived_from_the_secret_and_the_id() {
+        let one = start().unwrap();
+        let two = start().unwrap();
+        assert_ne!(one.token_for("fixture"), two.token_for("fixture"));
+        assert_eq!(one.token_for("fixture"), one.token_for("fixture"));
+        let hex = one.token_for("fixture").unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+        // The same charset rule the path gate applies, so a caller cannot build a
+        // URL whose id segment the server would refuse to match.
+        assert_eq!(one.token_for(""), None);
+        assert_eq!(one.token_for("a/b"), None);
     }
 
     #[test]
@@ -1309,8 +1420,9 @@ mod tests {
     #[test]
     fn a_stalled_sse_reader_is_dropped_not_queued() {
         let _serial = SERIAL.lock().unwrap();
-        let (server, dir, token) = server_with_plugin("stall");
+        let (server, dir, _token) = server_with_plugin("stall");
         register_root_override("stall", dir.canonicalize().unwrap(), "index.html");
+        let token = server.token_for("stall").unwrap();
         let open = |label: &str| {
             let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
             stream
@@ -1457,13 +1569,14 @@ mod tests {
         // hand-off gives its short slot back exactly once, so the accounting
         // lands on the baseline instead of drifting.
         register_root_override("slots", _dir.canonicalize().unwrap(), "index.html");
+        let slots_token = server.token_for("slots").unwrap();
         let mut streams = Vec::new();
         for _ in 0..2 {
             let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
             stream
                 .write_all(
                     format!(
-                        "GET /t/{token}/plugins/slots/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+                        "GET /t/{slots_token}/plugins/slots/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
                         server.port()
                     )
                     .as_bytes(),
@@ -1477,7 +1590,7 @@ mod tests {
         }
         // Ordinary traffic interleaved, then everything closes.
         for _ in 0..20 {
-            let res = get(server.port(), &format!("/t/{token}/plugins/slots/index.html"), "");
+            let res = get(server.port(), &format!("/t/{slots_token}/plugins/slots/index.html"), "");
             assert_eq!(res.status, 200);
         }
         drop(streams);
