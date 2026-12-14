@@ -278,6 +278,13 @@ pill 标签省略号化（用 `max_width_chars`，**不是** `width_chars`——
 抽屉打开时再叠一个 `eb-workbench-chat-on`（状态类由 `refresh` 依据 `drawer_owner` 上，而不是
 依据点击——草稿也能自己把抽屉拉开）。
 
+**启动路径的同类坑**（`6bf06c8` 之后一次真机点击才暴露）：`window.show_all()` 在面板构建
+**之后**跑，会把启动期就登记的插件面板的空抽屉重新显示出来（`show_all` 强制显示一切，除非
+`no_show_all`），于是首次点开插件时右侧是一条 ~420px 的死空白、表面只有一半；挂载腿测不到它，
+因为腿走的是运行时安装路径，`mount_plugin` 在 `show_all` 后显式把抽屉藏了回去。修法：抽屉在
+构建时 `hide_from_show_all`（即 `no_show_all`），`refresh` 再按 `drawer_owner` 重申一次
+可见性——只有 owner 的抽屉可见，且永远不显示一条空抽屉。
+
 
 ---
 

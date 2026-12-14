@@ -2522,15 +2522,21 @@ impl Views {
         // labels are the whole reason an earlier cap on the slot did nothing.
         self.chat_composer.set_compact(conv_in_drawer);
         // The toggle reads as engaged from the state that moved the view, not from
-        // the click: a pending draft opens the drawer on its own (§3.4).
+        // the click: a pending draft opens the drawer on its own (§3.4). The same
+        // pass re-asserts which drawer is visible — only the owner's, and never
+        // an empty one, whatever a `show_all` did on the way here.
         for (id, pane) in &panes {
+            let owner = self.drawer_owner.borrow().as_deref() == Some(id.as_str());
             if let Some(toggle) = &pane.chat_toggle {
                 let ctx = toggle.style_context();
-                if self.drawer_owner.borrow().as_deref() == Some(id.as_str()) {
+                if owner {
                     ctx.add_class("eb-workbench-chat-on");
                 } else {
                     ctx.remove_class("eb-workbench-chat-on");
                 }
+            }
+            if pane.drawer.is_visible() != owner {
+                pane.drawer.set_visible(owner);
             }
         }
 
@@ -3071,7 +3077,11 @@ fn workbench_pane(
     let drawer = vbox(0);
     drawer.set_size_request(spec::CHAT_DRAWER_WIDTH_MIN, -1);
     drawer.set_hexpand(false);
-    drawer.set_visible(false);
+    // `window.show_all()` runs *after* the startup panes are built, and a plain
+    // `set_visible(false)` does not survive it: the empty drawer came back
+    // visible, and the first click on a startup-discovered plugin presented the
+    // surface beside a dead 420px strip. `no_show_all` is what survives.
+    hide_from_show_all(&drawer);
     body.pack_start(&drawer.clone(), false, false, 0);
 
     root.pack_start(&body, true, true, 0);
