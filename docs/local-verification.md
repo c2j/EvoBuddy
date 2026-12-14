@@ -91,16 +91,24 @@ EB_FAKE_AGENT=1 EB_FAKE_DEMO=1 EB_DEBUG=1 EB_FAKE_PANIC_START=1 cargo run
 EB_ENTER=1 cargo run
 
 # 12) ACP：fake server 驱动真实 UI（不依赖模型/网络）。
-#     路由只认"槽位 + 可执行文件"，用 wrapper 把 fixture 塞进 opencode 槽位；
-#     fixture 路径要在创建 wrapper 时展开为绝对路径（agent 的 cwd 是任务 workspace）。
+#     agent 列表是数据表，路由只认"清单 id + 它解析出的可执行文件"；用 agents.d
+#     加一个条目把 fixture 塞进去。fixture 路径要在创建 wrapper 时展开为绝对路径
+#     （agent 的 cwd 是任务 workspace）。
 cat > /tmp/fake-acp-wrapper.sh <<EOF
 #!/bin/bash
 exec python3 "$PWD/crates/plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py" "\$@"
 EOF
 chmod +x /tmp/fake-acp-wrapper.sh
-EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/tmp/fake-acp-wrapper.sh \
+mkdir -p ~/.evobuddy/agents.d
+cat > ~/.evobuddy/agents.d/fake-acp.json <<'EOF'
+{ "schema_version": 1, "id": "fake-acp", "label": "fake ACP",
+  "commands": ["/tmp/fake-acp-wrapper.sh"], "args": ["acp"],
+  "source": { "kind": "user" } }
+EOF
+EVOBUDDY_ACP_AGENT=fake-acp \
 EVOBUDDY_ACP_AUTO_APPROVE=1 EB_ACP_DEMO=1 EB_NO_SCROLL=1 \
 EB_SHOT=/tmp/evobuddy-acp.png EB_SHOT_AFTER_MS=2500 cargo run
+#     用完删掉 ~/.evobuddy/agents.d/fake-acp.json，否则它会一直留在菜单里。
 
 # 12b) 同一配方验证"结束条件"两半：EVOBUDDY_ACP_DEBUG=1 会打
 #      `acp: session activity working/idle` 与 `acp: tail closed after …（activity=…）`，
@@ -113,7 +121,12 @@ cat > /tmp/fake-acp-tailbusy.sh <<EOF
 FAKE_ACP_SCENARIO=tail_busy exec python3 "$PWD/crates/plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py" "\$@"
 EOF
 chmod +x /tmp/fake-acp-tailbusy.sh
-EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/tmp/fake-acp-tailbusy.sh \
+cat > ~/.evobuddy/agents.d/fake-acp-tailbusy.json <<'EOF'
+{ "schema_version": 1, "id": "fake-acp-tailbusy", "label": "fake ACP tail_busy",
+  "commands": ["/tmp/fake-acp-tailbusy.sh"], "args": ["acp"],
+  "source": { "kind": "user" } }
+EOF
+EVOBUDDY_ACP_AGENT=fake-acp-tailbusy \
 EVOBUDDY_ACP_AUTO_APPROVE=1 EB_ACP_DEMO=1 EVOBUDDY_ACP_DEBUG=1 \
 EVOBUDDY_ACP_LOG=/tmp/evobuddy-acp.jsonl \
 EB_SHOT=/tmp/evobuddy-acp-tail.png EB_SHOT_AFTER_MS=6000 cargo run
@@ -184,20 +197,26 @@ EB_FAKE_AGENT_CHUNKS=8 EB_SHOT=/tmp/eb-spin2.png EB_SHOT_AFTER_MS=1200 cargo run
 #     第二轮还要看到降级冷却把桥调用直接跳过。20s 看门狗内没收尾就退出码 1。
 EVOBUDDY_BRIDGE_ADDR=127.0.0.1:39577 EB_HANG_TEST=1 EB_FAKE_AGENT=1 cargo run
 
-# 24) ACP 槽位探针：只跑 initialize + session/new，不发 prompt、不建窗口，
-#     用来回答"这个 agent 到底会不会说 ACP"。四个槽位逐个探。
+# 24) ACP 条目探针：只跑 initialize + session/new，不发 prompt、不建窗口，
+#     用来回答"这个 agent 到底会不会说 ACP"。清单里的条目逐个探（pi 没装
+#     `pi-acp` 时会以 1 退出并打印 not installed——不再有 npx 兜底）。
 cargo build
-for a in opencode grok jcode pi; do echo "== $a"; EB_ACP_PROBE=$a ./target/debug/evobuddy; echo "  rc=$?"; done
+for a in opencode grok jcode pi minimax-code qoder; do echo "== $a"; EB_ACP_PROBE=$a ./target/debug/evobuddy; echo "  rc=$?"; done
 
-# 25) ACP「响应之后还在干活」端到端：把带 tail 场景的 fake agent 塞进 opencode
-#     槽位，走真实宿主链路（不发 prompt 给真实模型，零 token）。
+# 25) ACP「响应之后还在干活」端到端：把带 tail 场景的 fake agent 作为 agents.d
+#     条目塞进去，走真实宿主链路（不发 prompt 给真实模型，零 token）。
 cat > /tmp/fake-acp-tail-wrapper.sh <<EOF
 #!/bin/bash
 export FAKE_ACP_SCENARIO=tail
 exec python3 "$PWD/crates/plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py" "\$@"
 EOF
 chmod +x /tmp/fake-acp-tail-wrapper.sh
-EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/tmp/fake-acp-tail-wrapper.sh \
+cat > ~/.evobuddy/agents.d/fake-acp-tail.json <<'EOF'
+{ "schema_version": 1, "id": "fake-acp-tail", "label": "fake ACP tail",
+  "commands": ["/tmp/fake-acp-tail-wrapper.sh"], "args": ["acp"],
+  "source": { "kind": "user" } }
+EOF
+EVOBUDDY_ACP_AGENT=fake-acp-tail \
 EVOBUDDY_ACP_AUTO_APPROVE=1 EVOBUDDY_ACP_TAIL_QUIET_SECS=8 EVOBUDDY_ACP_DEBUG=1 \
 EB_FAKE_DEMO=1 EB_SHOT=/tmp/eb-acp-tail.png EB_SHOT_AFTER_MS=5000 cargo run
 
@@ -343,9 +362,9 @@ EB_ROWS_SHOT=/tmp/eb-rows.png EB_ROWS_FADE=/tmp/eb-rows-fade.png ./target/debug/
 - `EB_ASSERT=1`：最后一行 `selftest: assertions passed`，退出码 0；屏幕小于
   1440×900 时只断言语义不变量（窗口钳到工作区是正常的）。
 - `EB_CLICK_ASSERT=1`：最后一行 `click: assertions passed (33 steps)`，退出码 0。
-  审计步 `model selector menu` 现在要求 `7 of 7 menu rows visible`——菜单是
-  Default + 4 个 ACP 槽位（opencode/Grok Build/jcode/pi）+ dsh + Custom Model，
-  加槽位必须同步改 `router::ACP_MENU` 和 `selftest.rs` 里的那句期望。
+  审计步 `model selector menu` 要求 `<N> of <N> menu rows visible`——菜单是
+  Default + 清单里每个 ACP 条目一行 + dsh + Custom Model，期望值由
+  `router::menu_labels().len()` 现算，加条目不用再改 `selftest.rs`。
 - 截图后可用 `node docs/ui-spec/pngpx.js /tmp/evobuddy-chat.png` 查看像素；
   侧栏 `#f7f7f7`、路由 `#ffffff` 是规格值。
 - `EB_FAKE_DEMO`：应打印 `fake-demo: finished`；取消/stop 那两次还要能看到
@@ -402,11 +421,12 @@ EB_ROWS_SHOT=/tmp/eb-rows.png EB_ROWS_FADE=/tmp/eb-rows-fade.png ./target/debug/
   <3s——降级冷却生效的证据。若把 `bridge.rs` 的 socket 超时去掉，20s 看门狗会
   打印 `hang-test: FAIL the app never recovered …` 并以 1 退出。端口被真实桥占住
   时换 `EVOBUDDY_BRIDGE_ADDR` 到空闲端口即可，不需要停掉真实桥。
-- ACP 探针（配方 24）：每个槽位先打印 `acp-probe: <id> -> <program> <args>`
-  （pi 那行应是 `npx --yes pi-acp@0.0.34`，除非 `EVOBUDDY_PI_ACP_BIN` 或全局
-  `pi-acp` 存在），成功再打印 `ok name=…` 与 `capabilities=…`、退出码 0；
-  agent 拒绝或可执行文件缺失是 1，槽位名打错是 2 并列出可选 id。2026-10-26 本机
-  四个槽位（配好登录的真实环境）都拿到 rc 0；未登录时 grok 会以 1 退出并报
+- ACP 探针（配方 24）：每个条目先打印 `acp-probe: <id> -> <program> <args>`，
+  成功再打印 `ok name=…` 与 `capabilities=…`、退出码 0；agent 拒绝、可执行文件
+  缺失或**未安装**是 1（未安装会打印 `not installed (looked for …)`），id 打错是 2
+  并列出可选 id。pi 那行在本机是 1：PATH 上没有 `pi-acp` 时槽位就是未安装，
+  **不再有 npx 兜底**。2026-12-14 本机 opencode / grok / jcode / minimax-code /
+  qoder 都拿到 rc 0（配好登录的真实环境）；未登录时 grok 会以 1 退出并报
   `no auth method id provided`——**探针必须用真实 `HOME` 跑**，grok/opencode 的登录态
   都在 `~/.grok`、`~/.opencode` 下，套上临时 `HOME` 的 harness 前缀会让它们"看起来
   没登录"。capability 明细见 [`docs/acp-agent.md`](acp-agent.md)

@@ -24,13 +24,93 @@ EVOBUDDY_ACP_AGENT=grok cargo run
 EVOBUDDY_ACP_AGENT=jcode cargo run
 
 # pi（**pi 自己没有 ACP 入口**，只有 `pi --mode rpc`；这一槽位跑第三方适配器
-#  pi-acp：PATH 上有 `pi-acp` 就用它，否则 `npx --yes pi-acp@0.0.34`）
+#  `pi-acp`，需要你自己装到 PATH 上——EvoBuddy 不代为下载或安装）
 EVOBUDDY_ACP_AGENT=pi cargo run
 
-# 任意 ACP agent：把 opencode 槽位指到可执行文件（参数固定为 `acp`，
-# 需要别的参数形状时用 wrapper 脚本）
-EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/path/to/acp-agent cargo run
+# 任意 ACP agent：往 ~/.evobuddy/agents.d/ 放一个条目（见「清单与 agents.d」），
+# 再用它的 id 选中；参数形状随便写，不需要升级宿主
+EVOBUDDY_ACP_AGENT=fake-acp cargo run
 ```
+
+## 清单与 `agents.d`
+
+agent 列表是一张数据表，编译进二进制：`crates/eb/data/agents.json`。`agents` 里的
+条目可以选、可以路由；每条声明 `commands`（有序候选，第一个存在的胜出）、`args`、
+可选的 `requires` / `home` / `hint` / `env` / `min_version` 与 `source`（`builtin` /
+`registry:<id>` / `user`）。
+
+解析规则：带 `/` 或绝对路径的候选按原样取用（`~` 展开），裸名字**只查 `PATH`**
+——不查当前目录，任务 workspace 里丢一个同名文件不能顶替真正的 agent。`requires`
+里的名字全部解析得到才算 `installed()`。
+
+**`home`：同名可执行文件不算证据。** 裸名字在 `PATH` 上谁都可能命中，所以条目可以
+声明该 agent 在 `$HOME` 下的状态目录（`~/` 或绝对路径，**精确匹配、任一命中即可**），
+声明了就必须有一个存在才算 `verified()`——`verified()` 决定 Settings 里给不给 radio、
+以及 candidate 会不会晋升进菜单。`installed()` / `launch()` 口径不变：已经选中的路由
+不会因为状态目录被删而失效，探针也仍能对未晋升条目握手。不声明 `home` 的条目不做
+校验（表格写 `home: not declared`），`agents.d` 的用户条目默认不声明；想跳过校验，把
+该 id 在 `agents.d` 里覆盖成不带 `home` 的条目即可。匹配必须精确：本机同时有
+`~/.opencodereview`、`~/.qodersec`、`~/.jcode-scratch-crosslink`、
+`~/.minimax-code-install-logs`，前缀匹配会把它们算成 `~/.opencode` / `~/.qoder` /
+`~/.jcode` / `~/.minimax-code`。
+
+`~/.evobuddy/agents.d/*.json` 在不改宿主的前提下增删条目：一个文件可以是单条，
+也可以是 `{"schema_version": 1, "agents": [...]}`。同 id 的用户条目**就地覆盖**
+内置条目（菜单位置不变），新 id 追加在末尾。坏文件只打一行警告后跳过，不影响
+启动。
+
+```bash
+cat > ~/.evobuddy/agents.d/fake-acp.json <<'EOF'
+{ "schema_version": 1, "id": "fake-acp", "label": "fake ACP",
+  "commands": ["/tmp/fake-acp-wrapper.sh"], "args": ["acp"],
+  "source": { "kind": "user" } }
+EOF
+EVOBUDDY_ACP_AGENT=fake-acp cargo run
+# 用完删掉这个文件，否则它会一直出现在菜单里。
+```
+
+EvoBuddy **不下载、不安装、不升级**任何 agent：清单里没有兜底安装命令，槽位
+不可用时 Settings 只显示 `hint`，探针以 1 退出。
+
+## 本机扫描（Settings → Agent presets → Rescan this machine）
+
+`crates/eb/src/agent_scan.rs` 扫本机有哪些 agent：**纯 `stat`，不 spawn 任何进程、
+不联网、不写文件**。它比 `agents` 的解析口径宽——`PATH`（只取绝对项）之外还查
+`~/.local/bin`、`~/.opencode/bin`、`~/.grok/bin`、`~/.minimax-code/bin`、
+`~/.bun/bin`、`~/.cargo/bin`、`~/.deno/bin`、`~/.volta/bin`、`~/.npm-global/bin`、
+`~/.local/share/pnpm`、`~/Library/pnpm`、`/opt/homebrew/bin`、`/usr/local/bin`、
+`/opt/local/bin`、nvm 的 `versions/node/*/bin`、fnm 的
+`node-versions/*/installation/bin`，以及 `NVM_BIN` / `FNM_MULTISHELL_PATH` /
+`PNPM_HOME` / `BUN_INSTALL` / `CARGO_HOME` / `NPM_CONFIG_PREFIX` / `VOLTA_HOME` /
+`APPDATA` / `LOCALAPPDATA` 指向的目录。命中要求是**可执行文件**（unix 看
+`mode & 0o111`），比 `installed()` 的 `is_file()` 口径严；扫描结果只用于显示，
+**不改变实际启动解析**（启动仍按 `commands` + `PATH` 走）。
+
+Settings → Agent presets 的 ACP 列表是**一张表**（`gtk::Grid`），不再分"可选的 agent"
+和"Detected"两摊——`pi not found` 不会和已装的混在一起，`claude` / `codex` 也不会
+另起一节：
+
+| 列 | 含义 |
+|---|---|
+| Agent | label、description、实际命令行、`home: …`（声明的状态目录里存在的那个；都没有则写 `home: none of … exists`，未声明写 `home: not declared`）；不可选时补一行原因（`On disk at …, but not on PATH …` 或 `<host> is installed at …, but its ACP entry point (…) is not. EvoBuddy never installs it for you.`）、`hint`、`source: …` |
+| Installed | 这台机器上有没有它的任何一部分（自己的 ACP 入口或它适配的宿主 CLI），来自 `agent_scan` |
+| ACP support | EvoBuddy 能不能真的起它：`commands` 与 `requires` 全部解析得到（`installed()`） |
+| Select | 两列都是 yes **且家目录校验通过**才给 radio；否则给一行原因 `not installed` / `no ACP entry point` / `home not found`，当前默认那行再补 ` · current default` |
+
+排序固定四档：**可选的在前**，其次是"能启动但家目录未证实"，再次是"在盘上但说不通
+ACP"，最后是"根本不在盘上"；每档内部保持清单顺序（`sort_by_key` 稳定）。`candidates`
+条目只要 `verified()` 为真就**晋升**进 `agents::all()`（可路由、进 composer 菜单），
+`agents::candidates()` 只剩没晋升的，所以同一条目不会同时出现在两处。
+
+本机实测：`claude`（Claude Code）与 `codex` 都在 `~/.nvm/versions/node/v22.22.0/bin`，
+但两者**自身都不说 ACP**（`--help` 里没有 acp），所以两行是 Installed=yes /
+ACP support=no，Select 列写 `no ACP entry point`——装不装 `claude-agent-acp` /
+`codex-acp` 由用户决定，EvoBuddy 不代劳；装好之后它们自动变成可选行，不必改清单。
+要把某个 candidate 提前变成可路由，写一条 `agents.d` 条目即可。
+
+状态行给出本次扫描的目录数与命中数（例：`Scanned 35 directories: 6 agent(s) on
+disk, 2 other CLI(s) detected.`）。点 **Rescan this machine** 只是重跑 `scan()` 并
+原地重绘整张表。
 
 ## 探针：`EB_ACP_PROBE`
 
@@ -39,24 +119,31 @@ EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/path/to/acp-agent cargo run
 GTK，但不进 `main` 的 GUI 分支）：
 
 ```bash
-EB_ACP_PROBE=1 ./target/debug/evobuddy      # 1 = 当前选中的槽位
-EB_ACP_PROBE=jcode ./target/debug/evobuddy  # 或指定 opencode/grok/jcode/pi
+EB_ACP_PROBE=1 ./target/debug/evobuddy      # 1 = 当前选中的条目
+EB_ACP_PROBE=jcode ./target/debug/evobuddy  # 或指定清单里的任一 id（agents.d 的也行）
+EB_ACP_PROBE=claude-acp ./target/debug/evobuddy  # 未晋升的 candidate 也能探（agents::lookup）
 ```
 
-退出码：0 握手完成、1 agent 拒绝/起不来、2 槽位名不存在。成功时打印 agent 自报名
-与 `agentCapabilities`，失败时打印协议错误原文（例：未登录的 grok 报
-`no auth method id provided`）。本机 2026-10-26 实测：
+退出码：0 握手完成、1 agent 拒绝/起不来/**未安装**、2 id 不在清单里（会列出可选
+id）。声明了 `home` 的条目会多打一行 `acp-probe: <id> home=~/.x`（都没有则
+`home=missing (…)`）——探针**不做**门控，照样握手，重名程序会不会说 ACP 正是它要
+暴露的东西。成功时打印 agent 自报名与 `agentCapabilities`，失败时打印协议错误原文
+（例：未登录的 grok 报 `no auth method id provided`）。本机 2026-12-14 实测
+（表驱动化之后，真实 `HOME`）：
 
-| 槽位 | 结果 | agent 自报 | 关键 capability |
+| id | 结果 | agent 自报 | 关键 capability |
 |---|---|---|---|
-| opencode | ✅ | OpenCode | `loadSession`、`mcpCapabilities.http`、`sessionCapabilities` 含 additionalDirectories/close/delete/fork/list/resume |
-| grok | ✅ | Grok Build | 四个槽位里唯一 `mcpCapabilities.sse=true`；`sessionCapabilities` 只有 close/list/resume；顶层多一个 `auth` |
+| opencode | ✅ | OpenCode | `loadSession`、`promptCapabilities.image/embeddedContext`、`mcpCapabilities.http`（sse=false）、`sessionCapabilities` 含 list/delete/additionalDirectories/resume/close |
+| grok | ✅ | Grok Build | 唯一 `mcpCapabilities.sse=true`；`sessionCapabilities` 只有 list/resume/close；顶层多一个 `auth`，`_meta` 带 `x.ai/hooks` |
 | jcode | ✅ | Jcode | `loadSession`、`promptCapabilities.image/embeddedContext`、`sessionCapabilities.resume/close`；MCP 只支持 stdio（http/sse 均 false） |
-| pi | ✅ | pi ACP adapter | `loadSession`、`promptCapabilities.image`；**无** `embeddedContext`，`sessionCapabilities` 只有 list/delete |
+| pi | ❌ 未安装 | — | 本机 PATH 上没有 `pi-acp`：探针打印 `not installed (looked for pi-acp)` 并以 1 退出。**不再有 npx 兜底** |
+| minimax-code | ✅ | MiniMax Code | `loadSession`、`promptCapabilities.image`；**无** `embeddedContext`；`mcpCapabilities.http/sse` 都 true；`sessionCapabilities` 只有 list/resume/close |
+| qoder | ✅ | Qoder CLI | `loadSession`、`promptCapabilities.image/embeddedContext`、`mcpCapabilities.http/sse`、`sessionCapabilities` 含 list/delete/additionalDirectories/resume/close；`_meta.qoder.promptQueueing` |
+| github-copilot-cli | ✅ | Copilot | `loadSession`、`promptCapabilities.image/embeddedContext`、`mcpCapabilities.http/sse`、`sessionCapabilities` 含 list/close。入口是 `copilot --acp --no-auto-update`（本机 1.0.78）：`--no-auto-update` 是为了不替用户升级 CLI |
 
 grok 那行是登录状态下测的：未登录时同一个命令以 1 退出并报
 `no auth method id provided`，登录或配 `EVOBUDDY_ACP_AUTH_METHOD` 后才是正常路径。
-四个槽位都还只发 text prompt——`image`/`embeddedContext` 是 agent 侧声明的能力，
+所有槽位都还只发 text prompt——`image`/`embeddedContext` 是 agent 侧声明的能力，
 宿主这侧尚未接上（见「已知限制」）。
 
 
@@ -127,8 +214,7 @@ agent 在 23.4 分钟（1403s）里**不发 `session/prompt` 的响应**，只�
 
 | 变量 | 必填 | 含义 |
 |---|---|---|
-| `EVOBUDDY_ACP_AGENT` | 否 | 一次性选择 ACP 实现：`opencode`（默认）、`grok`、`jcode`、`pi`；设置后强制走 ACP 路由（优先于 harness 的 Demo 强制） |
-| `EVOBUDDY_OPENCODE_BIN` / `EVOBUDDY_GROK_BIN` / `EVOBUDDY_JCODE_BIN` / `EVOBUDDY_PI_ACP_BIN` | 否 | 覆盖对应槽位的可执行文件（PATH 名字或绝对路径）；前三者参数形状固定（`acp` / `agent stdio` / `acp`），其他参数用 wrapper 脚本。`EVOBUDDY_PI_ACP_BIN` 覆盖的是**适配器**，不是 `pi` 本身 |
+| `EVOBUDDY_ACP_AGENT` | 否 | 一次性选择 ACP 实现：清单里的任一 id（默认 `opencode`），`agents.d` 里加的 id 也行；设置后强制走 ACP 路由（优先于 harness 的 Demo 强制） |
 | `EVOBUDDY_ACP_AUTH_METHOD` | 否 | `initialize` 后调用 `authenticate` 的 method id |
 | `EVOBUDDY_ACP_AUTO_APPROVE` | 否 | `1/true/yes` 时绕过权限弹窗自动 allow；默认弹窗让用户选 |
 | `EVOBUDDY_ACP_DEBUG` | 否 | 把 agent 的 stderr 转发到宿主 stderr |
@@ -290,16 +376,16 @@ JSON-RPC 生命周期：
   拒掉我们的 stdio MCP 列表（它的 schema 要 `env`/`headers` 数组与 `type`
   判别式）。插件既有的"拒绝即去掉 MCP 重试"路径（当初为 Grok 加的）让会话照常
   起来，代价是连接器缺失。jcode 同理只声明 `mcpCapabilities.http=false`。
-- **选 pi 槽位等于运行第三方适配器**：PATH 上没有 `pi-acp` 时，槽位解析为
-  `npx --yes pi-acp@0.0.34`，首次启动会联网下载并执行该包（缓存进 `~/_npx`）。
-  不选 pi 槽位就永远不会下载；想彻底避免 npx 路径就 `npm i -g pi-acp`（PATH 上
-  的 `pi-acp` 优先）或把 `EVOBUDDY_PI_ACP_BIN` 指到自己的副本。
+- **pi 槽位需要你自己装适配器**：pi 自身没有 ACP 入口，槽位只认 PATH 上的
+  `pi-acp`（并且 `pi` 本身也要在）。没有就是未安装——Settings 显示 `hint`、
+  探针以 1 退出。**EvoBuddy 不代为安装**：既不跑 `npx --yes pi-acp@…`，也不
+  `npm i -g`；要装就自己 `npm i -g pi-acp`。
 
 ## 截图 harness
 
 ```bash
 # fake ACP：确认协议/宿主/渲染链路，不依赖真实模型。
-# 路由只接受"槽位 + 可执行文件"，所以用 wrapper 把 fixture 塞进 opencode 槽位。
+# 用 wrapper 把 fixture 变成一个 agents.d 条目（参数形状随便写）。
 # 注意：agent 的 cwd 是任务 workspace，fixture 路径必须在创建 wrapper 时展开成
 # 绝对路径（heredoc 不加引号，`$@` 转义），不能在 wrapper 运行时求值。
 cd /path/to/evobuddy
@@ -308,12 +394,18 @@ cat > /tmp/fake-acp-wrapper.sh <<EOF
 exec python3 "$PWD/crates/plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py" "\\\$@"
 EOF
 chmod +x /tmp/fake-acp-wrapper.sh
-EVOBUDDY_ACP_AGENT=opencode EVOBUDDY_OPENCODE_BIN=/tmp/fake-acp-wrapper.sh \
+mkdir -p ~/.evobuddy/agents.d
+cat > ~/.evobuddy/agents.d/fake-acp.json <<'EOF'
+{ "schema_version": 1, "id": "fake-acp", "label": "fake ACP",
+  "commands": ["/tmp/fake-acp-wrapper.sh"], "args": ["acp"],
+  "source": { "kind": "user" } }
+EOF
+EVOBUDDY_ACP_AGENT=fake-acp \
 EVOBUDDY_ACP_AUTO_APPROVE=1 EB_ACP_DEMO=1 EB_NO_SCROLL=1 \
 EB_SHOT=/tmp/evobuddy-acp.png EB_SHOT_AFTER_MS=2500 \
 cargo run
 
-# 真实 agent：把 OPENCODE_BIN 换掉即可（默认就是本机 opencode）
+# 真实 agent：去掉 agents.d 条目即可（默认就是本机 opencode）
 ```
 
 `EB_ACP_DEMO=1` 只提交一次、不提前退出；`EB_SHOT_AFTER_MS` 让截图等到 agent
