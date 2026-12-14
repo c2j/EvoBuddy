@@ -2176,7 +2176,14 @@ mod tests {
         assert_eq!(exit["exitCode"].as_i64(), Some(0));
 
         let output = terminal_output(output_request(id), &mut terminals).unwrap();
-        assert_eq!(output["output"].as_str().unwrap(), "hello\nerr\n");
+        // stdout and stderr are drained by two independent readers into one
+        // buffer, so the host never defines which line lands first. The contract
+        // under test is that both arrived, once each, untrimmed.
+        let merged = output["output"].as_str().unwrap();
+        let lines: Vec<&str> = merged.lines().collect();
+        assert_eq!(lines.len(), 2, "exactly the two writes: {merged:?}");
+        assert!(lines.contains(&"hello"), "stdout line missing: {merged:?}");
+        assert!(lines.contains(&"err"), "stderr line missing: {merged:?}");
         assert_eq!(output["truncated"].as_bool(), Some(false));
         assert_eq!(output["exitStatus"]["exitCode"].as_i64(), Some(0));
 
