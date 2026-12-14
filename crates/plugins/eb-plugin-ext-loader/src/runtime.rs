@@ -44,6 +44,12 @@ const WRITE_QUEUE: usize = 8;
 /// [`SHUTDOWN_TIMEOUT`] so a backed-up plugin still gets its courtesy window
 /// and the kill that follows it.
 const WRITE_DEADLINE: Duration = Duration::from_millis(500);
+/// How often a running plugin's *process* is checked, apart from its pipes.
+/// `read_loop` already reports an exit as soon as stdout closes; this covers the
+/// one case it cannot see — a plugin that leaves stdout open in a child of its
+/// own, which otherwise holds `Ready` over a dead process forever. Half a second
+/// is far below what a user notices and costs one wakeup per running plugin.
+const LIVENESS_POLL: Duration = Duration::from_millis(500);
 
 /// Protocol version this host speaks. Negotiated in `system.init`.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -537,6 +543,47 @@ impl PluginRuntime {
             .spawn(move || runtime.write_loop(stdin, queue))
             .expect("spawn plugin writer");
         *self.transport.lock().unwrap() = Some(Transport { writer, managed });
+        self.spawn_liveness_poller(managed);
+    }
+
+    /// Watches the process rather than the pipes. A plugin that forks something
+    /// inheriting its stdout keeps `read_loop` blocked on a read that never
+    /// returns EOF, so the phase would stay `Ready` with no process behind it and
+    /// every later call would wait out the RPC timeout. `die` ignores a phase that
+    /// is already `Stopped`/`Dead`, so an ordinary shutdown just ends this thread.
+    fn spawn_liveness_poller(&self, managed: eb_api::process::ManagedPid) {
+        let runtime = self.this();
+        std::thread::Builder::new()
+            .name(format!("evobuddy-plugin-reap-{}", self.discovered.manifest.id))
+            .spawn(move || loop {
+                std::thread::sleep(LIVENESS_POLL);
+                // A stop took the transport, or a restart installed a newer child
+                // that is not this thread's to watch. Either way this pass is the
+                // last one worth running.
+                if !runtime.transport_holds(managed) {
+                    return;
+                }
+                match runtime.supervisor.poll_managed(managed) {
+                    Some(false) => {
+                        runtime.die("plugin process exited");
+                        return;
+                    }
+                    Some(true) => {}
+                    // No answer is not evidence of death; asking again would be
+                    // a poll loop with nothing to learn.
+                    None => return,
+                }
+            })
+            .expect("spawn plugin liveness poller");
+    }
+
+    /// Whether the published transport is still the one carrying `managed`.
+    fn transport_holds(&self, managed: eb_api::process::ManagedPid) -> bool {
+        self.transport
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|transport| transport.managed == managed)
     }
 
     fn write_loop(&self, mut stdin: ChildStdin, queue: Receiver<Vec<u8>>) {
@@ -1041,6 +1088,17 @@ mod tests {
         fn list_managed(&self, _plugin_id: &str) -> Vec<ManagedProcessInfo> {
             Vec::new()
         }
+        fn poll_managed(&self, pid: ManagedPidU) -> Option<bool> {
+            let mut children = self.children.lock().unwrap();
+            let Some(child) = children.get_mut(&pid) else {
+                return Some(false);
+            };
+            let exited = child.try_wait().ok().flatten().is_some();
+            if exited {
+                children.remove(&pid);
+            }
+            Some(!exited)
+        }
     }
 
     fn fixture_runtime() -> (Arc<PluginRuntime>, Arc<TestSupervisor>) {
@@ -1234,6 +1292,52 @@ mod tests {
         }
         let failure = invoke(&runtime, "ping").unwrap_err();
         assert_eq!(failure.code, -32000);
+    }
+
+    /// The case `read_loop` cannot see: the plugin exits but leaves its stdout
+    /// open in a child, so no EOF ever arrives. Only the process poll moves it off
+    /// `Ready` — no rescan, no shutdown, and no 60-second RPC timeout in between.
+    #[test]
+    fn a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, sup) = fixture_runtime();
+        runtime.ensure_started().expect("fixture starts");
+        let managed = runtime
+            .transport
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|transport| transport.managed)
+            .expect("transport after start");
+        // Not `invoke`, which would sit on RPC_TIMEOUT waiting for a frame that
+        // this branch deliberately never sends.
+        let _ = runtime.request(
+            "rpc.invoke",
+            json!({ "cmd": "leak", "args": {} }),
+            Duration::from_millis(300),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Phase::Dead(reason) = runtime.phase() {
+                assert!(reason.contains("exited"), "{reason}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the poller never took the plugin off Ready: {:?}",
+                runtime.phase()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            runtime.transport.lock().unwrap().is_none(),
+            "the dead channel is closed"
+        );
+        assert_eq!(
+            sup.poll_managed(managed),
+            Some(false),
+            "and the process was reaped rather than left behind"
+        );
     }
 
     /// A stop that lands while a start is in flight used to be overwritten: the

@@ -77,6 +77,17 @@ pub trait ProcessSupervisor: Send + Sync + 'static {
     ) -> Result<ManagedChild, String>;
     fn stop_managed(&self, pid: ManagedPid) -> Result<(), String>;
     fn list_managed(&self, plugin_id: &str) -> Vec<ManagedProcessInfo>;
+    /// Ask one child directly whether it is still alive, reaping it if it
+    /// exited. This is the only liveness question that does not depend on a
+    /// pipe closing: a plugin that leaves its stdout open in a grandchild keeps
+    /// an otherwise dead process looking connected.
+    ///
+    /// `None` means "this supervisor cannot say", which callers must read as
+    /// *no evidence* rather than as a death notice. It is also the default, so
+    /// an implementation that never learned to poll simply never answers.
+    fn poll_managed(&self, _pid: ManagedPid) -> Option<bool> {
+        None
+    }
 }
 
 fn supervisor_key() -> TypeKey {

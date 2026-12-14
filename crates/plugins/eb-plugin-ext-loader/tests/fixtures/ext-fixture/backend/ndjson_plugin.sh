@@ -2,8 +2,8 @@
 # Minimal NDJSON JSON-RPC fixture for the ext-loader tests. Speaks just enough
 # of the protocol: echoes the request id back on every response, sleeps on
 # "slow", floods stderr on "flood", emits one notification on "emit", answers
-# the file-reference commands, forwards the host.action commands, and exits on
-# "exit".
+# the file-reference commands, forwards the host.action commands, exits on
+# "exit", and exits with the pipe left open on "leak".
 id_of() {
     printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
 }
@@ -104,6 +104,12 @@ while IFS= read -r line; do
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"boom"}}\n' "$id"
             ;;
         *'"cmd":"exit"'*)
+            exit 0
+            ;;
+        *'"cmd":"leak"'*)
+            # Exit while a child of ours still holds the stdout pipe open, so the
+            # host's reader never sees EOF. The process is gone either way.
+            ( sleep 5 ) &
             exit 0
             ;;
         *)
