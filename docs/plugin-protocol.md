@@ -366,10 +366,12 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   因此停读的客户端积压的是**一条会自己结束的流**，而不是宿主内存，`emit()` 也不会
   反过来卡住 ext-loader 的事件线程。`serve_sse` 另有 5s `set_write_timeout`
   （`set_read_timeout` 管不到写），写不进就断流并归还 §3.2 的槽位。
-* **已知边界：回收是被动的。** `phase()` 只读存储的状态，子进程的 `waitpid` 只在
-  `list_managed()` 与 `shutdown()` 里做，所以一个自己退出的插件会先以僵尸留在登记表里，
-  等下一次扫描或宿主退出才被收。`killpg` 不会漏（卸载与 `shutdown_all` 都会自己发），
-  滞后的只是显示与 reap。缺一个周期性 reaper，留待 Step 2 与 per-plugin origin 一起处理。
+* **回收有两条路，不靠下一次扫描。** 快路径是 `read_loop` 读到 stdout EOF；慢路径是每个在册插件一条
+  500 ms 的存活轮询（§2.3），它问的是进程而不是管道，所以"后端 fork 出继承 stdout 的子进程后自己退出"
+  这种 EOF 永不到达的情形也会在半秒内变成 `Dead`。`waitpid` 由轮询者经 `poll_managed` 顺手做掉，条目随即
+  从登记表摘除，因此既不留僵尸也不再算在册进程。`killpg` 本来就不会漏（卸载与 `shutdown_all` 都会自己发）。
+  仍然存在的边界是：supervisor 答不上来时（`poll_managed` 的默认实现返回 `None`）轮询线程只是结束，
+  不会替它判死；`list_managed` 目前也只有测试在用。
 
 ---
 
