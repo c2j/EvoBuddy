@@ -551,15 +551,32 @@ impl PluginRuntime {
     /// returns EOF, so the phase would stay `Ready` with no process behind it and
     /// every later call would wait out the RPC timeout. `die` ignores a phase that
     /// is already `Stopped`/`Dead`, so an ordinary shutdown just ends this thread.
+    ///
+    /// KNOWN RACE, kept as a note rather than a fix (review 留档): the identity
+    /// guard and the death verdict are separate lock acquisitions. A pass can read
+    /// `transport_holds(managed)` as true, then lose the transport to a stop, then
+    /// still reach `die()` — and `die()` cannot filter that out on the phase,
+    /// because after a stop the phase is `Stopped` (it does nothing, which is the
+    /// lucky case) or, if a start won, `Starting`/`Ready` again, which it acts on.
+    /// What saves the child today is object identity, not this loop: a hot
+    /// replacement builds a *new* `PluginRuntime` and retires the old one
+    /// (`Registry::sync`), so the stale verdict lands on an object that owns no
+    /// live transport, at worst emitting a `plugin.crashed` event for a plugin the
+    /// user replaced. If this runtime were ever restarted in place — `shutdown()`
+    /// then `warm()` on the same `Arc`, which nothing in this file prevents — the
+    /// same sliver tears down the new session instead. Closing it means carrying
+    /// `managed` into `die()` and re-checking `transport_holds` under the phase
+    /// lock, and deciding what a poller that loses should report.
     fn spawn_liveness_poller(&self, managed: eb_api::process::ManagedPid) {
         let runtime = self.this();
         std::thread::Builder::new()
             .name(format!("evobuddy-plugin-reap-{}", self.discovered.manifest.id))
             .spawn(move || loop {
                 std::thread::sleep(LIVENESS_POLL);
-                // A stop took the transport, or a restart installed a newer child
-                // that is not this thread's to watch. Either way this pass is the
-                // last one worth running.
+                // A stop or a hot replacement took the transport, so this pass is
+                // the last one worth running. The replacement being a *different*
+                // runtime is what keeps a stale verdict off a healthy child; see
+                // the KNOWN RACE note on `spawn_liveness_poller`.
                 if !runtime.transport_holds(managed) {
                     return;
                 }

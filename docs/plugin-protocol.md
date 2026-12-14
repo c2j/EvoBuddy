@@ -270,7 +270,10 @@ token 是按插件 id 派生的（§3），派生错了页面就是 404，而 `s
 “抽屉关了”是假的。
 
 **抽屉宽度的规则**（Step 2 修）：`chat_drawer_width(pane) = min(CHAT_DRAWER_WIDTH_MAX,
-pane/2 - SASH)`，抽屉最多拿面板的一半；会话视图进抽屉时 `Composer::set_compact(true)` 把三个
+pane/2 - SASH)`，抽屉最多拿面板的一半。这两个常量不是一条区间：`CHAT_DRAWER_WIDTH_MAX` 是挂载时
+的上限，`CHAT_DRAWER_REST_WIDTH`（420）只是抽屉空着时的请求值——窄面板下挂载宽度会低于它，
+`chat_drawer_never_takes_more_than_half_the_pane` 里钉住了这一点，免得日后再把它当最小宽度改名回去。
+会话视图进抽屉时 `Composer::set_compact(true)` 把三个
 pill 标签省略号化（用 `max_width_chars`，**不是** `width_chars`——后者把最小宽度一起抬上去，
 抽屉反而更宽），并让 AI 提示换行。1440 窗口实测：修前 `drawer_w=1005 surface_w=154` 且腿退出 1，
 修后 `drawer_w=560 surface_w=599` 且 `plugin: assertions passed (9 steps)`。

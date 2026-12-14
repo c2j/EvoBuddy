@@ -2510,7 +2510,7 @@ impl Views {
             if let Some(pane) = self.pane(&old) {
                 pane.drawer.remove(&conv);
                 pane.drawer.set_visible(false);
-                pane.drawer.set_size_request(spec::CHAT_DRAWER_WIDTH_MIN, -1);
+                pane.drawer.set_size_request(spec::CHAT_DRAWER_REST_WIDTH, -1);
             }
             self.stack.add_named(&conv, "conversation");
             conv.set_size_request(-1, -1);
@@ -2814,8 +2814,11 @@ impl Views {
 
 /// The chat drawer's share of a workbench pane: what the compacted conversation
 /// asks for (`spec::CHAT_DRAWER_WIDTH_MAX`), but never more than half the pane, so
-/// a plugin keeps the majority of its own surface at any window size. The request
-/// is a floor for GTK; the mount leg asserts the allocation it actually produced.
+/// a plugin keeps the majority of its own surface at any window size. The half-pane
+/// clamp is the tight end — on a narrow pane this returns *less* than
+/// `spec::CHAT_DRAWER_REST_WIDTH`, which is the resting request of an empty drawer
+/// and not a minimum for a mounted one. The request is a floor for GTK; the mount
+/// leg asserts the allocation it actually produced.
 fn chat_drawer_width(pane_width: i32) -> i32 {
     spec::CHAT_DRAWER_WIDTH_MAX.min(pane_width / 2 - spec::SASH)
 }
@@ -3077,7 +3080,7 @@ fn workbench_pane(
     }
 
     let drawer = vbox(0);
-    drawer.set_size_request(spec::CHAT_DRAWER_WIDTH_MIN, -1);
+    drawer.set_size_request(spec::CHAT_DRAWER_REST_WIDTH, -1);
     drawer.set_hexpand(false);
     // `window.show_all()` runs *after* the startup panes are built, and a plain
     // `set_visible(false)` does not survive it: the empty drawer came back
@@ -4682,6 +4685,9 @@ mod tests {
         assert_eq!(chat_drawer_width(2400), spec::CHAT_DRAWER_WIDTH_MAX);
         // A narrow window cuts the drawer before it cuts the plugin in half.
         assert_eq!(chat_drawer_width(700), 346);
+        // And that cut goes below the empty drawer's resting request, which is why
+        // the rest width is not named a minimum: a mounted drawer may be narrower.
+        assert!(chat_drawer_width(700) < spec::CHAT_DRAWER_REST_WIDTH);
         for pane in 700..=3200 {
             assert!(
                 chat_drawer_width(pane) <= pane / 2,

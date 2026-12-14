@@ -153,7 +153,17 @@ int main(void) {
      leave this window mapped, holding the write end of its own stdout open so
      the host could never observe it exiting. Arming the signal in the helper
      rather than in the spawner also covers a helper started by hand, which is
-     how an embed failure gets isolated on a machine. */
+     how an embed failure gets isolated on a machine.
+
+     PREMISE, and it is load-bearing: PR_SET_PDEATHSIG watches the *thread* that
+     spawned us, not the process. So this only means "dies with the host" while
+     the spawner is the GTK main thread, which lives as long as the process does.
+     Today it is: present() in preview_linux.rs runs on the main thread (its HOST
+     map is a thread_local, so it could not run anywhere else) and calls
+     spawn_helper() from there. If a future change ever spawns this helper from a
+     worker thread — a UI idle callback on a pool, say — the helper starts dying
+     when that thread ends, and this arm must move to a setpgid/parent-pid poll
+     instead of relying on PDEATHSIG. */
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
     fputs("evobuddy-helper: PR_SET_PDEATHSIG failed, this window will not die with its host\n",
           stderr);
