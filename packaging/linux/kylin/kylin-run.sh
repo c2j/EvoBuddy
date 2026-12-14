@@ -91,8 +91,71 @@ timeout 300 env DISPLAY=$disp HOME="$mhome" EB_PLUGIN_MOUNT="$msrc/hello-workben
   EB_PLUGIN_SHOTS="$shots_mount" EB_ASSERT=1 "$prefix/run" >"$leg_log" 2>&1
 echo "  leg exit: $? (124 = the host never finished the seven steps)"
 sed 's/^/  /' "$leg_log"
-kill $grab 2>/dev/null; kill $xpid 2>/dev/null; wait $grab 2>/dev/null
-pkill -f eb-preview-helper 2>/dev/null; rm -f /tmp/.X99-lock
+kill $grab 2>/dev/null; wait $grab 2>/dev/null
+echo "  helpers this host left behind: $(ps -ef | grep -c '[e]b-preview-helper')"
+# Xvfb stays up for this: the helper refuses to run without an X11 display, and
+# the two probes below are the ones a killed host cannot fake.
+echo "== helper lifecycle (the helper this run extracted) =="
+helper=/tmp/evobuddy-preview-$(id -u)/eb-preview-helper
+if [ -x "$helper" ]; then
+  probe=$(mktemp -d)
+  # 1. Closing stdin is the host saying the pane is gone. The helper used to drop
+  #    its stdin watch and stay mapped forever, holding its own stdout open.
+  mkfifo "$probe/in"
+  # `exec` so the pid we kill is the one holding the pipe open: a plain `sleep`
+  # inside a subshell would survive its parent and the helper would see no EOF.
+  ( printf 'PLUG_URL http://127.0.0.1:1/\n'; exec sleep 120 ) > "$probe/in" & writer=$!
+  DISPLAY=:99 GDK_BACKEND=x11 "$helper" < "$probe/in" > "$probe/out" 2> "$probe/err" & hpid=$!
+  n=0
+  while [ $n -lt 50 ] && ! grep -q '^PLUG ' "$probe/out" 2>/dev/null; do
+    sleep 0.2; n=$((n + 1))
+  done
+  if ! grep -q '^PLUG ' "$probe/out" 2>/dev/null; then
+    echo "  SKIP: no PLUG line — $(tr '\n' ' ' < "$probe/out")$(tail -1 "$probe/err" 2>/dev/null)"
+  else
+    kill $writer 2>/dev/null; wait $writer 2>/dev/null
+    n=0
+    while [ $n -lt 30 ] && kill -0 $hpid 2>/dev/null; do sleep 0.2; n=$((n + 1)); done
+    if kill -0 $hpid 2>/dev/null; then
+      echo "  FAIL: the helper outlived its stdin (pid $hpid still mapped)"
+    else
+      wait $hpid; echo "  ok: closing stdin ended the helper with $?"
+    fi
+  fi
+  kill $writer 2>/dev/null
+  # 2. A host killed outright runs no teardown at all, so the window has to be tied
+  #    to its spawner by PR_SET_PDEATHSIG. Only the helper is a child of `$parent`
+  #    here — the pipe stays open in this shell, so this probe cannot pass on the
+  #    EOF path above.
+  mkfifo "$probe/in2"
+  ( printf 'PLUG_URL http://127.0.0.1:1/\n'; exec sleep 120 ) > "$probe/in2" & writer2=$!
+  ( DISPLAY=:99 GDK_BACKEND=x11 "$helper" < "$probe/in2" > "$probe/out2" 2>/dev/null &
+    echo $! > "$probe/h2"
+    wait ) & parent=$!
+  n=0
+  while [ $n -lt 50 ] && ! grep -q '^PLUG ' "$probe/out2" 2>/dev/null; do
+    sleep 0.2; n=$((n + 1))
+  done
+  h2=$(cat "$probe/h2" 2>/dev/null)
+  if [ -z "$h2" ] || ! grep -q '^PLUG ' "$probe/out2" 2>/dev/null; then
+    echo "  SKIP: the second helper never embedded"
+  else
+    kill -9 $parent 2>/dev/null; wait $parent 2>/dev/null
+    n=0
+    while [ $n -lt 20 ] && kill -0 $h2 2>/dev/null; do sleep 0.2; n=$((n + 1)); done
+    if kill -0 $h2 2>/dev/null; then
+      echo "  FAIL: the helper survived a SIGKILL of its parent (pid $h2)"
+    else
+      echo "  ok: the helper died with its parent"
+    fi
+  fi
+  kill $hpid $h2 $writer2 2>/dev/null
+  rm -rf "$probe"
+else
+  echo "  SKIP: $helper was never extracted — run the mount leg above first"
+fi
+echo "  helpers after both probes: $(ps -ef | grep -c '[e]b-preview-helper')"
+pkill -f eb-preview-helper 2>/dev/null; kill $xpid 2>/dev/null; rm -f /tmp/.X99-lock
 distinct=$shots_mount/x11-distinct
 mkdir -p "$distinct"
 md5sum "$frames"/*.png 2>/dev/null | awk '!seen[$1]++ {print $2}' | while read -r f; do

@@ -1,14 +1,17 @@
 /* Linux preview helper. Spawned for the web preview, not for
    EB_PREVIEW=native. Links GTK only. WebKitGTK is dlopened from the
    system; 2.28 and newer continue (older 2.x releases are refused). The
-   preview URL arrives on stdin and is never printed. */
+   preview URL arrives on stdin and is never printed. This process belongs to
+   that pipe: it exits when the pipe closes, and with its host either way. */
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 
 #include <dlfcn.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 static GtkWidget *g_plug;
@@ -106,9 +109,17 @@ static void wake_page(void) {
   if (g_load_uri && g_url[0]) g_load_uri(g_web, g_url);
 }
 
+/* Leaving the main loop is the only thing that closes the plug window. A watch
+   that merely detaches leaves an embedded helper mapped forever, still holding
+   the write end of its own stdout, so the host cannot observe it exiting. */
+static gboolean quit_helper(void) {
+  gtk_main_quit();
+  return FALSE;
+}
+
 static gboolean on_stdin(GIOChannel *channel, GIOCondition cond, gpointer data) {
   (void)data;
-  if (cond & (G_IO_HUP | G_IO_ERR)) return FALSE;
+  if (cond & (G_IO_HUP | G_IO_ERR)) return quit_helper();
   for (;;) {
     char *line = NULL;
     GError *err = NULL;
@@ -120,7 +131,9 @@ static gboolean on_stdin(GIOChannel *channel, GIOCondition cond, gpointer data) 
       continue;
     }
     if (err) g_error_free(err);
-    return status != G_IO_STATUS_EOF;
+    /* EOF means the host closed the pipe, which is what it does when the pane
+       this window sits in goes away. Any other failure is unrecoverable too. */
+    return quit_helper();
   }
 }
 
@@ -135,6 +148,19 @@ int main(void) {
      starts so the web process inherits it. `overwrite` is 0, so an explicit
      value from the host — including 0 — still wins. */
   setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
+
+  /* Nothing here can learn that the host is gone: an abrupt host death used to
+     leave this window mapped, holding the write end of its own stdout open so
+     the host could never observe it exiting. Arming the signal in the helper
+     rather than in the spawner also covers a helper started by hand, which is
+     how an embed failure gets isolated on a machine. */
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+    fputs("evobuddy-helper: PR_SET_PDEATHSIG failed, this window will not die with its host\n",
+          stderr);
+  }
+  /* A parent that died before the signal was armed is already gone: init adopted
+     us and no death signal can arrive any more. */
+  if (getppid() == 1) return 2;
 
   if (read_line(STDIN_FILENO, g_url, sizeof g_url) != 0 || strncmp(g_url, "PLUG_URL ", 9) != 0) {
     say("REFUSE no-url");
