@@ -92,7 +92,12 @@ timeout 300 env DISPLAY=$disp HOME="$mhome" EB_PLUGIN_MOUNT="$msrc/hello-workben
 echo "  leg exit: $? (124 = the host never finished the seven steps)"
 sed 's/^/  /' "$leg_log"
 kill $grab 2>/dev/null; wait $grab 2>/dev/null
-echo "  helpers this host left behind: $(ps -ef | grep -c '[e]b-preview')"
+# A container whose init does not reap leaves finished helpers as `Z`, and those
+# are not leaks: count only the ones still running.
+live_helpers() {
+  ps -eo stat=,args= | awk '/[e]b-preview/ && substr($1, 1, 1) != "Z" { n++ } END { print n + 0 }'
+}
+echo "  helpers this host left behind: $(live_helpers)"
 # Xvfb stays up for this: the helper refuses to run without an X11 display, and
 # the two probes below are the ones a killed host cannot fake.
 echo "== helper lifecycle (the helper this run extracted) =="
@@ -161,7 +166,7 @@ if [ -x "$helper" ]; then
 else
   echo "  SKIP: $helper was never extracted — run the mount leg above first"
 fi
-echo "  helpers after both probes: $(ps -ef | grep -c '[e]b-preview')"
+echo "  helpers after both probes: $(live_helpers)"
 pkill -f eb-preview-helper 2>/dev/null; kill $xpid 2>/dev/null; rm -f /tmp/.X99-lock
 distinct=$shots_mount/x11-distinct
 mkdir -p "$distinct"

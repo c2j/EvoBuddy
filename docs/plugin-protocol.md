@@ -104,6 +104,14 @@ Windows 用 Job Object，宿主退出时整组回收。
 兜底自启。`Ready` 与 `Degraded` 都可正常调用，只是能力集不同（§2.6）。进程退出后相位转
 `Dead`，后续 invoke 立即失败。宿主退出时对所有运行时 `shutdown_all()`。
 
+“进程退出”有两条独立的检测路径。**快路径**是 `read_loop` 读到 stdout EOF；**慢路径**是每个在册插件
+一条 500 ms 的存活轮询，它问的是进程而不是管道（`ProcessSupervisor::poll_managed`，§5）。后者专为
+「后端 fork 出一个继承了自己 stdout 的子进程，随后自身退出」这种 EOF 永不到达的情形：在此之前，
+宿主会一直把 `Ready` 挂在一个死进程上，每次调用都要等满 60 s RPC 超时，插件页的徽标仍写着「就绪」
+（正确读数是 `Dead` → 「已退出」，§2.7 的徽标表）。轮询到退出时 supervisor 顺手 `waitpid` 回收并把
+条目从在册表里摘掉，因此自杀的后端既不留僵尸，也不再算在册进程；宿主答不上来（`None`，契约的默认
+实现）时轮询者**不**据此判定死亡，而是结束这条轮询线程。
+
 ### 2.4 错误码
 
 | code | 来源 | 含义 |
@@ -383,6 +391,11 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
   溢写、认领与能力裁剪、`host.action` 的同一套 type 校验与拒绝事件），
   `vite build` 产物不含它。
 * 纯协议调试：向 `bin/<backend> --stdio` 管道喂 NDJSON；后端读到 stdin EOF 后 join 工作线程再退出。
+* 页面宿主 `eb-preview-helper` 的归属：它只属于那条 stdin 管道——管道一关就退出 GTK 主循环，并且自己
+  武装 `PR_SET_PDEATHSIG`，所以宿主被硬杀（没有任何收尾路径）时窗口跟着消失。宿主把该二进制解到
+  `/tmp/evobuddy-preview-$(id -u)/`，手工喂它一行 `PLUG_URL <url>` 是区分“系统 WebKit 坏了”与
+  “我们的嵌入坏了”最省事的办法；`packaging/linux/kylin/kylin-run.sh` 末尾的 `helper lifecycle`
+  段把这两条各做成一个探针，在容器与真机上都跑得到。
 
 ---
 
@@ -411,6 +424,8 @@ SSE 连接在进入流池时**主动归还短连接名额**，因此长连接不
 | M1.10 | `SidecarSpec.cwd` = 插件根 | loader 用例断言子进程 cwd；示例后端用相对路径自检 |
 | M2.1 | §2.7 的“面板要等下次启动”边界被移除 + `crates/eb/src/{shell,sidebar,selftest}.rs`、`packaging/linux/kylin/kylin-run.sh` | 宿主运行中装插件：一次重新扫描就得到 `row=Some(5) visible=true surface=true`，点开是 `stack=workbench:hello-workbench`；卸载收回行与面板（`surface=false`、`helper_children=0 backend_children=0`）且**不重启宿主**；再扫描行回到**同一索引**。macOS debug 构建与麒麟桌面 V10 SP1 容器各自 `plugin: assertions passed (7 steps)`（`EB_ASSERT=1`、腿退出 0），九步 `EB_PLUGIN_FLOW` 无退化，Linux 产物符号上限仍 `GLIBC_2.28`。真机、纯 Wayland、Win10 未点验 |
 | M2.2 | §4「token 认证的是服务器」这条边界移除 + `crates/eb/src/plugin_web_server.rs`、`crates/eb/Cargo.toml`（`sha2`）、`selftest.rs` 挂载腿的 `page=` | token 变成 `SHA-256(server_secret ‖ plugin_id)` 前 16 字节，`capability_path` 用路径里的 id 现场重算再常量时间比对，不匹配即 404（与坏 token 同形状，枚举不出装了哪些插件）。用例 `a_plugin_token_only_reaches_its_own_plugin` 逐条打 A-token→B 的静态/桥接/深链/`rpc`/`action`/`events` 与反向，`tokens_are_derived_from_the_secret_and_the_id` 管派生本身；macOS 与 glibc-2.28 aarch64（release）各 13/13，workspace 262/0，合规清单无变化。挂载腿新增 `page=200/689B`，麒麟桌面容器与发布 tarball 两种形态都过，符号上限仍 `GLIBC_2.28`。**未做**：每插件独立端口（真 origin 隔离）、后端侧越权、真机点验 |
+
+| M2.3 | §2.3 的“退出只靠管道 EOF”边界移除 + `crates/eb-api/src/process.rs`（`poll_managed`）、`crates/eb/src/process_supervisor.rs`、`crates/plugins/eb-plugin-ext-loader/src/runtime.rs`、`crates/eb/src/preview_helper_linux.c`、`packaging/linux/kylin/kylin-run.sh` | 后端 fork 出继承 stdout 的子进程后自杀，宿主仍能在 **500 ms 轮询**里按进程本身判定 `Dead("plugin process exited")`，徽标从「就绪」变「已退出」，不再让每次调用等满 60 s；supervisor 顺手 `waitpid` 回收并摘掉在册条目。helper 侧：管道关闭即 `gtk_main_quit()`，并自武装 `PR_SET_PDEATHSIG`（含 `getppid()==1` 的接管兜底）。用例 `poll_managed_reaps_a_self_exited_child_and_forgets_it`、`a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan`；麒麟桌面容器新增两段 helper 探针（改前字节 FAIL/SURVIVED，改后 ok），真机与 Win10 未点验 |
 
 Step 1 整体仍有一处**本机不可验证**：M1.4 的验收口径要求参考实例跑在 Kylin（glibc 2.28 /
 Wayland）与 Win10 上；R12 的 Win10 CI 腿也未证明（Windows job 不编译该路径）。这两项应记为
@@ -503,3 +518,63 @@ glibc-2.28 编译、麒麟服务器 V10（无 X）与麒麟桌面 V10 SP1（Xvfb
 * **仍未验证**：真机上这条 `page=` 断言；后端侧越权（后端仍以宿主权限运行，读本插件之外的目录不受本
   节约束）；每插件独立 origin（端口仍共享，A 可对 B 做流量压力）；以及 S2.1 那份未验证清单原样保留。
   日志与像素带哈希在 `../evobuddy-kylin-kit-0590d1c/evidence-s22/PROVENANCE.md`。
+
+**Step 2.3（二进制 head `0c6332f`，腿脚本 head `27ea2f6`，2026-12-14）的退出回收**：本轮不动协议，
+只补两处生命周期——§2.3 的"进程死了但管道没断"，和 §5 的 helper 归属。
+
+* 现状核对先推翻了一个想当然：后端自杀**本来**就能发现，`read_loop` 读到 stdout EOF 即
+  `die("plugin closed stdout")`。缺口是**只依赖管道**：夹具新增 `{"cmd":"leak"}` 分支，fork 一个持有
+  stdout 的 `sleep 5` 再 `exit 0`，管道永不 EOF，宿主于是把 `Ready` 挂在死进程上、每次调用等满 60 s。
+  修法是给每个在册插件一条 500 ms 存活轮询，问的是进程（`poll_managed` → `try_wait`）而不是管道。
+* 契约用**带默认实现的方法**扩展（`None`＝"这个 supervisor 答不上来"＝**没有证据**，轮询线程据此退出
+  而不判死），所以既有实现与 mock 一字未改仍在编译。回收后 supervisor 把进程组置空并从在册表摘除条目
+  （与 `list_managed` 同一条 pid 复用规则），因此自杀的后端既不留僵尸也不再算在册进程，随后的
+  `stop_managed` 返回 `Err`（调用方本就忽略）。`list_managed` 目前**只有测试在用**，所以摘除条目没有
+  生产侧行为可依赖——这点记下来，别把它当成已接线的能力。
+* 两条用例：`poll_managed_reaps_a_self_exited_child_and_forgets_it`（活的 `sleep 30` 得 `Some(true)`；
+  自退的轮询到 `Some(false)` 且答案稳定、行消失、`stop_managed` 报错）和
+  `a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan`——后者**故意不走 `invoke`**（那会坐满
+  60 s 超时），改用带 300 ms 的 `request`，再断言相位是 `Dead` 且理由串含 `exited`：只有轮询者会给这个
+  词，管道路径满足不了它，所以用例非空洞。**macOS workspace 门 264 passed / 0 failed**（S2.2 是 262，
+  多的正是这两条）；glibc-2.28 aarch64 的 release 容器里 ext-loader `60 passed / 0 failed`、
+  `process_supervisor::` 单独跑 `10 passed / 0 failed`，两条新用例都按名字通过。
+* helper 侧把归属写进进程自己：stdin 的 EOF/HUP/ERR 一律 `gtk_main_quit()`（只摘 watch 会让窗口永久
+  mapped，还握着自己的 stdout 写端——那正是腿脚本必须落文件而不是接 `sed` 的原因），并在 `main()` 里
+  自武装 `PR_SET_PDEATHSIG=SIGKILL`，加 `getppid()==1` 的接管兜底。武装点选在 helper 而不是 spawn 侧，
+  因为 §5 记的排查路径是"手工喂它一行 `PLUG_URL`"，那条路上根本没有宿主。
+* A/B 是真对着两份字节做的（探针脚本 `helper-ab-probes.sh`，容器内 `Xvfb :99`）：改前的 helper
+  md5 `357f65fa004f8de97b4f10fd7447a55f`，`nm -D` 里 `prctl` 与 `gtk_main_quit` 命中 **0** →
+  `probe1 FAIL: the helper outlived its stdin (state Sl)`、`probe2 FAIL: the helper survived a SIGKILL
+  of its parent (state Sl)`；腿解出来的那份 md5 `fb8ca7a49de075eb597369082d1f3218`（两个符号各命中 1）→
+  两条都 `ok`。
+* 判"死"要看进程状态而不是 `kill -0`：容器里 PID 1 不回收子进程，被杀的 helper 留成 `Z`/`<defunct>`，
+  而 `kill -0` 对僵尸仍返回真——第一轮据此把**修好之后**的字节报成了 FAIL。改读 `ps -o stat=`（空或
+  `Z` 前缀即已死）后同一条腿报 `ok: the helper died with its parent (left as Z here: no reaper in this
+  init)`；残留计数同理只数没退出的（脚本里的 `live_helpers()`），否则我诊断期间攒下的 29 个僵尸会被
+  当成泄漏。真宿主不会这样：`read_helper` 走 `child.wait()`。
+* 腿（重启容器后的干净起点，`helpers before the leg: 0`）：麒麟桌面 V10 SP1 的 `desktop-leg.log` 是
+  `leg exit: 0` + `plugin: assertions passed (7 steps)`，`3-workbench` 读到 `helper_children=1
+  backend_children=1 page=200/689B`，四条 selftest 与九步 `EB_PLUGIN_FLOW` 同过，两条 helper 探针 `ok`，
+  `helpers this host left behind: 0` 与 `helpers after both probes: 0`，根窗口连拍 19 帧 / 7 种整帧渲染；
+  树版与 AppImage 的十张 PNG 本轮逐字节相同。发布 tarball 解出来再跑（`published-tarball-mount-leg.log`）：
+  `bin/evobuddy` md5 与包内一致 `2a257bd85ddfcad500b52929c3b54afb`、上限 `GLIBC_2.28`、`leg exit: 0` +
+  七步 + `page=200/689B`，腿后 `helpers still live: 0` 且插件根为空。macOS debug 构建同样七步
+  `page=200/689B`，`helper_children=0` 是这条路径本来就不经 XEmbed helper。
+* 像素侧没退化：侧栏那一格的原始 RGB 带哈希仍是同一组稳定值——`af082adc`（无行）→ `7dc2d33a`（装盘中）
+  → `e90504c4`（有行）→ `7dc2d33a`（卸载后）→ `e90504c4`（重扫回同一行），边界处另有 `d7111d86`、
+  `0ed6f4fc` 两个只活一两帧的过渡读数。
+* 下限与供应链没动：本轮零新增依赖，`generate_compliance.py` 重跑后
+  `git diff --exit-code SBOM.json THIRD_PARTY_NOTICES.md` 干净；包内与 tarball 内 `evobuddy` 上限仍
+  `GLIBC_2.28`（`2.17×137 / 2.18 / 2.25 / 2.27 / 2.28`，无 ≥2.29），helper 新引用的符号在 `GLIBC_2.17`；
+  麒麟服务器 V10 SP3（glibc 2.28，无 X 无 GTK）腿 `unresolved: 0`、走到 GTK 才因无显示停下且没有
+  `GLIBC_2.xx not found`，握手 + 4 条 `event.emit` 正常。
+* **一条与本步无关的容器缺口**：release 容器里整个 `evobuddy` bin 的 `custom_model::` 有 7 条不过
+  （两条 `the turn never finished` 超时 + 五条共享 `mode_lock` 被毒化后的 `PoisonError` 级联，`--test-threads=1`
+  重跑同样如此）。这些用例用 `python3` 起 mock HTTP 服务（容器是 3.7.3，且整轮跑在模拟层上），而自
+  `888ba29..0c6332f` 只改了六个文件，其中没有 `custom_model.rs`；同一组
+  用例在 macOS 原生 158/0。容器侧这 7 条记为**未通过**，不当作被本轮覆盖。
+* **仍未验证 / 未做**：真机（UKUI 的 GTK 模块、fcitx、显卡字体路径）上跑这两条 helper 探针；纯 Wayland
+  （XEmbed 不适用）；Win10；页面内部的桥接点击；以及 **S2.3c**——X11 下 `gtk::Switch` 在合成点击里从不
+  翻转（`selftest.rs` 的 `click()` 把坐标写死成 `x=1, y=1`），本轮没修，§2.7 的开关点验仍按未证明对待。
+  日志、改前/改后两份 helper 字节、七张挂载腿 PNG 加根窗口连拍与带哈希清单在
+  `../evobuddy-kylin-kit-0c6332f/evidence-s23/PROVENANCE.md`。
