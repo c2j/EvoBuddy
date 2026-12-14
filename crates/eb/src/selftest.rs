@@ -2080,6 +2080,11 @@ fn mount_fail(message: &str) {
 /// the WebView fetches it. A pane can mount and look right while its capability URL
 /// 404s, because the URL is derived per plugin (§3), so this is the only leg that
 /// notices. Returns `(status, body)`; `Err` is the failure reason.
+///
+/// Harness-only by construction: this is a private helper of `selftest`, and the
+/// blocking connect with its 5s read timeout is priced for a leg that runs when
+/// `EB_PLUGIN_MOUNT` is set. Nothing outside the assertion legs may reach it, and a
+/// production page read must go through the async bridge instead of a UI thread.
 fn fetch_workbench_page(plugin_id: &str) -> Result<(u16, String), String> {
     let url = crate::plugin_web_server::workbench_url(plugin_id).ok_or("no workbench URL")?;
     let (authority, path) = url
