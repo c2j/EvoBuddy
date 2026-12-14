@@ -1873,6 +1873,10 @@ fn build_steps() -> Vec<Step> {
 // return the row to the index it held before: rows are appended and hidden rather
 // than removed, which is what keeps every other row's click landing where it did.
 // The installed copy is deleted at the end so the run leaves no plugin behind.
+// Steps 4 and 5 slide the chat drawer in and out through the pane's own state and
+// compare the widths the pane was actually given, because an uncapped drawer
+// squeezes the plugin to a strip while the route, the surface and the process
+// count all stay green.
 // Screenshots go to `EB_PLUGIN_SHOTS`, or the temp dir when that is unset.
 
 /// What the mount leg carries between steps: where the plugin came from, where it
@@ -1892,6 +1896,8 @@ enum MountExpect {
     OnDiskOnly,
     Mounted,
     Workbench,
+    DrawerOn,
+    DrawerOff,
     Unmounted,
     Remounted,
     DiskClear,
@@ -1959,14 +1965,18 @@ fn start_mount_flow(
         let state = state.clone();
         Rc::new(move |_| mount_cleanup(&state))
     };
+    let drawer_on: Rc<dyn Fn(&Views)> = Rc::new(|views| views.set_chat_drawer(true));
+    let drawer_off: Rc<dyn Fn(&Views)> = Rc::new(|views| views.set_chat_drawer(false));
     let steps: Vec<PluginFlow> = vec![
         flow("0-clean", 300, open_page, MountExpect::OnDiskOnly),
         flow("1-install", 600, install, MountExpect::OnDiskOnly),
         flow("2-rescan", 900, rescan.clone(), MountExpect::Mounted),
         flow("3-workbench", 2500, open_workbench, MountExpect::Workbench),
-        flow("4-unload", 900, uninstall, MountExpect::Unmounted),
-        flow("5-rescan-back", 900, rescan, MountExpect::Remounted),
-        flow("6-cleanup", 400, cleanup, MountExpect::DiskClear),
+        flow("4-drawer-on", 1200, drawer_on, MountExpect::DrawerOn),
+        flow("5-drawer-off", 1200, drawer_off, MountExpect::DrawerOff),
+        flow("6-unload", 900, uninstall, MountExpect::Unmounted),
+        flow("7-rescan-back", 900, rescan, MountExpect::Remounted),
+        flow("8-cleanup", 400, cleanup, MountExpect::DiskClear),
     ];
     drive_plugin_flow(
         views.clone(),
@@ -2108,6 +2118,10 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
         .unwrap_or(false);
     let surface = id.as_deref().is_some_and(|id| views.has_surface(id));
     let pane_shown = id.as_deref().is_some_and(|id| views.surface_shown(id));
+    let (pane_w, surface_w, drawer_w, drawer_shown) = id
+        .as_deref()
+        .and_then(|id| views.pane_geometry(id))
+        .unwrap_or((-1, -1, -1, false));
     let mut page_note = String::new();
     let installed = state.install.borrow().is_some();
     let on_disk = id
@@ -2163,6 +2177,33 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
                 }
                 None => mount_fail("no plugin id, so no page to fetch"),
             }
+            if surface_w <= 0 {
+                mount_fail(&format!("the visible workbench surface was allocated {surface_w}px"));
+            }
+        }
+        // The drawer is the one part of a workbench pane whose width the
+        // conversation decides unless the host caps it, and an uncapped drawer
+        // leaves the plugin a strip while every other column still reads green.
+        MountExpect::DrawerOn => {
+            if !drawer_shown || drawer_w <= 0 {
+                mount_fail(&format!(
+                    "the chat drawer was opened but is shown={drawer_shown} at {drawer_w}px"
+                ));
+            }
+            if surface_w < drawer_w {
+                mount_fail(&format!(
+                    "the chat drawer took {drawer_w}px and left the workbench surface {surface_w}px"
+                ));
+            }
+        }
+        MountExpect::DrawerOff => {
+            // A hidden widget keeps its last allocation, so closing is judged on
+            // visibility; the width column still reports that stale value.
+            if drawer_shown {
+                mount_fail(&format!(
+                    "the chat drawer is still shown after closing ({drawer_w}px)"
+                ));
+            }
         }
         MountExpect::Unmounted => {
             if surface || visible {
@@ -2202,6 +2243,7 @@ fn observe_mount(views: &Views, state: &MountState, expect: MountExpect) -> Stri
     let id = id.unwrap_or_default();
     format!(
         "id={id:?} row={row:?} visible={visible} surface={surface} pane_shown={pane_shown} stack={shown} on_disk={on_disk} \
+         pane_w={pane_w} surface_w={surface_w} drawer_w={drawer_w} drawer_shown={drawer_shown} \
          helper_children={helper} backend_children={} backend_cmds={backends:?}{page_note}",
         backends.len(),
     )

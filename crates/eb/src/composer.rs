@@ -159,6 +159,14 @@ pub struct Composer {
     workspace_button: Option<gtk::Button>,
     model_label: gtk::Label,
     model_choice: Rc<Cell<usize>>,
+    /// The Chat variant's permission pill text, kept so `set_compact` can
+    /// ellipsize it. `None` on Welcome, where the row has the whole page width.
+    permission_label: Option<gtk::Label>,
+    /// The AI notice under the Chat card, kept for the same reason.
+    input_notice: Option<gtk::Label>,
+    /// Last state handed to `set_compact`, so a repaint does not re-queue a
+    /// relayout of the whole pane.
+    compact: Rc<Cell<bool>>,
     usage: Option<UsageWidget>,
 }
 
@@ -227,6 +235,8 @@ impl Composer {
         let mut workspace_button: Option<gtk::Button> = None;
         let mut model_label = gtk::Label::new(None);
         let mut model_choice = Rc::new(Cell::new(model));
+        let mut permission_label: Option<gtk::Label> = None;
+        let mut input_notice: Option<gtk::Label> = None;
         let (toolbar, enhance) = match variant {
             Variant::Welcome => {
                 let (bar, label, choice) =
@@ -236,20 +246,22 @@ impl Composer {
                 (bar, hidden_enhance())
             }
             Variant::Chat => {
-                let (bar, enhance, ws_pill, ws_label, ws_choice, m_label, m_choice) = chat_toolbar(
-                    permission,
-                    model,
-                    space_index,
-                    &send,
-                    &usage.button,
-                    &wiring,
-                    contribs,
-                );
+                let (bar, enhance, ws_pill, ws_label, ws_choice, m_label, m_choice, perm_label) =
+                    chat_toolbar(
+                        permission,
+                        model,
+                        space_index,
+                        &send,
+                        &usage.button,
+                        &wiring,
+                        contribs,
+                    );
                 workspace_button = Some(ws_pill);
                 workspace_label = Some(ws_label);
                 workspace_choice = ws_choice;
                 model_label = m_label;
                 model_choice = m_choice;
+                permission_label = Some(perm_label);
                 (bar, enhance)
             }
         };
@@ -266,12 +278,14 @@ impl Composer {
             workspace_label = Some(label);
             workspace_choice = choice;
             footer.pack_start(&button, false, false, 0);
-            footer.pack_start(
-                &pill("◇", contribs.menu("permission"), permission, Picker::Permission, &wiring),
-                false,
-                false,
-                0,
+            let (perm_pill, _) = pill(
+                "◇",
+                contribs.menu("permission"),
+                permission,
+                Picker::Permission,
+                &wiring,
             );
+            footer.pack_start(&perm_pill, false, false, 0);
         }
 
         // ---- what surrounds the card ---------------------------------------
@@ -298,6 +312,7 @@ impl Composer {
                 let notice = gtk::Label::new(Some(spec::CHAT_NOTICE));
                 class(&notice, "eb-input-notice");
                 notice.set_xalign(0.5);
+                input_notice = Some(notice.clone());
                 area.pack_start(&notice, false, false, 0);
 
                 area
@@ -388,6 +403,9 @@ impl Composer {
             workspace_button,
             model_label,
             model_choice,
+            permission_label,
+            input_notice,
+            compact: Rc::new(Cell::new(false)),
             usage: if matches!(variant, Variant::Chat) {
                 Some(usage)
             } else {
@@ -463,6 +481,38 @@ impl Composer {
         self.workspace_choice.set(index);
         if let Some(label) = &self.workspace_label {
             label.set_text(name);
+        }
+    }
+
+    /// Tighten the composer for a narrow column. A `GtkBox` hands a non-expanding
+    /// child its *natural* width whenever there is room, and that natural is the sum
+    /// of its children's — so the three pill labels alone decided how much of a
+    /// plugin's pane the chat drawer took. Ellipsising them (and letting the AI
+    /// notice wrap) is what takes the column from 677px to 557px at the captured
+    /// 1440 window, and with the drawer's own width math from 87% of the pane to 48%
+    /// — while keeping every picker visible and clickable, because hiding the
+    /// permission control to buy width would not be acceptable.
+    pub fn set_compact(&self, compact: bool) {
+        if self.compact.replace(compact) == compact {
+            return;
+        }
+        let mode = if compact {
+            gtk::pango::EllipsizeMode::End
+        } else {
+            gtk::pango::EllipsizeMode::None
+        };
+        let mut labels: Vec<&gtk::Label> = vec![&self.model_label];
+        labels.extend(self.workspace_label.as_ref());
+        labels.extend(self.permission_label.as_ref());
+        for label in &labels {
+            label.set_ellipsize(mode);
+            // `max_width_chars` alone: `width_chars` would also raise the
+            // *minimum*, and the drawer would grow to pay for it.
+            label.set_max_width_chars(if compact { 8 } else { -1 });
+        }
+        if let Some(notice) = &self.input_notice {
+            notice.set_line_wrap(compact);
+            notice.set_lines(if compact { 2 } else { -1 });
         }
     }
 
@@ -652,6 +702,7 @@ fn chat_toolbar(
     Rc<Cell<usize>>,
     gtk::Label,
     Rc<Cell<usize>>,
+    gtk::Label,
 ) {
     let bar = hbox(8);
     class(&bar, "eb-composer-toolbar");
@@ -667,12 +718,9 @@ fn chat_toolbar(
     let (ws_pill, workspace_label, workspace_choice) =
         workspace_pill(space_index, wiring);
     left.pack_start(&ws_pill, false, false, 0);
-    left.pack_start(
-        &pill("◇", contribs.menu("permission"), permission, Picker::Permission, wiring),
-        false,
-        false,
-        0,
-    );
+    let (perm_pill, permission_label) =
+        pill("◇", contribs.menu("permission"), permission, Picker::Permission, wiring);
+    left.pack_start(&perm_pill, false, false, 0);
     left.pack_start(&context_button(wiring), false, false, 0);
     bar.pack_start(&left, true, true, 0);
 
@@ -699,6 +747,7 @@ fn chat_toolbar(
         workspace_choice,
         model_label,
         model_choice,
+        permission_label,
     )
 }
 
@@ -810,7 +859,7 @@ fn pill(
     selected: usize,
     picker: Picker,
     wiring: &Wiring,
-) -> gtk::Button {
+) -> (gtk::Button, gtk::Label) {
     let button = flat_button("eb-pill");
     button.set_valign(gtk::Align::Center);
 
@@ -838,7 +887,7 @@ fn pill(
     };
 
     attach_menu(&button, items, choice, gtk::PositionType::Top, on_pick);
-    button
+    (button, label)
 }
 
 /// A square glyph button that opens a menu with no persistent selection: the

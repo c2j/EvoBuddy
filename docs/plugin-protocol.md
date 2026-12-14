@@ -258,6 +258,26 @@ WKWebView 所以恒为 0），`backend_children=` 只数插件自己的 stdio �
 token 是按插件 id 派生的（§3），派生错了页面就是 404，而 `surface=`/`stack=` 与 GTK 快照都看不出来，
 所以这条断言只在这里成立：非 200 或响应体里没有 `<html` 即 `EB_ASSERT` 退出 1。
 
+挂载腿现在是**九步**：`3-workbench` 之后插入 `4-drawer-on` 与 `5-drawer-off`，走
+`Views::set_chat_drawer()`——即面板上那颗 Chat 按钮改的同一份状态（合成点击不可靠，要证的
+是点完之后的布局），然后才卸载、再扫描、清理。每一步多打印四列**分配到的像素**而不是请求值：
+`pane_w=`、`surface_w=`、`drawer_w=`、`drawer_shown=`。它们不是装饰：GTK3 的
+`set_size_request` 只是下限、没有 max-width，而抽屉里装的是整个会话视图，它会按自己的自然宽度
+把插槽撑开、把插件挤成一条，同时 `stack=`、`surface=`、`pane_shown=` 和两个进程计数全都绿。
+`4-drawer-on` 因此断言 `drawer_w>0` 且 `surface_w>=drawer_w`；`5-drawer-off` 断言的是
+`drawer_shown=false`——藏起来的控件仍保留上一次的分配，`drawer_w=` 会停在一个旧值上，拿它判
+“抽屉关了”是假的。
+
+**抽屉宽度的规则**（Step 2 修）：`chat_drawer_width(pane) = min(CHAT_DRAWER_WIDTH_MAX,
+pane/2 - SASH)`，抽屉最多拿面板的一半；会话视图进抽屉时 `Composer::set_compact(true)` 把三个
+pill 标签省略号化（用 `max_width_chars`，**不是** `width_chars`——后者把最小宽度一起抬上去，
+抽屉反而更宽），并让 AI 提示换行。1440 窗口实测：修前 `drawer_w=1005 surface_w=154` 且腿退出 1，
+修后 `drawer_w=560 surface_w=599` 且 `plugin: assertions passed (9 steps)`。
+`eb-workbench-chat` / `eb-workbench-title` 此前在仓库里**没有任何 CSS 规则**，继承主题默认按钮，
+所以那颗 Chat 比插件自己的标题还显眼；现在按 `button.eb-icon` 的 ghost 样式收紧成 12px 药丸，
+抽屉打开时再叠一个 `eb-workbench-chat-on`（状态类由 `refresh` 依据 `drawer_owner` 上，而不是
+依据点击——草稿也能自己把抽屉拉开）。
+
 
 ---
 

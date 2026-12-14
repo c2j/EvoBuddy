@@ -90,6 +90,16 @@ pub const MESSAGE_GUTTER: i32 = spacing::SPACING_9;
 /// with the panel open the pane itself is 580 and the card 532/531.
 pub const CHAT_INPUT_AREA_WIDTH_CLOSED: i32 = 832;
 
+/// The workbench chat drawer's width band (§3.4). Both ends are measured on the
+/// compact composer (`Composer::set_compact`) rather than invented: 395 is the
+/// narrowest the conversation column can be drawn with every picker still visible,
+/// 557 is the width it asks for at the captured 1440 window. The cap also keeps a
+/// plugin the majority of its own pane, which a `size_request` alone cannot do
+/// because GTK3 reads a request as a minimum and has no max-width — the mount leg
+/// asserts the allocation the drawer actually got instead of trusting either end.
+pub const CHAT_DRAWER_WIDTH_MIN: i32 = 420;
+pub const CHAT_DRAWER_WIDTH_MAX: i32 = 560;
+
 // ------------------------------------------------------------- welcome page
 
 /// Hero top at y=127, content body starting at y=64.

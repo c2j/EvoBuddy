@@ -238,6 +238,42 @@ button.eb-user:hover {
   padding: 0 16px 0 24px;
 }
 
+/* Workbench pane chrome (plugins contribute the page, the host draws this bar).
+ * Both classes are shell-side only, so nothing in a plugin manifest depends on
+ * them. The label is 13px/600 secondary — a caption for the pane, not a second
+ * task title competing with `.eb-chat-title` — and the drawer toggle is a 12px
+ * ghost pill: the previous unstyled button inherited the theme's chunky
+ * default, which read as the loudest thing in a pane the plugin owns. */
+.eb-workbench-title {
+  color: @eb_text_secondary;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+button.eb-workbench-chat {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  padding: 0 10px;
+  min-width: 0;
+  min-height: 26px;
+  border-radius: 13px;
+  color: @eb_text_secondary;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+button.eb-workbench-chat:hover {
+  background-color: @eb_icon_hover_bg;
+  color: @eb_text_primary;
+}
+
+button.eb-workbench-chat:active,
+button.eb-workbench-chat.eb-workbench-chat-on {
+  background-color: @bg_tertiary;
+  color: @eb_text_primary;
+}
+
 /* centred column, 800px wide */
 .eb-column {
   min-width: 800px;

@@ -1948,6 +1948,30 @@ impl Views {
         self.pane(id).is_some_and(|pane| pane.surface.is_visible())
     }
 
+    /// What a mounted pane actually got: `(pane, surface, drawer)` widths in pixels
+    /// plus whether the drawer is shown. The drawer slot only ever asks for a
+    /// *floor* and GTK3 has no max-width, so the reparented conversation decides
+    /// how wide it gets; a hidden widget also keeps its last allocation, which is
+    /// why the open/closed state is reported separately from the width. A workbench
+    /// squeezed to a strip looks normal in every other log line.
+    pub fn pane_geometry(&self, id: &str) -> Option<(i32, i32, i32, bool)> {
+        let pane = self.pane(id)?;
+        Some((
+            pane.root.allocation().width(),
+            pane.surface.allocation().width(),
+            pane.drawer.allocation().width(),
+            pane.drawer.is_visible(),
+        ))
+    }
+
+    /// Slide the chat drawer in or out through the same state the pane's Chat
+    /// button flips. Synthetic pointer clicks cannot be relied on to toggle a
+    /// control, and it is the resulting layout that needs proving.
+    pub fn set_chat_drawer(&self, open: bool) {
+        self.chat_drawer.set(open);
+        self.refresher.request();
+    }
+
     /// Every mounted pane, in a stable order, so a repaint presents and dismisses
     /// surfaces the same way each pass.
     fn mounted_panes(&self) -> Vec<(String, Rc<WorkbenchPane>)> {
@@ -2455,8 +2479,9 @@ impl Views {
             *self.presented_workbench.borrow_mut() = None;
         }
 
-        // The chat drawer reparents `conversation.root` into the active
-        // workbench's 400px slot — the view itself is never rebuilt.
+        // The chat drawer reparents `conversation.root` into the active workbench's
+        // bounded slot — the view itself is never rebuilt, only the request on the
+        // box that holds it changes.
         let want_drawer = self.chat_drawer.get()
             && active_workbench.as_ref().is_some_and(|id| {
                 self.pane_spec(id).is_some_and(|spec| spec.allow_chat_drawer)
@@ -2485,6 +2510,7 @@ impl Views {
             if let Some(pane) = self.pane(&old) {
                 pane.drawer.remove(&conv);
                 pane.drawer.set_visible(false);
+                pane.drawer.set_size_request(spec::CHAT_DRAWER_WIDTH_MIN, -1);
             }
             self.stack.add_named(&conv, "conversation");
             conv.set_size_request(-1, -1);
@@ -2492,6 +2518,21 @@ impl Views {
             *self.drawer_owner.borrow_mut() = None;
         }
         let conv_in_drawer = self.drawer_owner.borrow().is_some();
+        // The composer has to shrink with the column it was moved into; its pill
+        // labels are the whole reason an earlier cap on the slot did nothing.
+        self.chat_composer.set_compact(conv_in_drawer);
+        // The toggle reads as engaged from the state that moved the view, not from
+        // the click: a pending draft opens the drawer on its own (§3.4).
+        for (id, pane) in &panes {
+            if let Some(toggle) = &pane.chat_toggle {
+                let ctx = toggle.style_context();
+                if self.drawer_owner.borrow().as_deref() == Some(id.as_str()) {
+                    ctx.add_class("eb-workbench-chat-on");
+                } else {
+                    ctx.remove_class("eb-workbench-chat-on");
+                }
+            }
+        }
 
         // GtkStack measures every *visible* child, so leaving the landing
         // column's 800px minimum on screen would stop the conversation pane
@@ -2709,7 +2750,20 @@ impl Views {
         // the scroller scrolls horizontally, so it advertises its own minimum
         // (`min_content_width`, 1) and never the child's.
         let pane_width = sash - sidebar;
-        let message_width = adaptive_message_width(pane_width, open);
+        // Inside a workbench drawer the conversation is a side column, not the
+        // page. Left on the page math it still asks for its 752 column and 832
+        // input band plus centring margins, and a `size_request` on the slot is
+        // only a floor — GTK3 has no max-width to refuse the child. The plugin is
+        // what shrinks, which is the one failure mode a screenshot of the pane
+        // cannot show.
+        let drawer_width = conv_in_drawer.then(|| chat_drawer_width(pane_width));
+        if let (Some(width), Some(owner)) = (drawer_width, self.drawer_owner.borrow().as_deref()) {
+            if let Some(pane) = self.pane(owner) {
+                pane.drawer.set_size_request(width, -1);
+            }
+        }
+        let column_width = drawer_width.unwrap_or(pane_width);
+        let message_width = adaptive_message_width(column_width, open);
         self.conversation
             .scroll
             .set_max_content_width(message_width);
@@ -2718,15 +2772,27 @@ impl Views {
             .set_size_request(message_width, -1);
         // The composer tracks the message column so a wide layout does not
         // leave the input card stranded at its own fixed width. The 80 is
-        // the closed card's own padding band (832 area vs 752 column).
-        let input_width = if open {
-            spec::CONVERSATION_WIDTH
-        } else {
-            message_width + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED)
+        // the closed card's own padding band (832 area vs 752 column). In a
+        // drawer the card fills the slot instead: centring it would only ask
+        // the drawer for more width than it has.
+        let input_width = match drawer_width {
+            Some(width) => width,
+            None if open => spec::CONVERSATION_WIDTH,
+            None => message_width + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED),
         };
-        let input_margin = ((pane_width - input_width) / 2).max(0);
+        let input_margin = ((column_width - input_width) / 2).max(0);
         self.chat_composer.root.set_margin_start(input_margin);
         self.chat_composer.root.set_margin_end(input_margin);
+        if drawer_width.is_some() && std::env::var_os("EB_DEBUG").is_some() {
+            // The number the drawer's request cannot enforce: GTK allocates a
+            // non-expanding box its natural width, so this is what the plugin is
+            // left competing with.
+            eprintln!(
+                "drawer: slot={:?} conv={:?} margin={input_margin}",
+                drawer_width,
+                self.conversation.root.preferred_width(),
+            );
+        }
         if debug {
             eprintln!(
                 "refresh: done in {:.1}ms (shown={shown} children={} sidebar={:.1} conv={:.1} detail={:.1})",
@@ -2738,6 +2804,14 @@ impl Views {
             );
         }
     }
+}
+
+/// The chat drawer's share of a workbench pane: what the compacted conversation
+/// asks for (`spec::CHAT_DRAWER_WIDTH_MAX`), but never more than half the pane, so
+/// a plugin keeps the majority of its own surface at any window size. The request
+/// is a floor for GTK; the mount leg asserts the allocation it actually produced.
+fn chat_drawer_width(pane_width: i32) -> i32 {
+    spec::CHAT_DRAWER_WIDTH_MAX.min(pane_width / 2 - spec::SASH)
 }
 
 /// The message column width for one pane width.
@@ -2893,7 +2967,7 @@ fn unbuilt_pane(reveal: &Rc<dyn Fn()>) -> Unbuilt {
 
 /// One stack child per `WorkbenchSpec`: a slim topbar (sidebar reveal,
 /// plugin title, optional chat-drawer toggle) over the web surface, plus a
-/// 400px drawer slot the conversation view can move into.
+/// bounded drawer slot the conversation view can move into.
 ///
 /// The surface host is created once here. macOS overlays a `WKWebView` on
 /// `surface`; Windows parents a WebView2 to a `DrawingArea`; Linux packs an
@@ -2995,7 +3069,7 @@ fn workbench_pane(
     }
 
     let drawer = vbox(0);
-    drawer.set_size_request(400, -1);
+    drawer.set_size_request(spec::CHAT_DRAWER_WIDTH_MIN, -1);
     drawer.set_hexpand(false);
     drawer.set_visible(false);
     body.pack_start(&drawer.clone(), false, false, 0);
@@ -4563,7 +4637,7 @@ fn fill_library(container: &gtk::Box, refresher: &Refresher, store: &Store) {
 
 #[cfg(test)]
 mod tests {
-    use super::adaptive_message_width;
+    use super::{adaptive_message_width, chat_drawer_width};
 
     /// The replica geometry must be untouched at captured window sizes, and
     /// wide panes must actually gain width instead of centering a 752px
@@ -4582,6 +4656,27 @@ mod tests {
         assert_eq!(adaptive_message_width(600, false), 600);
         // The artifact-open branch keeps its measured 500.
         assert_eq!(adaptive_message_width(1640, true), 500);
+    }
+
+    /// The drawer is a guest in a plugin's pane: it takes the width the compacted
+    /// conversation needs and never more than half the pane. Without a cap the
+    /// conversation's own natural width decides, which is what squeezed the plugin.
+    #[test]
+    fn chat_drawer_never_takes_more_than_half_the_pane() {
+        use crate::spec;
+        // The captured 1440 window gives a mounted plugin a 1159px pane.
+        assert_eq!(chat_drawer_width(1159), spec::CHAT_DRAWER_WIDTH_MAX);
+        // A wider window grows the surface, not the drawer.
+        assert_eq!(chat_drawer_width(2400), spec::CHAT_DRAWER_WIDTH_MAX);
+        // A narrow window cuts the drawer before it cuts the plugin in half.
+        assert_eq!(chat_drawer_width(700), 346);
+        for pane in 700..=3200 {
+            assert!(
+                chat_drawer_width(pane) <= pane / 2,
+                "a {pane}px pane gave the drawer {}px",
+                chat_drawer_width(pane)
+            );
+        }
     }
 
     use super::*;

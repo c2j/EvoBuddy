@@ -21,6 +21,13 @@
 `sha256sum app/bin/evobuddy`，再跑挂载腿，日志里必须出现 `pane_shown=true`，缺这一列就说明宿主比 `22f8582` 旧。
 定位过程与像素对照见 `evidence-s24/PROVENANCE.md`。
 
+挂载腿从这一版起是**九步**：`3-workbench` 之后加 `4-drawer-on`、`5-drawer-off`（把面板右上角的
+Chat 抽屉拉开再收回），每步多打印 `pane_w=` / `surface_w=` / `drawer_w=` / `drawer_shown=`。
+要看的正是这四列：抽屉里装的是整个会话视图，GTK3 又只有下限没有上限，旧宿主会让它按自己的自然
+宽度把插件挤成一条——1440 窗口实测 `drawer_w=1005 surface_w=154`，且 `EB_ASSERT` 退出 1；
+这一版实测 `drawer_w=560 surface_w=599`（`plugin: assertions passed (9 steps)`）。
+若你跑出的 `4-drawer-on` 是 `surface_w < drawer_w`，说明手上的宿主早于这一版。
+
 **这一版内置了麒麟真机的合成开关**：helper 在 GTK 启动前非覆盖式设 `WEBKIT_DISABLE_COMPOSITING_MODE=1`。
 第一轮真机反馈是"只有标题、正文空白"，stderr `[evobuddy] preview web process crashed`——那台机器的 WebKitGTK 2.38.6
 一开硬件加速合成就杀自己的 Web 进程。现在不需要在命令前加任何环境变量；要恢复硬件合成（例如换了 GPU 栈）就在宿主环境里

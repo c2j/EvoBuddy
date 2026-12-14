@@ -89,7 +89,7 @@ grab=$!
 leg_log=$shots_mount/leg.log
 timeout 300 env DISPLAY=$disp HOME="$mhome" EB_PLUGIN_MOUNT="$msrc/hello-workbench" \
   EB_PLUGIN_SHOTS="$shots_mount" EB_ASSERT=1 "$prefix/run" >"$leg_log" 2>&1
-echo "  leg exit: $? (124 = the host never finished the seven steps)"
+echo "  leg exit: $? (124 = the host never finished the nine steps)"
 sed 's/^/  /' "$leg_log"
 kill $grab 2>/dev/null; wait $grab 2>/dev/null
 # A container whose init does not reap leaves finished helpers as `Z`, and those
