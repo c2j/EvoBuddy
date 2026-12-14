@@ -92,7 +92,7 @@ timeout 300 env DISPLAY=$disp HOME="$mhome" EB_PLUGIN_MOUNT="$msrc/hello-workben
 echo "  leg exit: $? (124 = the host never finished the seven steps)"
 sed 's/^/  /' "$leg_log"
 kill $grab 2>/dev/null; wait $grab 2>/dev/null
-echo "  helpers this host left behind: $(ps -ef | grep -c '[e]b-preview-helper')"
+echo "  helpers this host left behind: $(ps -ef | grep -c '[e]b-preview')"
 # Xvfb stays up for this: the helper refuses to run without an X11 display, and
 # the two probes below are the ones a killed host cannot fake.
 echo "== helper lifecycle (the helper this run extracted) =="
@@ -141,20 +141,27 @@ if [ -x "$helper" ]; then
     echo "  SKIP: the second helper never embedded"
   else
     kill -9 $parent 2>/dev/null; wait $parent 2>/dev/null
+    # The helper is no longer anyone's child once its spawner dies, and a
+    # container init that does not reap leaves it as `Z`. A zombie is the death
+    # this probe is about — `kill -0` alone would call it a survivor.
     n=0
-    while [ $n -lt 20 ] && kill -0 $h2 2>/dev/null; do sleep 0.2; n=$((n + 1)); done
-    if kill -0 $h2 2>/dev/null; then
-      echo "  FAIL: the helper survived a SIGKILL of its parent (pid $h2)"
-    else
-      echo "  ok: the helper died with its parent"
-    fi
+    while [ $n -lt 20 ]; do
+      st=$(ps -o stat= -p "$h2" 2>/dev/null | tr -d " ")
+      case "$st" in ""|Z*) break ;; esac
+      sleep 0.2; n=$((n + 1))
+    done
+    case "$st" in
+      "") echo "  ok: the helper died with its parent and was reaped" ;;
+      Z*) echo "  ok: the helper died with its parent (left as Z here: no reaper in this init)" ;;
+      *) echo "  FAIL: the helper survived a SIGKILL of its parent (pid $h2, state $st)" ;;
+    esac
   fi
   kill $hpid $h2 $writer2 2>/dev/null
   rm -rf "$probe"
 else
   echo "  SKIP: $helper was never extracted — run the mount leg above first"
 fi
-echo "  helpers after both probes: $(ps -ef | grep -c '[e]b-preview-helper')"
+echo "  helpers after both probes: $(ps -ef | grep -c '[e]b-preview')"
 pkill -f eb-preview-helper 2>/dev/null; kill $xpid 2>/dev/null; rm -f /tmp/.X99-lock
 distinct=$shots_mount/x11-distinct
 mkdir -p "$distinct"
