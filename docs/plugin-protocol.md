@@ -259,7 +259,8 @@ token 是按插件 id 派生的（§3），派生错了页面就是 404，而 `s
 所以这条断言只在这里成立：非 200 或响应体里没有 `<html` 即 `EB_ASSERT` 退出 1。
 
 挂载腿现在是**九步**：`3-workbench` 之后插入 `4-drawer-on` 与 `5-drawer-off`，走
-`Views::set_chat_drawer()`——即面板上那颗 Chat 按钮改的同一份状态（合成点击不可靠，要证的
+`Views::set_chat_drawer()`——即面板上那颗聊天抽屉切换钮改的同一份状态（原本是 Chat 文本钮，
+现为 ◫ 图标钮，样式沿用 `eb-icon` 幽灵态；合成点击不可靠，要证的
 是点完之后的布局），然后才卸载、再扫描、清理。每一步多打印四列**分配到的像素**而不是请求值：
 `pane_w=`、`surface_w=`、`drawer_w=`、`drawer_shown=`。它们不是装饰：GTK3 的
 `set_size_request` 只是下限、没有 max-width，而抽屉里装的是整个会话视图，它会按自己的自然宽度

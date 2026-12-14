@@ -3007,8 +3007,10 @@ fn workbench_pane(
     topbar.pack_start(&spacer, true, true, 0);
 
     let chat_toggle = if spec.allow_chat_drawer {
-        let toggle = gtk::Button::with_label("Chat");
-        toggle.set_tooltip_text(Some("Toggle the chat drawer"));
+        // ◫ is the conversation topbar's right-panel glyph, so "toggle the pane's
+        // right-hand drawer" reads the same in both panes; BMP only, it must
+        // render in the Kylin fonts too.
+        let toggle = icon_button("◫", "eb-icon", "Toggle the chat drawer");
         toggle.style_context().add_class("eb-workbench-chat");
         toggle.connect_clicked({
             let chat_drawer = chat_drawer.clone();
