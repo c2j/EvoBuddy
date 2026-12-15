@@ -71,7 +71,7 @@ packages also include the components below. Full license texts are in
 | `dtoa-short` | 0.3.5 | MPL-2.0 |
 | `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | `dyn-clone` | 1.0.20 | MIT OR Apache-2.0 |
-| `eb-plugin-ext-loader` | 0.7.40 | MIT |
+| `eb-plugin-ext-loader` | 0.7.41 | MIT |
 | `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | `encoding_rs_io` | 0.1.8 | MIT OR Apache-2.0 |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT |
