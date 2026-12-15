@@ -77,6 +77,25 @@
       "home": ["~/.codebuddy"],
       "hint": "Needs a CodeBuddy sign-in; an unauthenticated run fails session/new with Authentication required. EvoBuddy never installs or upgrades it for you.",
       "source": { "kind": "builtin" }
+    },
+    {
+      "id": "devin",
+      "label": "Devin",
+      "description": "devin acp — Cognition's Devin CLI as an ACP server",
+      "commands": ["devin"],
+      "args": ["acp", "--process-model", "in-process"],
+      "home": ["~/.config/devin", "~/.local/share/devin"],
+      "source": { "kind": "registry", "id": "devin" }
+    },
+    {
+      "id": "lingma",
+      "label": "通义灵码 (Lingma)",
+      "description": "Lingma IDE agent — ACP over the running Lingma app's local WebSocket",
+      "commands": ["{self}"],
+      "args": ["lingma-bridge"],
+      "home": ["~/.config/Lingma", "~/.config/lingma", "~/.lingma", "~/Library/Application Support/Lingma"],
+      "hint": "Start and sign in to the Lingma IDE first. EvoBuddy attaches to its local agent; it never installs or upgrades Lingma.",
+      "source": { "kind": "builtin" }
     }
   ],
   "candidates": [

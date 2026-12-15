@@ -8,19 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Which tier of the manifest a hit belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier {
-    /// A routable entry.
-    Agent,
-    /// A scan-hint entry: reported, never routed.
-    Candidate,
-}
-
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub id: &'static str,
-    pub tier: Tier,
     pub path: PathBuf,
 }
 
@@ -52,14 +42,22 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
-        let agents = self.hits.iter().filter(|hit| hit.tier == Tier::Agent).count();
-        let others = crate::agents::candidates()
+        let agents_present = crate::agents::all()
             .iter()
             .filter(|entry| self.candidate_present(entry))
             .count();
+        let candidates_present = crate::agents::candidates()
+            .iter()
+            .filter(|entry| self.candidate_present(entry))
+            .count();
+        let total = crate::agents::all().len() + crate::agents::candidates().len();
         format!(
-            "Scanned {} directories: {agents} agent(s) on disk, {others} other CLI(s) detected.",
-            self.dirs.len()
+            "Scanned {} directories: {} of {} installed ({} agents, {} other CLIs).",
+            self.dirs.len(),
+            agents_present + candidates_present,
+            total,
+            agents_present,
+            candidates_present
         )
     }
 }
@@ -68,10 +66,7 @@ impl Report {
 pub fn scan() -> Report {
     let dirs = dirs();
     let mut hits = Vec::new();
-    for (tier, entries) in [
-        (Tier::Agent, crate::agents::all()),
-        (Tier::Candidate, crate::agents::candidates()),
-    ] {
+    for entries in [crate::agents::all(), crate::agents::candidates()] {
         for entry in entries {
             let Some(path) = entry
                 .commands()
@@ -82,7 +77,6 @@ pub fn scan() -> Report {
             };
             hits.push(Hit {
                 id: entry.id(),
-                tier,
                 path,
             });
         }
@@ -95,6 +89,9 @@ pub fn scan() -> Report {
 fn locate_in(dirs: &[PathBuf], command: &str) -> Option<PathBuf> {
     if command.is_empty() {
         return None;
+    }
+    if command == "{self}" {
+        return crate::agents::resolve_self();
     }
     let path = crate::agents::expand_tilde(command);
     if path.is_absolute() || path.components().count() > 1 {
@@ -266,6 +263,34 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(dirs.len(), unique.len());
+    }
+
+    #[test]
+    fn self_command_resolves_to_the_running_binary() {
+        assert_eq!(locate_in(&[], "{self}"), crate::agents::resolve_self());
+        assert!(locate_in(&[], "{self}").is_some());
+    }
+
+    #[test]
+    fn summary_counts_the_same_rows_as_the_table() {
+        let report = scan();
+        let agents_present = crate::agents::all()
+            .iter()
+            .filter(|entry| report.candidate_present(entry))
+            .count();
+        let candidates_present = crate::agents::candidates()
+            .iter()
+            .filter(|entry| report.candidate_present(entry))
+            .count();
+        let total = crate::agents::all().len() + crate::agents::candidates().len();
+        let count = format!(
+            "{} of {} installed ({} agents, {} other CLIs)",
+            agents_present + candidates_present,
+            total,
+            agents_present,
+            candidates_present
+        );
+        assert!(report.summary().contains(&count), "{}", report.summary());
     }
 
     #[test]

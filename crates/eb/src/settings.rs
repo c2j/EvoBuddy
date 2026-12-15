@@ -644,6 +644,7 @@ fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
         open_model_editor(&page_for_add, &list_for_add, None);
     });
     list.pack_start(&add, false, false, 0);
+    list.show_all();
 }
 
 fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::models::Provider>) {
@@ -952,6 +953,7 @@ fn fill_acp_rows(list: &gtk::Box, status: &gtk::Label) {
     scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     scroller.add(&grid);
     list.pack_start(&scroller, false, false, 0);
+    list.show_all();
     status.set_text(&report.summary());
 }
 

@@ -154,13 +154,18 @@ impl AgentEntry {
     }
 }
 
-/// One candidate: an absolute or separator-bearing path is taken as written, a
-/// bare name is looked up on `PATH`. A bare name is never resolved against the
-/// working directory — that is the task workspace, and a file dropped there
-/// must not shadow the real agent.
+/// One candidate: `{self}` is the running EvoBuddy binary (for entries whose
+/// command is an internal mode such as `lingma-bridge`); an absolute or
+/// separator-bearing path is taken as written; a bare name is looked up on
+/// `PATH`. A bare name is never resolved against the working directory — that
+/// is the task workspace, and a file dropped there must not shadow the real
+/// agent.
 fn resolve(candidate: &str) -> Option<PathBuf> {
     if candidate.is_empty() {
         return None;
+    }
+    if candidate == "{self}" {
+        return resolve_self();
     }
     let path = expand_tilde(candidate);
     if path.is_absolute() || path.components().count() > 1 {
@@ -172,6 +177,12 @@ fn resolve(candidate: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(name))
             .find(|candidate| candidate.is_file())
     })
+}
+
+pub(crate) fn resolve_self() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_file())
 }
 
 pub(crate) fn expand_tilde(candidate: &str) -> PathBuf {
@@ -531,6 +542,15 @@ mod tests {
         assert!(!missing.installed());
         // An uninstalled entry still shows what it looked for.
         assert_eq!(missing.command(), "definitely-not-on-path acp");
+    }
+
+    #[test]
+    fn self_resolves_to_the_running_binary() {
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(resolve("{self}"), Some(current));
+        let bridged = entry("bridged", &["{self}"], &[]);
+        assert_eq!(bridged.launch().map(|(path, _)| path), resolve("{self}"));
+        assert!(bridged.installed());
     }
 
     #[test]

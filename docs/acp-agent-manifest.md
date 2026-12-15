@@ -145,7 +145,7 @@ installed(entry) = resolve(entry).is_some() && all(resolve_name(r).is_some() for
 ```
 
 落地的 `crates/eb/data/agents.json` 与上例的 `agents` 一致（外加 2026-12-14 追加的
-`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
+`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
 （claude-acp / codex-acp / gemini / cursor / kiro / goose / qwen-code / amp-acp /
 cline / auggie），`min_version` 没有条目使用（见 §2.1 的说明）。其中
 `claude-acp` / `codex-acp` 带 `requires`（宿主 CLI）与 `hint`（"EvoBuddy never
@@ -180,9 +180,11 @@ verified(entry)  = installed(entry) && home_ok(entry)                           
   用户条目默认不声明，所以现有 fake-ACP 验证配方不受影响。
 - **逃生口**：把该 id 在 `~/.evobuddy/agents.d` 里覆盖成不带 `home` 的条目即可跳过校验
   （表格会提示这一句）。
-- **本机实测存在的声明**（7 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
+- **本机实测存在的声明**（10 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
   `~/.local/share/opencode`)、`~/.grok`、`~/.jcode`(+App Support)、`~/.pi`、
-  `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.claude`(+`~/.local/share/claude`)、
+  `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.codebuddy`、
+  `~/.config/devin`、`~/.local/share/devin`、
+  `~/Library/Application Support/Lingma`、`~/.claude`(+`~/.local/share/claude`)、
   `~/.codex`(+App Support)、`~/.gemini`。**cursor / kiro / goose / qwen-code / amp-acp /
   cline / auggie 本机都没装，无证据故不声明**——写错路径会把真 agent 硬屏蔽，宁缺勿滥。
 - 证据：临时 `HOME` + `PATH` 上放同名 `opencode` → 探针打印
@@ -308,6 +310,41 @@ pub fn reload_user_entries();                            // agents.d 重载（§
   同一入口），本机 2.190.0 探针 rc=0（`name=CodeBuddy Code`，`home=~/.codebuddy`）。
   未登录时 `initialize` 通过、`session/new` 返回 `Authentication required`。
   `source` 记 `builtin`（不在官方 registry 里）。
+- **2026-12-15 追加可路由条目 `devin`**：`devin acp --process-model in-process`
+  （Cognition Devin CLI，本机 `~/.local/bin/devin` 3000.16.16），探针 rc=0
+  （`name=Devin Agent`；`initialize` + `session/new` 在真实 HOME 与空 HOME 下都通过）。
+  `--process-model in-process` 沿用 Verre 的实测参数：默认 `daemon` 会拉起共享的
+  后台守护进程，`in-process` 让 agent 只活在本进程内。官方 registry 的 devin 条目
+  只写 `args: ["acp"]`，未含该参数。`home` 声明 `~/.config/devin` 与
+  `~/.local/share/devin`（本机两者都存在）；`source` 为 registry `devin`。
+- **2026-12-15 追加可路由条目 `lingma`（老版通义灵码 IDE，无 `lingmacli`）**：老版
+  Linux 通义灵码（`/usr/share/lingma`，Cosy `lingma-agent` 0.11.4 框架）没有
+  `lingmacli`，但 IDE 内 `aicoding-agent` 扩展通过本机 WebSocket
+  （`<ideDataPath>/SharedClientCache/.info.json` 的 `websocketPort`；mac 为
+  `~/Library/Application Support/Lingma`，Linux 为 `$XDG_CONFIG_HOME`/`~/.config` +
+  `/Lingma`）向 `Lingma` 进程发 ACP 风格 JSON-RPC；每个 WS 文本帧内部还要再包一层
+  LSP 的 `Content-Length: N\r\n\r\n{json}`。EvoBuddy 因此不新增 bin、不加依赖：
+  主程序加无界面模式 `evobuddy lingma-bridge`
+  （`crates/eb/src/lingma_bridge.rs`），manifest 用 `commands: ["{self}"]`
+  （`agents.rs::resolve` 解析为当前可执行文件）+ `args: ["lingma-bridge"]`。
+  桥接细节：
+  - ACP `initialize` 由桥接本地合成（后端共享 WS 的 `initialize` 是语言客户端
+    LSP initialize），其余 `session/*` 原样转发；
+  - 首次 `session/new` 前用其 `cwd` 向后端发 LSP initialize
+    （`workspaceFolders`）并等待响应，否则后端 `RefreshSlashCommand` 会因缺
+    `WorkspaceInfo` panic；
+  - `session/prompt` 缺 `_meta["ai-coding/request-id"]` 时补一个，并补
+    `ai-coding/shell-type`；`session/cancel` 带入该会话最近一次 request-id；
+  - 后端发给 IDE 的 `chat/*`、`snapshot/*`、`extension/register` 请求由桥接本地回
+    `null`，其余服务端请求转发时改用高段代理 id（`9_000_000+`），避免与 EvoBuddy
+    自己的请求 id 冲突；
+  - 只附着于本地已运行的 Lingma IDE，不启动 Lingma、不安装/升级；`home` 声明
+    `~/.config/Lingma`、`~/.config/lingma`、`~/.lingma`、
+    `~/Library/Application Support/Lingma`；可用 `--work-dir <dir>` 或
+    `--port <port>` 覆盖发现。
+  - 本机实测（mac 0.11.4，IDE 未登录）：`EB_ACP_PROBE=lingma` rc=0，
+    `initialize` + `session/new` 通过；`session/prompt` 在未登录时后端返回
+    `user not login`，未做已登录的完整对话验证。
 - **WorkBuddy 进不了清单（2026-12-15 实测）**：`WorkBuddy.app`（5.9.3）与
   `WorkBuddy AI.app`（5.12.4）只在 `app.asar.unpacked/cli/` 里带内部 CLI
   （`@genie/agent-cli` 2.165.0 / 2.181.0），并且只发了 `dist/codebuddy-lite-wb.mjs`

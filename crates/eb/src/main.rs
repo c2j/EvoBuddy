@@ -45,6 +45,7 @@ mod detail;
 mod dsh_agent;
 mod host;
 mod icons;
+mod lingma_bridge;
 mod markdown;
 mod model;
 mod models;
@@ -106,6 +107,11 @@ const METRICS_CSS: &str = include_str!(concat!(
 const DEMO_PROMPT: &str = "Show me what a task's conversation looks like.";
 
 fn main() {
+    // Checked before EB_ACP_PROBE: the probe spawns EvoBuddy itself as the
+    // bridge and the child inherits the probe variable.
+    if let Some(code) = headless_lingma_bridge() {
+        std::process::exit(code);
+    }
     if let Ok(requested) = std::env::var("EB_ACP_PROBE") {
         std::process::exit(acp_probe(&requested));
     }
@@ -205,6 +211,15 @@ fn retry_resume(
             }
         }
     }
+}
+
+fn headless_lingma_bridge() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("lingma-bridge") {
+        return None;
+    }
+    let rest: Vec<String> = args.collect();
+    Some(lingma_bridge::run(&rest))
 }
 
 /// `evobuddy schedule --run-due` generates due plans and expires unanswered
