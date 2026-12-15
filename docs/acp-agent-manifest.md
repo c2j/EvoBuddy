@@ -145,7 +145,7 @@ installed(entry) = resolve(entry).is_some() && all(resolve_name(r).is_some() for
 ```
 
 落地的 `crates/eb/data/agents.json` 与上例的 `agents` 一致（外加 2026-12-14 追加的
-`github-copilot-cli`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
+`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
 （claude-acp / codex-acp / gemini / cursor / kiro / goose / qwen-code / amp-acp /
 cline / auggie），`min_version` 没有条目使用（见 §2.1 的说明）。其中
 `claude-acp` / `codex-acp` 带 `requires`（宿主 CLI）与 `hint`（"EvoBuddy never
@@ -303,6 +303,18 @@ pub fn reload_user_entries();                            // agents.d 重载（§
 - **新增可路由条目 `github-copilot-cli`**：`copilot --acp --no-auto-update`，
   本机 1.0.78 探针 rc=0（`name=Copilot`）。加 `--no-auto-update` 是因为 copilot
   默认会自动下载更新，而"不替用户升级"是硬约束。
+- **2026-12-15 追加可路由条目 `codebuddy`**：`codebuddy --acp`（Tencent CodeBuddy
+  Code CLI，npm 全局包 `@tencent-ai/codebuddy-code`，`codebuddy`/`cbc` 两个 alias
+  同一入口），本机 2.190.0 探针 rc=0（`name=CodeBuddy Code`，`home=~/.codebuddy`）。
+  未登录时 `initialize` 通过、`session/new` 返回 `Authentication required`。
+  `source` 记 `builtin`（不在官方 registry 里）。
+- **WorkBuddy 进不了清单（2026-12-15 实测）**：`WorkBuddy.app`（5.9.3）与
+  `WorkBuddy AI.app`（5.12.4）只在 `app.asar.unpacked/cli/` 里带内部 CLI
+  （`@genie/agent-cli` 2.165.0 / 2.181.0），并且只发了 `dist/codebuddy-lite-wb.mjs`
+  一个 bundle：`--acp` 直接跑报 `Cannot find module '../dist/codebuddy'`
+  （headless / full bundle 没打包），加 `CODEBUDDY_FORCE_LITE_WB_BUNDLE=1` 后静默
+  退出（rc=0）。它是给 WorkBuddy 宿主用 `CODEBUDDY_CONFIG_DIR` 等 env 拉起的
+  sidecar，不是对外的 ACP stdio 入口——没有可进清单的命令。
 
 ## 7. P2：首次启动触发
 

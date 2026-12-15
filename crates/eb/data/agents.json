@@ -67,6 +67,16 @@
       "args": ["--acp", "--no-auto-update"],
       "home": ["~/.copilot"],
       "source": { "kind": "registry", "id": "github-copilot-cli" }
+    },
+    {
+      "id": "codebuddy",
+      "label": "CodeBuddy Code",
+      "description": "codebuddy --acp — Tencent CodeBuddy Code CLI as an ACP server",
+      "commands": ["codebuddy", "cbc"],
+      "args": ["--acp"],
+      "home": ["~/.codebuddy"],
+      "hint": "Needs a CodeBuddy sign-in; an unauthenticated run fails session/new with Authentication required. EvoBuddy never installs or upgrades it for you.",
+      "source": { "kind": "builtin" }
     }
   ],
   "candidates": [
