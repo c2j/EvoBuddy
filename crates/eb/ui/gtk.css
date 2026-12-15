@@ -1436,6 +1436,13 @@ button.eb-filter-reset .eb-filter-label {
   font-size: 12px;
 }
 
+/* Column titles of the agent table on Agent presets. */
+.eb-settings-table-head {
+  color: @eb_text_secondary;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .eb-settings-actions {
   margin-top: 12px;
   margin-bottom: 10px;
@@ -1852,17 +1859,22 @@ button.eb-filter-reset .eb-filter-label {
 }
 .eb-settings-nav,
 .eb-settings-nav-active {
-  background: transparent;
   border: 0;
   border-radius: 8px;
-  color: @eb_text_secondary;
   font-size: 13px;
   padding: 8px 10px;
 }
+/* Unclicked: a white row with the regular weight. */
+.eb-settings-nav {
+  background: @bg_card;
+  color: @eb_text_secondary;
+  font-weight: 400;
+}
+/* Clicked: the gray row, in bold. */
 .eb-settings-nav-active {
-  background: @bg_secondary;
+  background: @color_bg_card_hover;
   color: @eb_text_primary;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .eb-settings-groups {

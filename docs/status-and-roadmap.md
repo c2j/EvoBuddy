@@ -232,6 +232,90 @@ M2.2 会动消息块、工具卡与结果面板。现有 CI 只能证明"产物�
   `Retrying 6/15: …`,续流阶段的 `stop_reason="error"` 用 `agent_result` 判
   `Failed`(不再"安静地成功")。acp-agent 10 个测试(尾流、双信封重试、续流失败),
   33 步审计/EB_ASSERT/EB_HANG_TEST 全绿;零 token 端到端见 local-verification 配方 25。
+- ✅ **ACP agent 清单数据驱动 + `~/.evobuddy/agents.d`**(2026-12-14,P0):`agents::AcpAgent`
+  枚举换成 `crates/eb/data/agents.json`(编译进二进制)+ 用户覆盖目录的 `AgentEntry`;
+  路由菜单、`acp.json` 读写、Settings 页都按表生成,菜单行数由
+  `router::menu_labels().len()` 现算(审计期望不再手写)。**不代替用户安装**:删掉 pi 槽位
+  的 `npx --yes pi-acp@0.0.34` 兜底——本机 PATH 上没有 `pi-acp`,探针以 1 退出并打印
+  `not installed (looked for pi-acp)`。**删掉四个 `EVOBUDDY_*_BIN` 覆盖变量**,覆盖改走
+  `agents.d` 的同 id 条目;`EVOBUDDY_ACP_AGENT` 保留。裸名字只查 `PATH`、**不查 cwd**
+  (任务 workspace 里丢一个同名文件不能顶替真正的 agent;实测:只在 cwd 里的条目报未安装,
+  放上 PATH 后同一个 id 握手通过)。新增 `minimax-code`(mcode)与 `qoder`(qodercli
+  `--acp`,本机 1.1.106 握手通过;registry 标的 1.1.111 是当前发布版,不是实测下限)。
+  2026-12-14 本机探针:opencode/grok/jcode/minimax-code/qoder 全 rc=0,pi rc=1。
+  workspace 269 个测试全绿(0 失败)。
+  Settings 布局随之调整:ACP 相关内容(默认路由的 ACP 侧 + agent 列表)搬到 **Agent
+  presets**,Models 只留模型侧(dsh / Custom Model / Provider keys);两页的
+  `Current:` 都由 router 现算,写的是同一个默认值。
+- ✅ **本机 agent 扫描 + 重扫按钮**(2026-12-14,按用户要求把设计的 P1 提前):新
+  `crates/eb/src/agent_scan.rs`——纯 `stat`、零 spawn、不写文件——在 Settings →
+  Agent presets 顶部提供 **Rescan this machine**,扫完原地重绘。扫描目录比 `PATH`
+  宽(nvm / fnm / Homebrew / cargo / bun / pnpm / volta + 若干 env),命中要求可执行
+  位,但**只用于显示**,`installed()` / `launch()` 口径不变。本机实测:`Scanned 35
+  directories: 6 agent(s) on disk, 2 other CLI(s) detected.`——`claude` 与 `codex`
+  都在 `~/.nvm/versions/node/v22.22.0/bin`,但两者自身都不说 ACP(`--help` 无 acp),
+  于是显示"宿主已装、缺 `claude-agent-acp` / `codex-acp` 适配器",装不装由用户决定。
+  新增可路由条目 `github-copilot-cli`
+  (`copilot --acp --no-auto-update`,加该开关是因为 copilot 默认会自动下载更新;本机
+  1.0.78 探针 rc=0,`name=Copilot`)。同时:Settings 侧边栏按钮初始白底常规字,点击后
+  变灰底粗体且**互斥**(原来 `class()` 只加不删,点过的按钮会一直留着高亮,点
+  General 还会因为拿 label 比 title 而不生效);Models 页不再显示 `Current:` 行,
+  默认路由芯片改为跨页同步。workspace 275 个测试全绿(0 失败),33 步点击审计通过
+  (`10 of 10 menu rows visible`)。
+- ✅ **Agent presets 合成一张表**(2026-12-14,用户要求):ACP 列表不再分"可选 agent"
+  和"Detected"两摊,改成一张 `gtk::Grid`——`Agent | Installed | ACP support |
+  Select`;两列都 yes 才给 radio,否则 `Select` 写 `not installed` /
+  `no ACP entry point`(当前默认那行补 ` · current default`)。排序 = 可选 → 在盘但
+  无 ACP 入口 → 不在盘上,档内保持清单顺序。配套**候选晋升**:`installed()` 为真的
+  candidate 自动进 `agents::all()`(可路由、进 composer 菜单),`candidates()` 只剩
+  没晋升的;实测临时 `HOME` + 假 PATH 上 `EB_ACP_PROBE=claude-acp` 能解析到该入口,
+  Settings 里该行两列 yes 且 radio 可选。radio 组带隐藏 leader,默认条目不可选时
+  没有任何 radio 显示为选中(否则 GTK 会把组首画成选中)。workspace 275 个测试全绿,
+  33 步点击审计通过。
+- ✅ **Settings 窗口不再超出屏幕且可缩到很窄**(2026-12-14,用户报告"窗口宽度超过屏幕
+  且无法调整"):根因是未换行的说明文字与路径 label 会把**最小宽度**顶到 1536(本机
+  屏幕 1440),而窗口拖不到内容最小宽度以下。三处修复:① Settings 里的散文 label 统一
+  走 `wrap()`(`set_line_wrap` + `WordChar`),最小宽度降到最长单词;② 默认尺寸按主
+  显示器钳制(`min(1040, 屏宽-40)` / `min(760, 屏高-80)`,下限 560×420);③ agent 表
+  外包一层 `(Automatic, Never)` 的 `ScrolledWindow`——表格保留可读的列宽,超出的部分
+  横向滚动,不再反过来钉死窗口最小宽度。实测:默认 1040×760,窗口最小宽度 727
+  (natural 958),760 宽时页面从顶部渲染、文字正常换行、Agent 列仍可读。workspace 275
+  个测试全绿,33 步点击审计通过,真实 `~/.evobuddy/{acp,router}.json` 未被改写。
+- ✅ **`$HOME` 状态目录校验,挡住重名可执行文件**(2026-12-14,用户要求):裸名字在 `PATH`
+  上谁都可能命中,`grok` / `copilot` / `gemini` 这类没有绝对路径兜底的条目会被误判成
+  已安装。条目新增 `home`(该 agent 在 `$HOME` 下的状态目录,`~/` 或绝对路径,**精确
+  匹配、任一命中**),`verified() = installed() && home_ok()`;`verified()` 门控 Settings
+  的 radio 与 candidate 晋升,`installed()` / `launch()` / `find()` / `selected()` 口径
+  不变(已选路由不会因状态目录被删而失效)。未声明 `home` 的条目不校验(表格写
+  `home: not declared`),`agents.d` 覆盖成不带 `home` 的条目即可跳过。**必须精确**:
+  本机同时存在 `~/.opencodereview` / `~/.qodersec` / `~/.jcode-scratch-crosslink` /
+  `~/.minimax-code-install-logs`,前缀匹配会误判。声明只写本机实测存在的路径(7 条可
+  路由 + claude-acp / codex-acp / gemini);cursor / kiro / goose / qwen-code / amp-acp /
+  cline / auggie 本机没装、无证据,故意不声明(写错路径会把真 agent 硬屏蔽)。证据:
+  临时 `HOME` + `PATH` 上放同名 `opencode` → 探针 `home=missing (…)`、该行
+  `Installed yes / ACP support yes / Select: home not found`;建出 `~/.opencode` 后
+  `home=~/.opencode` 且 radio 出现。探针新增 `home=` 一行,且 `agents::lookup` 让未晋升
+  candidate 也能握手。workspace 278 个测试全绿(0 失败),33 步审计通过
+  (`10 of 10 menu rows visible`),真实 `~/.evobuddy/{acp,router}.json` 未变。
+- ✅ **Custom Model:模型从 `{base}/models` 选,Save & Use 先测后存**(2026-12-14,用户
+  要求):① Model 行从纯输入框换成 `ComboBoxText::with_entry()` + **Load models**——读
+  `GET {base}/models`,按服务端顺序去重填进下拉,字段为空时填第一个 id;端点不 advertise
+  的 id 仍可手输。② **Save & Use 先发一次 `chat/completions`(`ping`、`stream:false`)**
+  用所选模型与生效 key 探测,只有通过才进 `router::set_custom`;失败显示
+  `Test failed: … — not saved.`,`router.json` / `credentials.json` 一个字节都不写。判定:
+  2xx 且正文(JSON,或无视 `stream:false` 的服务端的 SSE `data:` 载荷)有非空 `choices`
+  且任何位置都没有 `error.message`——**HTTP 200 + 错误载荷不算通过**。key 字段只写,
+  留空即"用已存 key",列表与测试用的正是 `set_custom` 会落盘的那把
+  (`router::custom_key()`)。两次 curl 都走 `off_thread()`,窗口不卡。
+  **凭据卫生**:`Authorization` 头从 stdin 喂给 curl(`-H @-`),key 不再出现在 argv /
+  进程列表里(流式回合路径 `request_round` 仍是 argv 传头,未改)。两个端点共用一套
+  base 归一化:base 自带版本段(`.../v1`、`.../api/paas/v4`),已写全
+  `/chat/completions` 的 base 不会长出第二段。证据:仓库 mock(`MOCK_MODE=plain`)三条腿
+  ——Load → `Loaded 1 model(s) from http://127.0.0.1:PORT/v1/models.` 且下拉 1 项、
+  模型框自动填 `mock-model`;错 key 保存 → `Test failed: mock: bad auth — not saved.`
+  且 router.json 前后都 absent;对 key 保存 → `Test passed. Saved. …` 且 router.json 落盘
+  (`default: custom`)、credentials.json 0600。workspace 282 个测试全绿(0 失败),33 步
+  审计通过,真实 `~/.evobuddy/{acp,router,credentials}.json` 的 sha 与 mtime 未变。
 - ✅ **流式期间不再抢滚动**(2026-10-27):读长任务时往上翻历史会被每条 delta 拽回
   底部。改成"只在读者已经贴底时跟随"(离底 ≤24px 算在看),重新钉住只由用户动作触发:
   轮数变多(提交/重新生成)、切换任务、自己滚回底部;宿主跳转用 `auto_scroll` 旗标

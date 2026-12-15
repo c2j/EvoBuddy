@@ -6,63 +6,12 @@
 //! drains their events on the main loop. Plugin code never touches a widget.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rutis::{BoxFuture, Ctx, CordisError, Effect};
 
 use eb_api::contrib::Contribs;
 use eb_api::{AnswerSource, EbPlugin, Ui};
 use crate::agent::AgentRuntime;
-
-static ACP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn acp_enabled() -> bool {
-    ACP_ACTIVE.load(Ordering::SeqCst)
-}
-
-fn acp_command(
-    program: std::path::PathBuf,
-    args: &[String],
-    name: &str,
-) -> Option<eb_plugin_acp_agent::AcpAgent> {
-    if !program.is_file() {
-        return None;
-    }
-    let auto_approve = std::env::var("EVOBUDDY_ACP_AUTO_APPROVE")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    Some(eb_plugin_acp_agent::AcpAgent::new(eb_plugin_acp_agent::AcpConfig {
-        program: program.to_string_lossy().to_string(),
-        args: args.to_vec(),
-        cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        auto_approve,
-        name: name.into(),
-        debug: std::env::var_os("EVOBUDDY_ACP_DEBUG").is_some(),
-        env: crate::agents::external_env(),
-        auth_method: std::env::var("EVOBUDDY_ACP_AUTH_METHOD").ok(),
-        tail: eb_plugin_acp_agent::TailPolicy::from_env(),
-        log: eb_plugin_acp_agent::AcpConfig::log_from_env(),
-    }))
-}
-
-/// Locally installed ACP agents. Explicit `EVOBUDDY_ACP_AGENT` wins; otherwise
-/// opencode remains the default and Grok Build is the fallback.
-fn default_acp_agent() -> Option<eb_plugin_acp_agent::AcpAgent> {
-    let selected = crate::agents::selected();
-    let build = |agent: crate::agents::AcpAgent| {
-        let (program, args) = agent.launch();
-        acp_command(program, &args, agent.label())
-    };
-    match build(selected) {
-        Some(agent) => Some(agent),
-        // Only the historical default falls back; an explicitly chosen agent
-        // that is missing should surface as missing, not silently become Grok.
-        None if selected == crate::agents::AcpAgent::Opencode => {
-            build(crate::agents::AcpAgent::Grok)
-        }
-        None => None,
-    }
-}
 
 /// The mounted plugin system.
 pub struct Host {
@@ -107,10 +56,6 @@ impl Host {
             eb_api::provide_answer(&ctx, router.clone())
                 .expect("provide the agent router");
         }
-        ACP_ACTIVE.store(
-            crate::router::load().default == crate::router::DefaultRoute::Acp,
-            Ordering::SeqCst,
-        );
         let _ = crate::dsh_agent::enabled();
         // The single process supervisor, provided before any plugin mounts so
         // the ext loader (and any future sidecar user) shares it.
