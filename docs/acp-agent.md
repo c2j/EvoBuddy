@@ -37,14 +37,23 @@ EVOBUDDY_ACP_AGENT=pi cargo run
 # 任意 ACP agent：往 ~/.evobuddy/agents.d/ 放一个条目（见「清单与 agents.d」），
 # 再用它的 id 选中；参数形状随便写，不需要升级宿主
 EVOBUDDY_ACP_AGENT=fake-acp cargo run
+
+# 实验条目（目前仅 Lingma）默认不可选，需显式 opt-in
+EVOBUDDY_ACP_EXPERIMENTAL=1 EVOBUDDY_ACP_AGENT=lingma cargo run
 ```
 
 ## 清单与 `agents.d`
 
 agent 列表是一张数据表，编译进二进制：`crates/eb/data/agents.json`。`agents` 里的
 条目可以选、可以路由；每条声明 `commands`（有序候选，第一个存在的胜出）、`args`、
-可选的 `requires` / `home` / `hint` / `env` / `min_version` 与 `source`（`builtin` /
-`registry:<id>` / `user`）。
+可选的 `requires` / `home` / `hint` / `env` / `min_version` / `experimental` 与
+`source`（`builtin` / `registry:<id>` / `user`）。
+
+标了 `"experimental": true` 的条目受门控：只有 `EVOBUDDY_ACP_EXPERIMENTAL` 为
+`1` 或 `true` 时 `verified()` 才可能为真；默认在 Settings 里没有 radio、也不参与
+candidate 晋升，Select 列显示 `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。
+目前只有 `lingma` 是实验条目：已登录的 `session/prompt`、工具/权限请求、取消与
+断开路径都尚未验证。
 
 解析规则：带 `/` 或绝对路径的候选按原样取用（`~` 展开），裸名字**只查 `PATH`**
 ——不查当前目录，任务 workspace 里丢一个同名文件不能顶替真正的 agent。`requires`

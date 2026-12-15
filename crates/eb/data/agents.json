@@ -94,7 +94,8 @@
       "commands": ["{self}"],
       "args": ["lingma-bridge"],
       "home": ["~/.config/Lingma", "~/.config/lingma", "~/.lingma", "~/Library/Application Support/Lingma"],
-      "hint": "Start and sign in to the Lingma IDE first. EvoBuddy attaches to its local agent; it never installs or upgrades Lingma.",
+      "experimental": true,
+      "hint": "Experimental: signed-in prompt, permission, cancel and disconnect are not yet verified. Start and sign in to the Lingma IDE first; set EVOBUDDY_ACP_EXPERIMENTAL=1 to enable. EvoBuddy never installs or upgrades Lingma.",
       "source": { "kind": "builtin" }
     },
     {

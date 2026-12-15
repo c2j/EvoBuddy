@@ -38,6 +38,8 @@ const REQUEST_ID_KEY: &str = "ai-coding/request-id";
 const SHELL_TYPE_KEY: &str = "ai-coding/shell-type";
 const PROXY_ID_BASE: u64 = 9_000_000;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -226,11 +228,11 @@ fn ws_connect(port: u16) -> Result<(TcpStream, Vec<u8>), String> {
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buffer[..position]).to_string();
-            let status = head.lines().next().unwrap_or("");
-            if !status.contains(" 101 ") {
-                return Err(format!("handshake rejected: {status}"));
+            if position > 16 * 1024 {
+                return Err("handshake header too large".to_string());
             }
+            let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+            validate_handshake(&head, &key)?;
             let leftover = buffer[position + 4..].to_vec();
             stream
                 .set_read_timeout(None)
@@ -248,6 +250,115 @@ fn ws_connect(port: u16) -> Result<(TcpStream, Vec<u8>), String> {
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
+}
+
+fn validate_handshake(head: &str, key: &str) -> Result<(), String> {
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    let mut parts = status.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if !version.eq_ignore_ascii_case("HTTP/1.1") || code != "101" {
+        return Err(format!("handshake rejected: {status}"));
+    }
+    let mut upgrade = Vec::new();
+    let mut connection = Vec::new();
+    let mut accept = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!("malformed handshake header: {line}"));
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "upgrade" => upgrade.push(value.to_string()),
+            "connection" => connection.push(value.to_string()),
+            "sec-websocket-accept" => accept.push(value.to_string()),
+            _ => {}
+        }
+    }
+    if !header_has_token(&upgrade, "websocket") {
+        return Err("handshake rejected: missing Upgrade: websocket".to_string());
+    }
+    if !header_has_token(&connection, "upgrade") {
+        return Err("handshake rejected: missing Connection: Upgrade".to_string());
+    }
+    let expected = ws_accept(key);
+    if accept.len() != 1 || accept[0] != expected {
+        return Err("handshake rejected: bad Sec-WebSocket-Accept".to_string());
+    }
+    Ok(())
+}
+
+fn header_has_token(values: &[String], token: &str) -> bool {
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn ws_accept(key: &str) -> String {
+    let mut input = key.as_bytes().to_vec();
+    input.extend_from_slice(WS_GUID.as_bytes());
+    base64_encode(&sha1(&input))
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut hash: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_length = (data.len() as u64) * 8;
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_length.to_be_bytes());
+    for chunk in message.chunks_exact(64) {
+        let mut words = [0u32; 80];
+        for index in 0..16 {
+            words[index] = u32::from_be_bytes([
+                chunk[index * 4],
+                chunk[index * 4 + 1],
+                chunk[index * 4 + 2],
+                chunk[index * 4 + 3],
+            ]);
+        }
+        for index in 16..80 {
+            words[index] = (words[index - 3]
+                ^ words[index - 8]
+                ^ words[index - 14]
+                ^ words[index - 16])
+                .rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (hash[0], hash[1], hash[2], hash[3], hash[4]);
+        for (index, word) in words.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        hash[0] = hash[0].wrapping_add(a);
+        hash[1] = hash[1].wrapping_add(b);
+        hash[2] = hash[2].wrapping_add(c);
+        hash[3] = hash[3].wrapping_add(d);
+        hash[4] = hash[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (index, word) in hash.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 fn serve(stream: TcpStream, initial: Vec<u8>) -> Result<(), String> {
@@ -504,6 +615,70 @@ fn ensure_backend_workspace(
     Ok(())
 }
 
+struct Fragments {
+    opcode: Option<u8>,
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Fragments {
+    fn new() -> Self {
+        Self {
+            opcode: None,
+            bytes: Vec::new(),
+            limit: MAX_MESSAGE_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            opcode: None,
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    fn accept(&mut self, frame: WsFrame) -> Result<Option<Vec<u8>>, String> {
+        match frame.opcode {
+            0x0 => {
+                if self.opcode.is_none() {
+                    return Err("unexpected continuation frame".to_string());
+                }
+                self.append(&frame.payload)?;
+                if frame.fin {
+                    self.opcode = None;
+                    Ok(Some(std::mem::take(&mut self.bytes)))
+                } else {
+                    Ok(None)
+                }
+            }
+            0x1 | 0x2 => {
+                if frame.fin {
+                    if frame.payload.len() > self.limit {
+                        return Err("WebSocket message too large".to_string());
+                    }
+                    Ok(Some(frame.payload))
+                } else {
+                    self.opcode = Some(frame.opcode);
+                    self.bytes.clear();
+                    self.append(&frame.payload)?;
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn append(&mut self, payload: &[u8]) -> Result<(), String> {
+        if self.bytes.len().saturating_add(payload.len()) > self.limit {
+            return Err("WebSocket message too large".to_string());
+        }
+        self.bytes.extend_from_slice(payload);
+        Ok(())
+    }
+}
+
 fn read_backend(
     mut stream: TcpStream,
     initial: Vec<u8>,
@@ -514,47 +689,22 @@ fn read_backend(
 ) -> Result<(), String> {
     let mut raw = initial;
     let mut decoder = LspDecoder::new();
-    let mut fragment: Vec<u8> = Vec::new();
-    let mut fragment_opcode: Option<u8> = None;
+    let mut fragments = Fragments::new();
     let mut chunk = [0u8; 8192];
 
     loop {
         while let Some(frame) = parse_ws_frame(&mut raw)? {
             match frame.opcode {
-                0x0 => {
-                    if fragment_opcode.is_none() {
-                        return Err("unexpected continuation frame".to_string());
-                    }
-                    fragment.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        let opcode = fragment_opcode.take().unwrap_or(0x1);
-                        let message = std::mem::take(&mut fragment);
-                        if opcode == 0x1 || opcode == 0x2 {
-                            handle_backend_message(
-                                &message,
-                                &mut decoder,
-                                &writer,
-                                &out,
-                                &proxy_ids,
-                                &waiters,
-                            )?;
-                        }
-                    }
-                }
-                0x1 | 0x2 => {
-                    if frame.fin {
+                0x0 | 0x1 | 0x2 => {
+                    if let Some(message) = fragments.accept(frame)? {
                         handle_backend_message(
-                            &frame.payload,
+                            &message,
                             &mut decoder,
                             &writer,
                             &out,
                             &proxy_ids,
                             &waiters,
                         )?;
-                    } else {
-                        fragment_opcode = Some(frame.opcode);
-                        fragment.clear();
-                        fragment.extend_from_slice(&frame.payload);
                     }
                 }
                 0x8 => return Err("backend sent close".to_string()),
@@ -848,6 +998,69 @@ fn random_bytes(length: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn ws_response(key: &str) -> String {
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            ws_accept(key)
+        )
+    }
+
+    fn fake_handshake(
+        respond: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> Result<(TcpStream, Vec<u8>), String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let read = conn.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if find_subslice(&request, b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| value.trim().to_string())
+                    })
+                })
+                .expect("client sent Sec-WebSocket-Key");
+            conn.write_all(&respond(&key)).unwrap();
+            conn
+        });
+        let result = ws_connect(port);
+        let _conn = server.join().expect("fake server panicked");
+        result
+    }
+
+    fn server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.push(if fin { 0x80 | opcode } else { opcode });
+        if payload.len() < 126 {
+            frame.push(payload.len() as u8);
+        } else if payload.len() <= 0xffff {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
 
     #[test]
     fn base64_matches_known_values() {
@@ -856,6 +1069,99 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn ws_accept_matches_the_rfc6455_example() {
+        assert_eq!(
+            ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn handshake_accepts_a_valid_response_and_keeps_leftover_bytes() {
+        let (stream, leftover) = fake_handshake(|key| {
+            let mut response = ws_response(key).into_bytes();
+            response.extend_from_slice(b"\x81\x02hi");
+            response
+        })
+        .unwrap();
+        drop(stream);
+        assert_eq!(leftover, b"\x81\x02hi");
+    }
+
+    #[test]
+    fn handshake_accepts_case_insensitive_headers_and_connection_tokens() {
+        let (stream, leftover) = fake_handshake(|key| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
+                ws_accept(key)
+            )
+            .into_bytes()
+        })
+        .unwrap();
+        drop(stream);
+        assert!(leftover.is_empty());
+    }
+
+    #[test]
+    fn handshake_rejects_invalid_responses() {
+        let error = fake_handshake(|_| b"HTTP/1.1 200 OK\r\n\r\n".to_vec()).unwrap_err();
+        assert!(error.contains("handshake rejected"), "{error}");
+
+        let error = fake_handshake(|key| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(key)
+            )
+            .into_bytes()
+        })
+        .unwrap_err();
+        assert!(error.contains("Upgrade"), "{error}");
+
+        let error = fake_handshake(|key| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(key)
+            )
+            .into_bytes()
+        })
+        .unwrap_err();
+        assert!(error.contains("Upgrade"), "{error}");
+
+        let error = fake_handshake(|key| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(key)
+            )
+            .into_bytes()
+        })
+        .unwrap_err();
+        assert!(error.contains("Connection"), "{error}");
+
+        let error = fake_handshake(|key| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(key)
+            )
+            .into_bytes()
+        })
+        .unwrap_err();
+        assert!(error.contains("Connection"), "{error}");
+
+        let error = fake_handshake(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec()
+        })
+        .unwrap_err();
+        assert!(error.contains("Sec-WebSocket-Accept"), "{error}");
+
+        let error = fake_handshake(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                .to_vec()
+        })
+        .unwrap_err();
+        assert!(error.contains("Sec-WebSocket-Accept"), "{error}");
     }
 
     #[test]
@@ -877,6 +1183,44 @@ mod tests {
             json!(2)
         );
         assert!(decoder.next_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn fragmented_message_within_limit_is_reassembled() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&server_frame(false, 0x1, b"hello"));
+        raw.extend_from_slice(&server_frame(true, 0x0, b"world"));
+        let mut fragments = Fragments::with_limit(10);
+        let first = parse_ws_frame(&mut raw).unwrap().unwrap();
+        assert!(fragments.accept(first).unwrap().is_none());
+        let second = parse_ws_frame(&mut raw).unwrap().unwrap();
+        let message = fragments.accept(second).unwrap().unwrap();
+        assert_eq!(message, b"helloworld");
+    }
+
+    #[test]
+    fn fragmented_message_limit_counts_all_continuation_frames() {
+        let chunk = vec![b'x'; 20];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&server_frame(false, 0x1, &chunk));
+        raw.extend_from_slice(&server_frame(false, 0x0, &chunk));
+        raw.extend_from_slice(&server_frame(true, 0x0, &chunk));
+        let mut fragments = Fragments::with_limit(50);
+        let first = parse_ws_frame(&mut raw).unwrap().unwrap();
+        assert!(fragments.accept(first).unwrap().is_none());
+        let second = parse_ws_frame(&mut raw).unwrap().unwrap();
+        assert!(fragments.accept(second).unwrap().is_none());
+        let third = parse_ws_frame(&mut raw).unwrap().unwrap();
+        let error = fragments.accept(third).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn unfragmented_message_over_the_limit_is_rejected() {
+        let mut raw = server_frame(true, 0x2, &[b'x'; 40]);
+        let frame = parse_ws_frame(&mut raw).unwrap().unwrap();
+        let error = Fragments::with_limit(32).accept(frame).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[test]

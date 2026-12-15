@@ -340,13 +340,22 @@ pub fn reload_user_entries();                            // agents.d 重载（§
   - 后端发给 IDE 的 `chat/*`、`snapshot/*`、`extension/register` 请求由桥接本地回
     `null`，其余服务端请求转发时改用高段代理 id（`9_000_000+`），避免与 EvoBuddy
     自己的请求 id 冲突；
+  - WebSocket 握手按 RFC 6455 完整校验（状态行必须为 `HTTP/1.1 101`，
+    `Upgrade: websocket`、`Connection: Upgrade` token、以及由请求 key 派生的
+    `Sec-WebSocket-Accept`），分片消息按重组后的总字节数限制上限，单帧与累计
+    超限都会中止桥接；
   - 只附着于本地已运行的 Lingma IDE，不启动 Lingma、不安装/升级；`home` 声明
     `~/.config/Lingma`、`~/.config/lingma`、`~/.lingma`、
     `~/Library/Application Support/Lingma`；可用 `--work-dir <dir>` 或
     `--port <port>` 覆盖发现。
   - 本机实测（mac 0.11.4，IDE 未登录）：`EB_ACP_PROBE=lingma` rc=0，
     `initialize` + `session/new` 通过；`session/prompt` 在未登录时后端返回
-    `user not login`，未做已登录的完整对话验证。
+    `user not login`，已登录的完整对话、工具/权限请求、取消与断开路径均未验证。
+    因此 manifest 将 `lingma` 标为 `"experimental": true`：默认不出现 radio、
+    不参与 candidate 晋升，Settings 的 Select 列显示
+    `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`；只有显式设置
+    `EVOBUDDY_ACP_EXPERIMENTAL=1`（或 `true`）后才可选中，`EB_ACP_PROBE=lingma`
+    仍可直接握手取证。
 - **2026-12-15 追加可路由条目 `deepseek`（DeepSeek Harness）**：`dsh --profile acp`，
   与 Verre 内置条目同形（`args: ["--profile", "acp"]`；Verre 的 `acp_defaults`
   也是在缺省时补 `--profile acp`）。npm 包 `@deepseek-ai/dsh`（npm registry 查到时

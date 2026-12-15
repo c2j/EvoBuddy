@@ -14,6 +14,10 @@
 //!
 //! `EVOBUDDY_ACP_AGENT` still overrides the selection for ad-hoc runs; the
 //! persisted choice lives in `~/.evobuddy/acp.json`.
+//!
+//! An entry marked `experimental` is hidden from selection until
+//! `EVOBUDDY_ACP_EXPERIMENTAL=1` opts in: its end-to-end prompt, permission,
+//! cancellation and disconnect paths are not verified yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +26,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 const BUILTIN: &str = include_str!("../data/agents.json");
+const EXPERIMENTAL_ENV: &str = "EVOBUDDY_ACP_EXPERIMENTAL";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentEntry {
@@ -42,6 +47,10 @@ pub struct AgentEntry {
     min_version: Option<String>,
     #[serde(default)]
     hint: Option<String>,
+    /// Opt-in only until a signed-in end-to-end prompt, permission, cancel and
+    /// disconnect run has been verified.
+    #[serde(default)]
+    experimental: bool,
     source: Source,
 }
 
@@ -110,11 +119,20 @@ impl AgentEntry {
         self.home.is_empty() || self.home.iter().any(|path| expand_tilde(path).exists())
     }
 
-    /// Startable *and* confirmed to be this agent. A same-named program on
-    /// `PATH` resolves but does not identify anything, so an entry that
-    /// declares a state directory must also show it.
+    /// Startable *and* confirmed to be this agent, and selectable — an
+    /// experimental entry only becomes verified after explicit opt-in.
     pub fn verified(&self) -> bool {
-        self.installed() && self.home_ok()
+        self.installed()
+            && self.home_ok()
+            && self.selectable_with(experimental_enabled())
+    }
+
+    pub fn experimental(&self) -> bool {
+        self.experimental
+    }
+
+    pub fn selectable_with(&self, experimental_opt_in: bool) -> bool {
+        !self.experimental || experimental_opt_in
     }
 
     pub fn min_version(&self) -> Option<&str> {
@@ -368,6 +386,14 @@ pub fn default_entry() -> &'static AgentEntry {
         .expect("the manifest declares at least one agent")
 }
 
+fn experimental_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+pub fn experimental_enabled() -> bool {
+    experimental_opt_in(std::env::var(EXPERIMENTAL_ENV).ok().as_deref())
+}
+
 fn config_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -450,6 +476,7 @@ mod tests {
             home: home.iter().map(|path| path.to_string()).collect(),
             min_version: None,
             hint: None,
+            experimental: false,
             source: Source {
                 kind: "user".into(),
                 id: None,
@@ -526,6 +553,22 @@ mod tests {
         assert_eq!(entry.args(), ["acp"]);
         assert_eq!(entry.home(), ["~/.gemini/antigravity-cli"]);
         assert_eq!(entry.source_label(), "registry:antigravity-acp");
+    }
+
+    #[test]
+    fn lingma_is_experimental_until_explicitly_opted_in() {
+        let lingma = find("lingma").expect("lingma should be a routable entry");
+        assert!(lingma.experimental());
+        assert!(!lingma.selectable_with(false));
+        assert!(lingma.selectable_with(true));
+        assert!(!find("opencode").unwrap().experimental());
+
+        assert!(experimental_opt_in(Some("1")));
+        assert!(experimental_opt_in(Some("true")));
+        assert!(experimental_opt_in(Some("TRUE")));
+        assert!(!experimental_opt_in(None));
+        assert!(!experimental_opt_in(Some("0")));
+        assert!(!experimental_opt_in(Some("yes")));
     }
 
     #[test]
