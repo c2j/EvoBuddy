@@ -96,6 +96,20 @@
       "home": ["~/.config/Lingma", "~/.config/lingma", "~/.lingma", "~/Library/Application Support/Lingma"],
       "hint": "Start and sign in to the Lingma IDE first. EvoBuddy attaches to its local agent; it never installs or upgrades Lingma.",
       "source": { "kind": "builtin" }
+    },
+    {
+      "id": "deepseek",
+      "label": "DeepSeek Harness",
+      "description": "dsh --profile acp — DeepSeek Harness as an ACP server",
+      "commands": [
+        "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+        "~/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+        "dsh"
+      ],
+      "args": ["--profile", "acp"],
+      "home": ["~/.dsh"],
+      "hint": "Needs the DeepSeek Harness CLI (dsh) and its credentials. EvoBuddy never installs or upgrades it for you.",
+      "source": { "kind": "builtin" }
     }
   ],
   "candidates": [

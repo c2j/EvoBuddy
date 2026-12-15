@@ -1456,11 +1456,6 @@ pub fn open() {
     class(&sidebar, "eb-settings-sidebar");
     let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     brand.pack_start(&text("Settings", "eb-settings-title"), false, false, 0);
-    let close = gtk::Button::with_label("×");
-    class(&close, "eb-skill-detail-close");
-    let window_for_close = window.clone();
-    close.connect_clicked(move |_| window_for_close.close());
-    brand.pack_end(&close, false, false, 0);
     sidebar.pack_start(&brand, false, false, 0);
     let search = gtk::Entry::new();
     search.set_placeholder_text(Some("Search settings"));

@@ -145,7 +145,7 @@ installed(entry) = resolve(entry).is_some() && all(resolve_name(r).is_some() for
 ```
 
 落地的 `crates/eb/data/agents.json` 与上例的 `agents` 一致（外加 2026-12-14 追加的
-`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
+`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`、`deepseek`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
 （claude-acp / codex-acp / gemini / cursor / kiro / goose / qwen-code / amp-acp /
 cline / auggie），`min_version` 没有条目使用（见 §2.1 的说明）。其中
 `claude-acp` / `codex-acp` 带 `requires`（宿主 CLI）与 `hint`（"EvoBuddy never
@@ -180,10 +180,10 @@ verified(entry)  = installed(entry) && home_ok(entry)                           
   用户条目默认不声明，所以现有 fake-ACP 验证配方不受影响。
 - **逃生口**：把该 id 在 `~/.evobuddy/agents.d` 里覆盖成不带 `home` 的条目即可跳过校验
   （表格会提示这一句）。
-- **本机实测存在的声明**（10 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
+- **本机实测存在的声明**（11 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
   `~/.local/share/opencode`)、`~/.grok`、`~/.jcode`(+App Support)、`~/.pi`、
   `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.codebuddy`、
-  `~/.config/devin`、`~/.local/share/devin`、
+  `~/.config/devin`、`~/.local/share/devin`、`~/.dsh`、
   `~/Library/Application Support/Lingma`、`~/.claude`(+`~/.local/share/claude`)、
   `~/.codex`(+App Support)、`~/.gemini`。**cursor / kiro / goose / qwen-code / amp-acp /
   cline / auggie 本机都没装，无证据故不声明**——写错路径会把真 agent 硬屏蔽，宁缺勿滥。
@@ -345,6 +345,20 @@ pub fn reload_user_entries();                            // agents.d 重载（§
   - 本机实测（mac 0.11.4，IDE 未登录）：`EB_ACP_PROBE=lingma` rc=0，
     `initialize` + `session/new` 通过；`session/prompt` 在未登录时后端返回
     `user not login`，未做已登录的完整对话验证。
+- **2026-12-15 追加可路由条目 `deepseek`（DeepSeek Harness）**：`dsh --profile acp`，
+  与 Verre 内置条目同形（`args: ["--profile", "acp"]`；Verre 的 `acp_defaults`
+  也是在缺省时补 `--profile acp`）。npm 包 `@deepseek-ai/dsh`（npm registry 查到时
+  版本 0.3.0-rc.2，`bin` 为 `dsh`）；`home` 声明 `~/.dsh`（本机存在；Verre 同样以
+  `DSH_HOME`/`~/.dsh` 为状态目录）；`source` 记 `builtin`（官方 ACP registry 当前
+  46 条里没有它）。这是标准 ACP stdio 路径，与 Models 页的历史 `Dsh` 路线
+  （`EB_AGENT=dsh`，依赖 `experiments/rutis-live-bridge` 和本地 rutis/dsh 工程）
+  并存、互不影响。
+  Desktop 应用自带 CLI（不要求 PATH 上有 `dsh`），因此 `commands` 先列
+  `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`
+  和 `~/Applications/...`，最后才回退到 `dsh`。本机（Desktop 0.2.1-rc.3）
+  实测 `EB_ACP_PROBE=deepseek` rc=0：解析到应用包内启动器，
+  `initialize` 报 `name=deepseek-harness-acp`，standard ACP 能力集正常；
+  以后 PATH 上有独立 `dsh` 时仍可被兜底使用。
 - **WorkBuddy 进不了清单（2026-12-15 实测）**：`WorkBuddy.app`（5.9.3）与
   `WorkBuddy AI.app`（5.12.4）只在 `app.asar.unpacked/cli/` 里带内部 CLI
   （`@genie/agent-cli` 2.165.0 / 2.181.0），并且只发了 `dist/codebuddy-lite-wb.mjs`

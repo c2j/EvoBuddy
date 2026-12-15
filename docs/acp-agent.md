@@ -20,6 +20,9 @@ cargo run
 # Grok Build
 EVOBUDDY_ACP_AGENT=grok cargo run
 
+# DeepSeek Harness（`dsh --profile acp`，自动探测应用包内 dsh、PATH 上的 dsh 与 ~/.dsh）
+EVOBUDDY_ACP_AGENT=deepseek cargo run
+
 # jcode（原生 ACP：`jcode acp`，自动探测 ~/.local/bin/jcode 与 PATH）
 EVOBUDDY_ACP_AGENT=jcode cargo run
 
@@ -147,9 +150,15 @@ grok 那行是登录状态下测的：未登录时同一个命令以 1 退出并
 宿主这侧尚未接上（见「已知限制」）。
 
 
-dsh 不再是 ACP profile：它是路由里的独立 `Dsh` 路线（`EB_AGENT=dsh`，进程内
-桥），会话持久化在 `~/.dsh`。`DEEPSEEK_API_KEY` 只作为示例：真实值放在本地
-环境，不要写进仓库或截图。
+DeepSeek Harness 走标准 ACP：清单条目 `deepseek` 用 `dsh --profile acp`，会话
+状态在 `~/.dsh`（与 Verre 内置条目一致）。装 Desktop 应用时无需把 `dsh` 加进
+PATH：清单会先检测 macOS 应用包里的
+`/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`。
+`DEEPSEEK_API_KEY` 只作为示例：真实值放在本地环境，不要写进仓库或截图。
+
+此外路由里还保留一条历史的独立 `Dsh` 路线（`EB_AGENT=dsh`，进程内
+`experiments/rutis-live-bridge` 桥，依赖本地 rutis/dsh 工程），它不在 ACP preset
+菜单里，与 `acp:deepseek` 条目互不影响。
 
 Grok Build 的 ACP 入口是 `grok agent stdio`，安装后直接
 `EVOBUDDY_ACP_AGENT=grok cargo run`。

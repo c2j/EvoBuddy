@@ -501,6 +501,24 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_harness_is_routable_with_its_acp_profile() {
+        let entry = find("deepseek").expect("deepseek should be a routable entry");
+        assert_eq!(entry.label(), "DeepSeek Harness");
+        // The Desktop app bundles a `dsh` launcher; prefer it, then fall back to PATH.
+        assert_eq!(
+            entry.commands(),
+            [
+                "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+                "~/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+                "dsh",
+            ]
+        );
+        assert_eq!(entry.args(), ["--profile", "acp"]);
+        assert_eq!(entry.home(), ["~/.dsh"]);
+        assert_eq!(entry.source_label(), "builtin");
+    }
+
+    #[test]
     fn the_candidates_are_well_formed_and_never_shadow_an_agent() {
         let table = builtin();
         for entry in &table.candidates {
