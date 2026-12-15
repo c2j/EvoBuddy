@@ -1,10 +1,13 @@
 name: build
 
-# Tag-only: pushing a v* tag builds every target and publishes a release.
+# Pushing a v* tag builds every target and publishes a release.
+# workflow_dispatch builds the same matrix without publishing, so workflow
+# changes can be rehearsed before a tag is cut.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -121,7 +124,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install GTK 3 and the icon toolchain
-        run: brew install gtk+3 pkg-config librsvg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            # Homebrew stopped publishing Intel macOS bottles (gtk+3's last
+            # sonoma bottles are from 2026-09-07), so brew builds gtk+3's
+            # closure (llvm, rust, z3, ...) from source and outruns GitHub's
+            # 6h job limit. Pin homebrew-core to the last tree that still
+            # carries sonoma bottles; ghcr.io still serves those blobs.
+            tap="$(brew --repository homebrew/core 2>/dev/null || true)"
+            [ -n "$tap" ] || tap="$(brew --prefix)/Homebrew/Library/Taps/homebrew/homebrew-core"
+            pin=4616e9ef60f93728a4d901b41c36c2486b661c38
+            if [ ! -d "$tap/.git" ]; then
+              rm -rf "$tap"
+              mkdir -p "$tap"
+              git -C "$tap" init -q
+              git -C "$tap" remote add origin https://github.com/Homebrew/homebrew-core
+            fi
+            git -C "$tap" fetch --depth 1 origin "$pin"
+            git -C "$tap" checkout -q --detach FETCH_HEAD
+            export HOMEBREW_NO_INSTALL_FROM_API=1
+          fi
+          brew install gtk+3 pkg-config librsvg
 
       - name: Build EvoBuddy.app
         run: packaging/macos/bundle.sh
@@ -140,6 +166,7 @@ jobs:
   release:
     name: release
     needs: [linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
