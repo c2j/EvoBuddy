@@ -75,7 +75,12 @@ done
 loader=""
 out_root="target/$target/release/build"
 if [ -d "$out_root" ]; then
-    loader=$(find "$out_root" -path '*/webview2-com-sys-*/out/x64/WebView2Loader.dll' -print | sort | head -n 1)
+    # Cargo 1.100 uses build/<crate>/<hash>/out; older cargo used
+    # build/<crate>-<hash>/out. Match both.
+    loader=$(find "$out_root" \
+        \( -path '*/webview2-com-sys-*/out/x64/WebView2Loader.dll' \
+        -o -path '*/webview2-com-sys/*/out/x64/WebView2Loader.dll' \) \
+        -print | sort | head -n 1)
 fi
 if [ -z "$loader" ]; then
     echo "WebView2Loader.dll was not in webview2-com-sys OUT_DIR/x64. The gnu binary imports it." >&2
