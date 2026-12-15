@@ -182,14 +182,15 @@ mod host {
     }
 
     pub fn attach(key: SurfaceKey, anchor: gtk::DrawingArea) {
+        let for_allocate = key.clone();
         anchor.connect_size_allocate(move |anchor, allocation| {
             if logical_child_bounds(allocation.width(), allocation.height()).is_none() {
                 return;
             }
-            if !visible_web(&key) {
+            if !visible_web(&for_allocate) {
                 return;
             }
-            apply_bounds_of(&key, anchor);
+            apply_bounds_of(&for_allocate, anchor);
         });
         HOST.with(|slot| {
             slot.borrow_mut().insert(
@@ -270,7 +271,8 @@ mod host {
 
     pub fn dismiss(key: &SurfaceKey) {
         HOST.with(|slot| {
-            let Some(host) = slot.borrow_mut().get_mut(key) else {
+            let mut hosts = slot.borrow_mut();
+            let Some(host) = hosts.get_mut(key) else {
                 return;
             };
             host.visible = false;
@@ -300,7 +302,8 @@ mod host {
             return;
         };
         HOST.with(|slot| {
-            let Some(host) = slot.borrow_mut().get_mut(key) else {
+            let mut hosts = slot.borrow_mut();
+            let Some(host) = hosts.get_mut(key) else {
                 return;
             };
             if host.web.is_none() || !host.visible || host.woken == Some(version) {
@@ -339,7 +342,8 @@ mod host {
 
     fn show_existing(key: &SurfaceKey, anchor: &gtk::DrawingArea) {
         HOST.with(|slot| {
-            let Some(host) = slot.borrow().get(key) else {
+            let hosts = slot.borrow();
+            let Some(host) = hosts.get(key) else {
                 return;
             };
             let Some(web) = host.web.as_ref() else {
@@ -357,7 +361,8 @@ mod host {
             return;
         };
         HOST.with(|slot| {
-            let Some(host) = slot.borrow().get(key) else {
+            let hosts = slot.borrow();
+            let Some(host) = hosts.get(key) else {
                 return;
             };
             if !host.visible {

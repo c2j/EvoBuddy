@@ -149,7 +149,7 @@ fn unlock_exclusive(file: &std::fs::File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn lock_exclusive(file: &std::fs::File) -> io::Result<()> {
+fn lock_exclusive(file: &std::fs::File, nonblock: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     let mut overlapped = WindowsOverlapped::default();
     let flags = if nonblock { 2 | 1 } else { 2 };
