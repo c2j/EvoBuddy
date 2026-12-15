@@ -23,6 +23,10 @@ EVOBUDDY_ACP_AGENT=grok cargo run
 # DeepSeek Harness（`dsh --profile acp`，自动探测应用包内 dsh、PATH 上的 dsh 与 ~/.dsh）
 EVOBUDDY_ACP_AGENT=deepseek cargo run
 
+# Google Antigravity（`agy acp`，自动探测 ~/.local/bin/agy 与 PATH；
+# 需要 Antigravity CLI，仅安装 Antigravity App 不够）
+EVOBUDDY_ACP_AGENT=antigravity cargo run
+
 # jcode（原生 ACP：`jcode acp`，自动探测 ~/.local/bin/jcode 与 PATH）
 EVOBUDDY_ACP_AGENT=jcode cargo run
 

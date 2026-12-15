@@ -110,6 +110,16 @@
       "home": ["~/.dsh"],
       "hint": "Needs the DeepSeek Harness CLI (dsh) and its credentials. EvoBuddy never installs or upgrades it for you.",
       "source": { "kind": "builtin" }
+    },
+    {
+      "id": "antigravity",
+      "label": "Google Antigravity",
+      "description": "agy acp — Antigravity CLI as an ACP server",
+      "commands": ["~/.local/bin/agy", "agy"],
+      "args": ["acp"],
+      "home": ["~/.gemini/antigravity-cli"],
+      "hint": "Needs Antigravity CLI (agy), not the Antigravity app alone; sign in once with agy. EvoBuddy never installs or upgrades it for you.",
+      "source": { "kind": "registry", "id": "antigravity-acp" }
     }
   ],
   "candidates": [

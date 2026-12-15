@@ -145,7 +145,7 @@ installed(entry) = resolve(entry).is_some() && all(resolve_name(r).is_some() for
 ```
 
 落地的 `crates/eb/data/agents.json` 与上例的 `agents` 一致（外加 2026-12-14 追加的
-`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`、`deepseek`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
+`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`、`deepseek`、`antigravity`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
 （claude-acp / codex-acp / gemini / cursor / kiro / goose / qwen-code / amp-acp /
 cline / auggie），`min_version` 没有条目使用（见 §2.1 的说明）。其中
 `claude-acp` / `codex-acp` 带 `requires`（宿主 CLI）与 `hint`（"EvoBuddy never
@@ -180,7 +180,9 @@ verified(entry)  = installed(entry) && home_ok(entry)                           
   用户条目默认不声明，所以现有 fake-ACP 验证配方不受影响。
 - **逃生口**：把该 id 在 `~/.evobuddy/agents.d` 里覆盖成不带 `home` 的条目即可跳过校验
   （表格会提示这一句）。
-- **本机实测存在的声明**（11 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
+- **本机实测存在的声明**（11 条可路由 + 3 条候选；`antigravity` 声明了
+  `~/.gemini/antigravity-cli`，但本机只装了 App 没装 CLI，故不计入，见 §6.1）：
+  `~/.opencode`(+`~/.config/opencode`、
   `~/.local/share/opencode`)、`~/.grok`、`~/.jcode`(+App Support)、`~/.pi`、
   `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.codebuddy`、
   `~/.config/devin`、`~/.local/share/devin`、`~/.dsh`、
@@ -359,6 +361,23 @@ pub fn reload_user_entries();                            // agents.d 重载（§
   实测 `EB_ACP_PROBE=deepseek` rc=0：解析到应用包内启动器，
   `initialize` 报 `name=deepseek-harness-acp`，standard ACP 能力集正常；
   以后 PATH 上有独立 `dsh` 时仍可被兜底使用。
+- **2026-12-15 追加可路由条目 `antigravity`（Google Antigravity）**：官方 ACP 入口是
+  Antigravity CLI 的 `agy acp`（stdio JSON-RPC，官方文档
+  `https://antigravity.google/docs/cli/acp/`；ACP registry 条目 `antigravity-acp`
+  1.5.29 以 `acp --process-per-session` 拉起分发的 `antigravity` 二进制）。`commands`
+  先列安装脚本默认位置 `~/.local/bin/agy`，再回退到 PATH 上的 `agy`；`args` 用
+  `["acp"]`（EvoBuddy 每个 task 自己拉起一份进程，不依赖 registry 的
+  `--process-per-session`）；`home` 声明 CLI 状态目录 `~/.gemini/antigravity-cli`
+  （`settings.json` 与 `log/acp-*.log` 所在，App/IDE 的 `~/.gemini/antigravity`
+  是另一套目录，且官方说明 ACP 会话列表不包含 App/IDE 保存的会话，不能拿来当
+  CLI 的 `home` 佐证）；`source` 为 registry `antigravity-acp`。
+  **本机现状（2026-12-15）**：`/Applications/Antigravity.app` 2.39.0 已安装
+  （含 `~/.gemini/antigravity` 与包内 `Resources/bin/language_server`），但
+  `agy` CLI 尚未安装（`which agy` 无、`~/.local/bin/agy` 不存在、
+  `~/.gemini/antigravity-cli` 不存在），所以**尚未做 `EB_ACP_PROBE=antigravity`
+  握手实测**；仅装 App 不会让该条目变为 verified。CLI 需由用户自行安装
+  （`curl -fsSL https://antigravity.google/cli/install.sh | bash`），EvoBuddy
+  不代装；装好并至少登录一次后再跑探针补实测记录。
 - **WorkBuddy 进不了清单（2026-12-15 实测）**：`WorkBuddy.app`（5.9.3）与
   `WorkBuddy AI.app`（5.12.4）只在 `app.asar.unpacked/cli/` 里带内部 CLI
   （`@genie/agent-cli` 2.165.0 / 2.181.0），并且只发了 `dist/codebuddy-lite-wb.mjs`

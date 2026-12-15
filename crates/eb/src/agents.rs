@@ -519,6 +519,16 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_cli_is_routable_with_its_acp_subcommand() {
+        let entry = find("antigravity").expect("antigravity should be a routable entry");
+        assert_eq!(entry.label(), "Google Antigravity");
+        assert_eq!(entry.commands(), ["~/.local/bin/agy", "agy"]);
+        assert_eq!(entry.args(), ["acp"]);
+        assert_eq!(entry.home(), ["~/.gemini/antigravity-cli"]);
+        assert_eq!(entry.source_label(), "registry:antigravity-acp");
+    }
+
+    #[test]
     fn the_candidates_are_well_formed_and_never_shadow_an_agent() {
         let table = builtin();
         for entry in &table.candidates {
