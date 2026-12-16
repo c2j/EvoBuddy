@@ -125,7 +125,7 @@ pub struct Snapshot {
     pub object: Option<ObjectId>,
     /// (size, mtime) observed at read time; together with `object` it is
     /// the identity re-checked before a reload or an external open.
-    pub stamp: Option<(u64, i64)>,
+    pub stamp: Option<(u64, i64, i64)>,
     /// File size observed at read time, for "showing X of Y" notices.
     pub file_size: u64,
     /// Set for PNG/JPEG snapshots. `bytes` then holds the *encoded* image;
@@ -247,7 +247,7 @@ pub struct RawRead {
     pub object: Option<ObjectId>,
     /// (size, mtime) fingerprint at read time — with `object` it is the
     /// identity external-open and reload re-checks on disk.
-    pub stamp: Option<(u64, i64)>,
+    pub stamp: Option<(u64, i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

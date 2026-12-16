@@ -126,7 +126,7 @@ pub struct FileEntry {
     /// (size, mtime) last accepted for the live object. A mismatch on an
     /// unchanged inode means an unreported modification or a delete +
     /// recreate the registry never observed.
-    stamp: Option<(u64, i64)>,
+    stamp: Option<(u64, i64, i64)>,
 }
 
 impl FileEntry {
@@ -156,7 +156,7 @@ impl FileEntry {
     }
 
     /// Last accepted (size, mtime) fingerprint of the live object.
-    pub(crate) fn stamp(&self) -> Option<(u64, i64)> {
+    pub(crate) fn stamp(&self) -> Option<(u64, i64, i64)> {
         self.stamp
     }
 }
@@ -169,7 +169,7 @@ pub(crate) enum Probe {
         object: Option<ObjectId>,
         /// (size, mtime) fingerprint — a second identity signal for
         /// filesystems that reuse inode numbers after a delete.
-        stamp: (u64, i64),
+        stamp: (u64, i64, i64),
     },
     /// Stat failed for a reason other than absence; the entry keeps its
     /// last known state rather than guessing.
@@ -191,15 +191,17 @@ pub(crate) fn probe(path: &Path) -> Probe {
 /// (size, mtime) of a probed file. Together with the object id it is the
 /// cheapest proof that a same-inode path still holds the same file: an
 /// unobserved delete + recreate rarely reproduces both.
-pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64) {
+pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64, i64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.len(), meta.mtime())
+        // Sub-second precision matters: a delete+recreate within the same
+        // second must not look like the same object.
+        (meta.len(), meta.mtime(), meta.mtime_nsec())
     }
     #[cfg(windows)]
     {
-        (meta.len(), meta.last_write_time() as i64)
+        (meta.len(), meta.last_write_time() as i64, 0)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -657,7 +659,7 @@ mod tests {
     /// Inject a probe result for entry `index` — object ids and stamps are
     /// chosen by the test, so nothing depends on the filesystem reusing or
     /// changing inodes.
-    fn inject(registry: &mut FileRegistry, index: usize, object: ObjectId, stamp: (u64, i64)) {
+    fn inject(registry: &mut FileRegistry, index: usize, object: ObjectId, stamp: (u64, i64, i64)) {
         registry.apply_probe(
             index,
             Probe::Present {
@@ -704,7 +706,7 @@ mod tests {
         // The path comes back reporting the SAME object id — inode reuse
         // cannot prove it is the same file, so it is still Replaced and
         // the grant stays revoked.
-        inject(&mut registry, 0, object, (2, 2));
+        inject(&mut registry, 0, object, (2, 2, 2));
         let entry = &registry.entries()[0];
         assert_eq!(entry.state, ObjectState::Replaced);
         assert_eq!(entry.access(registry.root().unwrap()), Access::External);
@@ -726,7 +728,7 @@ mod tests {
 
         // Same inode, different (size, mtime): deleted+recreated while no
         // probe ran. Not provably the same object → Replaced.
-        inject(&mut registry, 0, object, (stamp.0 + 1, stamp.1 + 1));
+        inject(&mut registry, 0, object, (stamp.0 + 1, stamp.1 + 1, stamp.2 + 1));
         assert_eq!(registry.entries()[0].state, ObjectState::Replaced);
 
         // A Write report is trusted to have changed the file itself: the
