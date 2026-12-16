@@ -1444,23 +1444,32 @@ fn simple_page(_title: &str, body: &str) -> gtk::Box {
 /// to be a sidebar row.
 fn external_plugins_page(alive: Rc<Cell<bool>>) -> gtk::Box {
     let page = vbox(8);
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
     let body = vbox(8);
-    page.pack_start(&body, true, true, 0);
+    class(&body, "eb-settings-groups");
+    scroller.add(&body);
+    page.pack_start(&scroller, true, true, 0);
+    let state = crate::ext_plugins_ui::PageState::new();
     let refresher = Refresher::new();
     let body_for_repaint = body.clone();
     let refresher_for_repaint = refresher.clone();
     let alive_for_repaint = alive.clone();
+    let state_for_repaint = state.clone();
     refresher.install(Rc::new(move || {
+        // The shell still needs the loader's new answer even if this page is
+        // already being torn down.
+        crate::ext_plugins_ui::notify_shell();
         if !alive_for_repaint.get() {
             return;
         }
         clear(&body_for_repaint);
-        crate::ext_plugins_ui::fill(&body_for_repaint, &refresher_for_repaint);
+        crate::ext_plugins_ui::fill(&body_for_repaint, &refresher_for_repaint, &state_for_repaint);
         body_for_repaint.show_all();
-        crate::ext_plugins_ui::notify_shell();
     }));
-    crate::ext_plugins_ui::fill(&body, &refresher);
-    crate::ext_plugins_ui::watch(body.clone(), refresher, alive);
+    crate::ext_plugins_ui::fill(&body, &refresher, &state);
+    crate::ext_plugins_ui::watch(body.clone(), refresher, alive, state);
     page
 }
 

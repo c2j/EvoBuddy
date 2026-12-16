@@ -2106,7 +2106,8 @@ impl Views {
     /// Reconcile the surfaces with what the loader currently has: a plugin
     /// installed and rescanned while the host runs gains its row and pane, and a
     /// disabled or unloaded one loses them. Driven from `refresh`, so every
-    /// control on the 插件 page repaints through the same path a click does.
+    /// control on the Settings → Plugins page repaints through the same path a
+    /// click does.
     fn reconcile_plugins(self: &Rc<Self>) {
         let live: Vec<WorkbenchSpec> = eb_plugin_ext_loader::workbench_specs()
             .into_iter()

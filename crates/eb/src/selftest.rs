@@ -2307,16 +2307,16 @@ fn mount_cleanup(state: &MountState) {
 
 // ------------------------------------------------------- the plugin page flow
 //
-// `EB_PLUGIN_FLOW=<dir>` walks the 插件 page the way the M1.8 gate asks it to:
-// open it, start the plugin, switch it off, rescan, switch it back on, unload.
+// `EB_PLUGIN_FLOW=<dir>` walks Settings → Plugins the way the M1.8 gate asks it
+// to: open it, start the plugin, switch it off, rescan, switch it back on, unload.
 // The host is never restarted, so a step that only works on paper shows up here
 // as a row that will not move. Each step photographs the window and prints what
 // the loader, the sidebar and `ps` agree on; `ps` is the only one of the three
 // that can see a child process the loader has forgotten about. The last step
 // leaves the management page and opens the plugin's own workbench, because the
-// management page lives inside the `unbuilt` placeholder pane and its route name
-// says nothing about the web host. With `EB_ASSERT=1` a workbench route that does
-// not move is an exit status, not a line of output.
+// management page lives in the Settings window, not in the main stack, and its
+// route name says nothing about the web host. With `EB_ASSERT=1` a workbench route
+// that does not move is an exit status, not a line of output.
 
 struct PluginFlow {
     label: &'static str,
@@ -2416,8 +2416,8 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             }),
             observe: Rc::new(observe_plugins),
         },
-        // The step before this one never opens the page it manages: the 插件 page is
-        // painted inside the `unbuilt` placeholder pane, so its route name proves nothing
+        // The step before this one never opens the page it manages: Plugins lives in
+        // the Settings window, not in the main stack, so the route name proves nothing
         // about the web host. Click the plugin's own row and read back the shell's answer.
         PluginFlow {
             label: "9-workbench",

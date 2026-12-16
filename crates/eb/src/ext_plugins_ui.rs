@@ -9,11 +9,28 @@ use gtk::prelude::*;
 use crate::shell::Refresher;
 use crate::widgets::*;
 
-// What the page last showed: the outcome of the last management action, and the
-// runtime phases it was drawn with. Both survive the repaint they trigger.
+// What a Settings window's Plugins page last showed: the outcome of the last
+// management action, and the runtime phases it was drawn with.
+pub struct PageState {
+    notice: RefCell<String>,
+    signature: RefCell<String>,
+}
+
+impl PageState {
+    pub fn new() -> Rc<PageState> {
+        Rc::new(PageState {
+            notice: RefCell::new(String::new()),
+            signature: RefCell::new(String::new()),
+        })
+    }
+}
+
+const COL_NAME: i32 = 260;
+const COL_PHASE: i32 = 90;
+const COL_CAPS: i32 = 220;
+const COL_ACTIONS: i32 = 170;
+
 thread_local! {
-    static PLUGIN_NOTICE: RefCell<String> = const { RefCell::new(String::new()) };
-    static PLUGIN_SIGNATURE: RefCell<String> = const { RefCell::new(String::new()) };
     static SHELL_REPAINT: RefCell<Option<Refresher>> = const { RefCell::new(None) };
 }
 
@@ -30,10 +47,6 @@ pub fn notify_shell() {
             refresher.request();
         }
     });
-}
-
-fn plugin_notice(message: String) {
-    PLUGIN_NOTICE.with(|notice| *notice.borrow_mut() = message);
 }
 
 /// One runtime phase, said out loud. The detail is the degrade or dead reason.
@@ -65,35 +78,37 @@ pub fn watch(
     container: gtk::Box,
     refresher: Refresher,
     alive: Rc<std::cell::Cell<bool>>,
+    state: Rc<PageState>,
 ) {
     gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1000), move || {
         if !alive.get() {
             return;
         }
-        if container.is_visible() {
+        if container.is_mapped() {
             let seen = plugin_signature();
-            if PLUGIN_SIGNATURE.with(|slot| slot.replace(seen.clone())) != seen {
+            if state.signature.replace(seen.clone()) != seen {
                 refresher.request();
             }
         }
-        watch(container.clone(), refresher.clone(), alive.clone());
+        watch(container.clone(), refresher.clone(), alive.clone(), state.clone());
     });
 }
 
 /// Fill `container` with the installed-plugin table. Each control calls the
 /// loader and repaints, so enabling, disabling, rescanning and unloading need
 /// no host restart.
-pub fn fill(container: &gtk::Box, refresher: &Refresher) {
+pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) {
     let head = hbox(10);
     let rescan = gtk::Button::with_label("重新扫描");
     rescan.set_valign(gtk::Align::Center);
     let for_rescan = refresher.clone();
+    let state_for_rescan = state.clone();
     rescan.connect_clicked(move |_| {
         let message = match eb_plugin_ext_loader::rescan() {
             Ok(changes) => format!("扫描：{}", changes.summary()),
             Err(reason) => format!("扫描失败：{reason}"),
         };
-        plugin_notice(message);
+        *state_for_rescan.notice.borrow_mut() = message;
         for_rescan.request();
     });
     head.pack_end(&rescan, false, false, 0);
@@ -102,7 +117,7 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
     for note in [
         eb_plugin_ext_loader::state_error(),
         {
-            let seen = PLUGIN_NOTICE.with(|notice| notice.borrow().clone());
+            let seen = state.notice.borrow().clone();
             (!seen.is_empty()).then_some(seen)
         },
     ]
@@ -113,7 +128,7 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
     }
 
     let entries = eb_plugin_ext_loader::list();
-    PLUGIN_SIGNATURE.with(|slot| slot.replace(plugin_signature()));
+    *state.signature.borrow_mut() = plugin_signature();
     if entries.is_empty() {
         container.pack_start(
             &text(
@@ -127,14 +142,20 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
         return;
     }
 
+    let table = vbox(8);
     let header = hbox(12);
-    for (label, width) in [("插件", 260), ("状态", 90), ("能力", 220), ("开关", 60)] {
+    for (label, width) in [
+        ("插件", COL_NAME),
+        ("状态", COL_PHASE),
+        ("能力", COL_CAPS),
+        ("开关", COL_ACTIONS),
+    ] {
         let label = text(label, "eb-skill-stats");
         label.set_size_request(width, -1);
         header.pack_start(&label, false, false, 0);
     }
-    container.pack_start(&header, false, false, 0);
-    container.pack_start(
+    table.pack_start(&header, false, false, 0);
+    table.pack_start(
         &gtk::Separator::new(gtk::Orientation::Horizontal),
         false,
         false,
@@ -161,13 +182,13 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
             0,
         );
         let name_box = vbox(0);
-        name_box.set_size_request(260, -1);
+        name_box.set_size_request(COL_NAME, -1);
         name_box.pack_start(&left, false, false, 0);
         row.pack_start(&name_box, false, false, 0);
 
         let (word, detail) = plugin_phase(&entry.phase);
         let phase_box = vbox(0);
-        phase_box.set_size_request(90, -1);
+        phase_box.set_size_request(COL_PHASE, -1);
         let badge = text(word, "eb-plugin-phase");
         if !detail.is_empty() {
             class(&badge, "eb-plugin-phase-warn");
@@ -183,20 +204,21 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
             entry.capabilities.join(" / ")
         };
         let caps_box = vbox(0);
-        caps_box.set_size_request(220, -1);
+        caps_box.set_size_request(COL_CAPS, -1);
         let caps_label = ellipsized(&caps, "eb-skill-source");
         caps_label.set_valign(gtk::Align::Center);
         caps_box.pack_start(&caps_label, false, false, 0);
         row.pack_start(&caps_box, false, false, 0);
 
         let actions = hbox(6);
-        actions.set_size_request(170, -1);
+        actions.set_size_request(COL_ACTIONS, -1);
         let switch = gtk::Switch::new();
         switch.set_active(entry.enabled);
         switch.set_valign(gtk::Align::Center);
         switch.set_tooltip_text(Some("禁用会立刻结束该插件的子进程"));
         let id_for_switch = entry.id.clone();
         let for_switch = refresher.clone();
+        let state_for_switch = state.clone();
         switch.connect_state_set(move |_switch, want| {
             let id = id_for_switch.clone();
             let result = if want {
@@ -204,10 +226,10 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
             } else {
                 eb_plugin_ext_loader::disable(&id)
             };
-            plugin_notice(match result {
+            *state_for_switch.notice.borrow_mut() = match result {
                 Ok(()) => format!("'{id}' 已{}", if want { "启用" } else { "禁用" }),
                 Err(reason) => format!("操作失败：{reason}"),
-            });
+            };
             for_switch.request();
             gtk::glib::Propagation::Proceed
         });
@@ -215,18 +237,24 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher) {
 
         let id_for_unload = entry.id.clone();
         let for_unload = refresher.clone();
+        let state_for_unload = state.clone();
         let unload = gtk::Button::with_label("卸载");
         unload.connect_clicked(move |_| {
             let id = id_for_unload.clone();
-            plugin_notice(match eb_plugin_ext_loader::unload(&id) {
+            *state_for_unload.notice.borrow_mut() = match eb_plugin_ext_loader::unload(&id) {
                 Ok(()) => format!("'{id}' 已卸载；磁盘上的目录仍在，重新扫描会再登记"),
                 Err(reason) => format!("卸载失败：{reason}"),
-            });
+            };
             for_unload.request();
         });
         actions.pack_start(&unload, false, false, 0);
         row.pack_start(&actions, false, false, 0);
 
-        container.pack_start(&row, false, false, 0);
+        table.pack_start(&row, false, false, 0);
     }
+
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    scroller.add(&table);
+    container.pack_start(&scroller, false, false, 0);
 }
