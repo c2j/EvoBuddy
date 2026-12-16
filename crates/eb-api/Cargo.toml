@@ -22,3 +22,9 @@ serde_json = "1"
 # approach `preview_session::file_identity` uses in the host.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+# Linux object identity needs `statx` for the creation-time (btime)
+# component — `MetadataExt` exposes no birth time there, while macOS uses
+# `st_birthtime` and needs no extra crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

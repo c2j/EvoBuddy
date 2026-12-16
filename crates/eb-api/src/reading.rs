@@ -776,12 +776,17 @@ impl App {
     pub fn set_reading_aux(&mut self, path: &Path, bytes: usize) -> Result<(), String> {
         let (_, mut used_bytes) = self.budget_used();
         let mut changed = false;
+        let mut matched = false;
         let mut rejected = false;
         for task in &mut self.tasks {
             let Some(reading) = task.reading.as_mut() else {
                 continue;
             };
-            if reading.path != path || reading.aux_bytes == bytes {
+            if reading.path != path {
+                continue;
+            }
+            matched = true;
+            if reading.aux_bytes == bytes {
                 continue;
             }
             if used_bytes - reading.aux_bytes + bytes > self.read_budget.max_bytes {
@@ -795,7 +800,12 @@ impl App {
         if changed {
             self.touch();
         }
-        if rejected {
+        if !matched {
+            // No reading owns this path anymore (evicted or replaced
+            // between render and the idle report): refuse so the UI
+            // rebuilds and releases the decoded widgets it is holding.
+            Err("no reading at this path".into())
+        } else if rejected {
             Err("embedded images exceed the snapshot memory budget".into())
         } else {
             Ok(())
@@ -805,9 +815,12 @@ impl App {
     /// Would `bytes` of UI-reported decoded images still fit the budget
     /// for the reading at `path`? The UI asks BEFORE decoding so an
     /// over-budget embedded image is refused with a reason instead of
-    /// decoded and then dropped after the fact.
+    /// decoded and then dropped after the fact. An unmatched path is
+    /// answered conservatively against the whole budget — the report it
+    /// belongs to is about to be refused anyway.
     pub fn aux_fits(&self, path: &Path, bytes: usize) -> bool {
         let (_, mut used_bytes) = self.budget_used();
+        let mut matched = false;
         for task in &self.tasks {
             let Some(reading) = task.reading.as_ref() else {
                 continue;
@@ -815,12 +828,13 @@ impl App {
             if reading.path != path {
                 continue;
             }
+            matched = true;
             if used_bytes - reading.aux_bytes + bytes > self.read_budget.max_bytes {
                 return false;
             }
             used_bytes = used_bytes - reading.aux_bytes + bytes;
         }
-        true
+        matched || used_bytes + bytes <= self.read_budget.max_bytes
     }
 
     /// Decide whether the current reading may be handed to the OS "open"
@@ -867,19 +881,33 @@ impl App {
             .as_ref()
             .and_then(|snapshot| snapshot.object)
             .or_else(|| entry.and_then(|entry| entry.object));
+        let expected_stamp = reading
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.stamp)
+            .or_else(|| entry.and_then(|entry| entry.stamp()));
         match files::probe(&path) {
             files::Probe::Missing => Err("the file no longer exists".into()),
             files::Probe::Present { is_dir: true, .. } => {
                 Err("the path is now a directory".into())
             }
             files::Probe::Present {
-                object: now_object, ..
+                object: now_object,
+                stamp: now_stamp,
+                ..
             } => {
                 let object_ok = match (expected_object, now_object) {
                     (Some(expected), Some(now)) => expected == now,
                     _ => true,
                 };
-                if object_ok {
+                // Weak identity on a GRANTED file (`btime == 0`): the
+                // stamp is the only remaining swap signal, so it must
+                // match too. Workspace files keep object-only semantics
+                // — same inode is a content version there.
+                let stamp_ok = !(access == Access::Granted
+                    && now_object.is_some_and(|object| object.btime == 0))
+                    || expected_stamp.is_none_or(|expected| expected == now_stamp);
+                if object_ok && stamp_ok {
                     Ok(path)
                 } else {
                     Err("the file was replaced since it was read".into())
@@ -998,6 +1026,12 @@ impl App {
         }
 
         if access == Access::External {
+            // A replaced entry keeps its replacement notice — "never
+            // authorized" would misdescribe a file the user already
+            // granted and that was then swapped out from under it.
+            let replaced = entry_pos.is_some_and(|index| {
+                self.tasks[task_index].files.entries()[index].state == ObjectState::Replaced
+            });
             // A reload that lost authorization keeps the last bytes on
             // screen — they were read while authorized — with the notice.
             return self.store_failure(
@@ -1006,7 +1040,11 @@ impl App {
                 same_path && !replace_slot,
                 reading,
                 ReadStatus::Unauthorized,
-                Some("outside the workspace; the user must grant this file explicitly".into()),
+                Some(if replaced {
+                    "the file was replaced; authorize it again to read the new version".into()
+                } else {
+                    "outside the workspace; the user must grant this file explicitly".into()
+                }),
             );
         }
 
@@ -1021,13 +1059,26 @@ impl App {
                 self.tasks[task_index].files.entries()[index].granted_object()
             });
             if let (Some(granted), files::Probe::Present {
-                object: Some(now), ..
+                object: Some(now),
+                stamp: now_stamp,
+                ..
             }) = (granted, &found)
             {
-                // Object identity only: a stamp change on the same object
-                // is a new content version, not a replacement — the grant
-                // stands and 「查看新版」 may read it.
-                if granted != *now {
+                // Object identity (dev + ino + btime) is the primary
+                // signal: a stamp change on the same object is a new
+                // content version, not a replacement — the grant stands.
+                // Weak identity (`btime == 0`, no creation time on this
+                // filesystem): inode reuse makes an unobserved swap
+                // indistinguishable from an in-place write, so a granted
+                // file must ALSO match the accepted stamp — any change
+                // may be a swap and re-authorization is the fix.
+                let weak_bad = now.btime == 0
+                    && entry_pos
+                        .and_then(|index| {
+                            self.tasks[task_index].files.entries()[index].stamp()
+                        })
+                        .is_some_and(|accepted| accepted != *now_stamp);
+                if granted != *now || weak_bad {
                     self.tasks[task_index].files.clear_grant_for(&canon);
                     return self.store_failure(
                         task_index,
@@ -1979,12 +2030,11 @@ mod tests {
 
         // Deleted after the read: refuse.
         std::fs::remove_file(root.join("ok.txt")).unwrap();
-        app.refresh_artifact_files(task);
         assert!(app.external_open_target(task).is_err());
         std::fs::write(root.join("ok.txt"), "fine").unwrap();
-        // Recreated after an observed missing period = a different
-        // object: refuse as replaced.
-        app.refresh_artifact_files(task);
+        // Recreated with NO observation in between: btime differs even
+        // when the inode is reused, so this is a different object —
+        // refuse as replaced.
         assert!(app.external_open_target(task).is_err());
 
         // Unauthorized external file: the reading itself refuses to load,
@@ -2173,13 +2223,12 @@ mod tests {
         let status = app.open_reading(task, &file, ReadIntent::Explicit, &FsBackend);
         assert_eq!(status, Some(ReadStatus::Ready));
 
-        // The granted object is swapped behind the app's back. The Files
-        // page refresh observes the deletion first; the later appearance
-        // after a missing period reads Replaced and revokes the grant.
+        // The granted object is swapped behind the app's back with NO
+        // observation in between: the live probe's object id (btime
+        // included) no longer matches the grant, which is revoked on the
+        // spot — an unobserved recreate is still a different object.
         std::fs::remove_file(&file).unwrap();
-        app.refresh_artifact_files(task);
         std::fs::write(&file, "v2-replaced").unwrap();
-        app.refresh_artifact_files(task);
         let status = app.view_reading_latest(task, &FsBackend);
         assert_eq!(status, Some(ReadStatus::Unauthorized));
         let entry = &app.tasks[task].files.entries()[0];
@@ -2429,6 +2478,84 @@ mod tests {
         let (_, used) = app.budget_used();
         assert!(used >= 20 * 1024 * 1024);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review fix 3 (round 3): aux reports for a path no reading owns
+    /// are refused conservatively — `aux_fits` answers against the whole
+    /// budget and `set_reading_aux` errors so the UI releases decoded
+    /// widgets — while another task's counted aux stays charged.
+    #[test]
+    fn unmatched_aux_paths_are_refused_conservatively() {
+        let root = tempdir("aux-unmatched");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let (mut app, task) = app_with_file(&root, "a.txt");
+        // A second task holds a reading with a large aux charge.
+        let other = app.begin_task("other").unwrap();
+        app.tasks[other].workspace_id = Some("w".into());
+        app.tasks[other].files.report(
+            &root,
+            &FileTouch {
+                path: "b.txt".into(),
+                action: FileAction::Write,
+            },
+        );
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 8,
+            max_bytes: 24 * 1024 * 1024,
+        };
+        app.open_reading(task, &root.join("a.txt"), ReadIntent::Explicit, &FsBackend);
+        app.open_reading(other, &root.join("b.txt"), ReadIntent::Explicit, &FsBackend);
+        app.set_reading_aux(&app.reading(other).unwrap().path.clone(), 20 * 1024 * 1024).unwrap();
+
+        // No reading owns this path: small reports still fit the whole
+        // budget, big ones do not — and the write path always refuses.
+        let stray = root.join("ghost.png");
+        assert!(app.aux_fits(&stray, 1024));
+        assert!(!app.aux_fits(&stray, 8 * 1024 * 1024));
+        assert!(app.set_reading_aux(&stray, 1024).is_err());
+
+        // The other task's aux is still counted toward the budget.
+        let (_, used) = app.budget_used();
+        assert!(used >= 20 * 1024 * 1024, "used was {used}");
+        assert_eq!(app.reading(other).unwrap().aux_bytes, 20 * 1024 * 1024);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review fix 4 (round 3): a reload refused because the file was
+    /// REPLACED says so — "outside the workspace" is reserved for files
+    /// that were never authorized.
+    #[test]
+    fn a_replaced_file_reports_replacement_not_missing_grant() {
+        let root = tempdir("replaced-detail");
+        let outside = tempdir("replaced-detail-out");
+        let file = outside.join("ext.txt");
+        std::fs::write(&file, "v1").unwrap();
+        let (mut app, task) = app_with_file(&root, "a.txt");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: file.display().to_string(),
+                action: FileAction::Write,
+            },
+        );
+        assert!(app.grant_artifact_file(task, &file));
+        app.open_reading(task, &file, ReadIntent::Explicit, &FsBackend);
+
+        // Observed delete + recreate: Replaced, grant revoked.
+        std::fs::remove_file(&file).unwrap();
+        app.refresh_artifact_files(task);
+        std::fs::write(&file, "v2").unwrap();
+        app.refresh_artifact_files(task);
+
+        let status = app.view_reading_latest(task, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Unauthorized));
+        let detail = app.reading(task).unwrap().detail.clone().unwrap_or_default();
+        assert!(detail.contains("replaced"), "detail was: {detail}");
+        assert!(!detail.contains("outside the workspace"), "detail was: {detail}");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     /// Review fix 5: a load that cannot fit even after evicting every

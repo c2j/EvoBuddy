@@ -251,15 +251,11 @@ fn real_file_replacement_blocks_external_open_and_the_grant() {
     // While untouched, external open is allowed.
     assert!(app.external_open_target(task).is_ok());
 
-    // Replace the file on disk behind the app's back — and let the app
-    // OBSERVE the gap: refresh probes Missing, then the recreated object.
-    // Object identity ≠ content version, so only an observed missing
-    // period makes this a replacement; an unobserved same-inode rewrite
-    // is a new content version the grant still covers.
+    // Replace the file on disk behind the app's back with NO observation
+    // in between: the recreated object's id (btime included) differs
+    // even when the inode is reused — object identity ≠ content version.
     fs::remove_file(&file).unwrap();
-    app.refresh_artifact_files(task);
     fs::write(&file, "# tampered\n").unwrap();
-    app.refresh_artifact_files(task);
 
     // The reading keeps its old snapshot but flags the replacement…
     // (registry sync runs on every FileReport; re-reporting the same path
@@ -276,7 +272,6 @@ fn real_file_replacement_blocks_external_open_and_the_grant() {
 
     // A deleted file refuses too.
     fs::remove_file(&file).unwrap();
-    app.refresh_artifact_files(task);
     let error = app.external_open_target(task).unwrap_err();
     assert!(error.contains("no longer exists"), "{error}");
 }

@@ -125,10 +125,10 @@ fn symlink_retarget_reload_never_shows_outside_content() {
 }
 
 /// Review bypass (b): an authorized OUTSIDE-workspace file is deleted
-/// and recreated; the grant must not carry to the new object. The swap
-/// is made observable first (a refresh probe sees Missing, then the new
-/// object) — object identity ≠ content version, so an UNOBSERVED
-/// same-inode rewrite is a new version the grant still covers by design.
+/// and recreated with NO observation in between; the grant must not
+/// carry to the new object. `ObjectId` includes btime, so the recreated
+/// object differs even when the filesystem recycles the inode — the
+/// reload refuses and the grant is revoked on the spot.
 #[test]
 fn swapped_external_file_requires_fresh_grant() {
     let temp = TempDir::new("swap");
@@ -148,13 +148,12 @@ fn swapped_external_file_requires_fresh_grant() {
     assert_eq!(status, ReadStatus::Ready);
     assert_eq!(snapshot_text(&app, task), "GRANTED ORIGINAL");
 
-    // Swap the file behind the app's back — observed: the refresh probe
-    // sees the missing period, then the recreated object → Replaced and
-    // the grant is revoked.
+    // Swap the file behind the app's back with NO observation in
+    // between: the recreated object's id (btime included) differs from
+    // the granted one even when the inode is reused, so the reload must
+    // refuse and the grant be revoked.
     fs::remove_file(&file).unwrap();
-    app.refresh_artifact_files(task);
     fs::write(&file, "UNGRANTED REPLACEMENT").unwrap();
-    app.refresh_artifact_files(task);
 
     let status = app.view_reading_latest(task, &FsBackend);
     assert_eq!(
@@ -163,6 +162,7 @@ fn swapped_external_file_requires_fresh_grant() {
         "a replaced granted file must refuse the reload"
     );
     assert!(!snapshot_text(&app, task).contains("UNGRANTED REPLACEMENT"));
+    assert!(app.external_open_target(task).is_err());
 }
 
 /// Review fix 1 regression: after an observed replacement revokes the
