@@ -292,6 +292,7 @@ mod tests {
                 version: 42,
                 intent: eb_api::reading::ReadIntent::Explicit,
                 object: None,
+                stamp: None,
                 file_size: 12,
                 image: None,
             }),

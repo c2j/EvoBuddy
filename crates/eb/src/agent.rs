@@ -1192,8 +1192,15 @@ impl Runner {
     /// so the panel shows that file instead of the web view.
     fn apply_event(&self, task: usize, event: AgentEvent) -> bool {
         let drop_read = matches!(event, AgentEvent::Artifact { .. });
+        // Only the task on screen may reset the shared preview stack — a
+        // background task's artifact leaves the foreground preview (and
+        // the current reading) alone.
+        let is_current = {
+            let app = self.store.borrow();
+            matches!(app.route, crate::model::Route::Task(index) if index == task)
+        };
         let applied = self.store.borrow_mut().apply_agent_event(task, event);
-        if drop_read {
+        if drop_read && is_current {
             crate::preview_web_server::clear_stack();
         }
         applied

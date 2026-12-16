@@ -411,6 +411,12 @@ impl App {
         if let Some(task) = self.tasks.get_mut(index) {
             task.failure_unseen = false;
             task.unread = false;
+            // Switching to the task counts as viewing its reading, so LRU
+            // eviction spares what the user is looking at.
+            self.read_clock += 1;
+            if let Some(reading) = task.reading.as_mut() {
+                reading.last_viewed = self.read_clock;
+            }
         }
     }
 
@@ -615,10 +621,13 @@ impl App {
             let overflow = task.artifacts.len().saturating_sub(MAX_TABS);
             task.artifacts.drain(..overflow);
             task.artifact = Some(artifact);
-            // A written file supersedes a `Read` preview: the newest artifact
-            // takes the stage, like it does with no preview in the way.
-            self.tool_preview = None;
-            self.tool_preview_task = None;
+            // A written file supersedes a `Read` preview — but only for
+            // the task on screen: a background task's artifact must not
+            // clear the foreground task's preview.
+            if matches!(self.route, Route::Task(i) if i == index) {
+                self.tool_preview = None;
+                self.tool_preview_task = None;
+            }
             // A manual close wins: the panel stays hidden for this task even
             // when further files arrive (WorkBuddy behaves the same). Only the
             // open task pops the panel; a background task's files surface when
@@ -1271,6 +1280,49 @@ mod tests {
         app.new_task();
         assert!(app.tool_preview.is_none());
         assert_eq!(app.tasks[first].artifacts.len(), 1);
+    }
+
+    /// A background task's written file must not clear the open task's
+    /// Read preview — only events for the task on screen supersede it.
+    #[test]
+    fn a_background_artifact_keeps_the_open_tasks_preview() {
+        let mut app = App::new();
+        let open = app.begin_task("read notes").unwrap();
+        let background = app
+            .begin_background_task("write report", "produce report.md")
+            .unwrap();
+        assert!(matches!(app.route, Route::Task(index) if index == open));
+        app.tool_preview = Some(Artifact {
+            name: "notes.md".into(),
+            code: "preview".into(),
+        });
+        app.tool_preview_task = Some(open);
+
+        app.apply_agent_event(
+            background,
+            AgentEvent::Artifact {
+                artifact: Artifact {
+                    name: "report.md".into(),
+                    code: "done".into(),
+                },
+            },
+        );
+        assert!(app.tool_preview.is_some());
+        assert_eq!(app.tool_preview_task, Some(open));
+        assert_eq!(app.tasks[background].artifacts.len(), 1);
+
+        // The same event on the open task still supersedes the preview.
+        app.apply_agent_event(
+            open,
+            AgentEvent::Artifact {
+                artifact: Artifact {
+                    name: "out.rs".into(),
+                    code: "fn main() {}".into(),
+                },
+            },
+        );
+        assert!(app.tool_preview.is_none());
+        assert_eq!(app.tool_preview_task, None);
     }
 
     #[test]

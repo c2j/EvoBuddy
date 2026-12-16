@@ -28,9 +28,13 @@ pub struct Decoded {
     pub decoded_bytes: usize,
 }
 
-/// Read `path` under [`IMAGE_FILE_CAP`] and decode it. Authorization is
-/// the caller's job — this only enforces size and decodability.
-pub fn decode_file(path: &Path) -> Result<Decoded, String> {
+/// Read `path` under [`IMAGE_FILE_CAP`] and decode it. `admit` is the
+/// caller's budget check, asked with the header-estimated decoded size
+/// BEFORE pixbuf allocates and again with the real size after — a refusal
+/// comes back as a reason, never a decode the budget cannot hold.
+/// Authorization is the caller's job — this only enforces size and
+/// decodability.
+pub fn decode_file(path: &Path, admit: &dyn Fn(u64) -> bool) -> Result<Decoded, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     use std::io::Read;
@@ -43,7 +47,18 @@ pub fn decode_file(path: &Path) -> Result<Decoded, String> {
             IMAGE_FILE_CAP / (1024 * 1024)
         ));
     }
-    decode_bytes(&bytes)
+    // Header dimensions are known before any decode: refuse an image the
+    // remaining budget cannot hold without paying for the pixbuf.
+    if let Some(meta) = eb_api::media::image_meta(&bytes) {
+        if !admit(meta.decoded_bytes()) {
+            return Err("image exceeds the remaining snapshot budget".into());
+        }
+    }
+    let decoded = decode_bytes(&bytes)?;
+    if !admit(decoded.decoded_bytes as u64) {
+        return Err("image exceeds the remaining snapshot budget".into());
+    }
+    Ok(decoded)
 }
 
 /// Decode encoded PNG/JPEG bytes already in hand (a snapshot). Header
@@ -77,10 +92,11 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
 }
 
 /// The widget for an authorized on-disk image plus its decoded footprint,
-/// for the caller's budget accounting. Errors render as a reason label —
-/// the panel never shows a blank for a refused image.
-pub fn widget_for_path(path: &Path) -> (gtk::Widget, usize) {
-    match decode_file(path) {
+/// for the caller's budget accounting. `admit` gates decoding on the
+/// remaining snapshot budget (see [`decode_file`]). Errors render as a
+/// reason label — the panel never shows a blank for a refused image.
+pub fn widget_for_path(path: &Path, admit: &dyn Fn(u64) -> bool) -> (gtk::Widget, usize) {
+    match decode_file(path, admit) {
         Ok(decoded) => (image_widget(&decoded.pixbuf), decoded.decoded_bytes),
         Err(reason) => (error_widget(&reason), 0),
     }

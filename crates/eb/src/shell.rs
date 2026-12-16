@@ -1438,13 +1438,24 @@ pub fn build(
                     };
                     // The same open feeds the V1 reading snapshot: versioned
                     // bytes the files page can quote, at the explicit 5 MiB
-                    // cap. The legacy preview below is unchanged.
-                    app.open_reading(
+                    // cap. An unauthorized read must NOT fall through to
+                    // the legacy preview paths — they have no grant check.
+                    let read_status = app.open_reading(
                         index,
                         &path,
                         eb_api::reading::ReadIntent::Explicit,
                         &eb_api::reading::FsBackend,
                     );
+                    if matches!(
+                        read_status,
+                        Some(eb_api::reading::ReadStatus::Unauthorized)
+                    ) {
+                        app.artifact_dismissed = false;
+                        app.detail_visible = true;
+                        drop(app);
+                        refresher.request();
+                        return;
+                    }
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().to_string())
@@ -1664,7 +1675,18 @@ pub fn build(
             let store = store.clone();
             Rc::new(move |path: String, bytes: usize| {
                 let mut app = store.borrow_mut();
-                app.set_reading_aux(std::path::Path::new(&path), bytes);
+                if let Err(reason) =
+                    app.set_reading_aux(std::path::Path::new(&path), bytes)
+                {
+                    eprintln!("[evobuddy] reading aux refused for {path}: {reason}");
+                }
+            })
+        },
+        aux_fits: {
+            let store = store.clone();
+            Rc::new(move |path: &str, bytes: usize| {
+                let app = store.borrow();
+                app.aux_fits(std::path::Path::new(path), bytes)
             })
         },
     };

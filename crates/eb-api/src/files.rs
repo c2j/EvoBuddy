@@ -119,6 +119,14 @@ pub struct FileEntry {
     /// workspace. Compared against `object` on every access check, so a
     /// replaced file silently loses the grant.
     grant: Option<ObjectId>,
+    /// A missing state was reported or probed while `origin` was set —
+    /// the next present object cannot prove it is the same file, even
+    /// when the filesystem hands back the same inode.
+    seen_missing: bool,
+    /// (size, mtime) last accepted for the live object. A mismatch on an
+    /// unchanged inode means an unreported modification or a delete +
+    /// recreate the registry never observed.
+    stamp: Option<(u64, i64)>,
 }
 
 impl FileEntry {
@@ -141,6 +149,16 @@ impl FileEntry {
             _ => self.path.display().to_string(),
         }
     }
+
+    /// The object the user granted, for live re-checks on the read path.
+    pub(crate) fn granted_object(&self) -> Option<ObjectId> {
+        self.grant
+    }
+
+    /// Last accepted (size, mtime) fingerprint of the live object.
+    pub(crate) fn stamp(&self) -> Option<(u64, i64)> {
+        self.stamp
+    }
 }
 
 /// What one filesystem probe found.
@@ -149,6 +167,9 @@ pub(crate) enum Probe {
     Present {
         is_dir: bool,
         object: Option<ObjectId>,
+        /// (size, mtime) fingerprint — a second identity signal for
+        /// filesystems that reuse inode numbers after a delete.
+        stamp: (u64, i64),
     },
     /// Stat failed for a reason other than absence; the entry keeps its
     /// last known state rather than guessing.
@@ -160,9 +181,29 @@ pub(crate) fn probe(path: &Path) -> Probe {
         Ok(meta) => Probe::Present {
             is_dir: meta.is_dir(),
             object: object_id(path),
+            stamp: stamp_of(&meta),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
         Err(_) => Probe::Unknown,
+    }
+}
+
+/// (size, mtime) of a probed file. Together with the object id it is the
+/// cheapest proof that a same-inode path still holds the same file: an
+/// unobserved delete + recreate rarely reproduces both.
+pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.len(), meta.mtime())
+    }
+    #[cfg(windows)]
+    {
+        (meta.len(), meta.last_write_time() as i64)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (meta.len(), 0)
     }
 }
 
@@ -304,6 +345,8 @@ impl FileRegistry {
                     origin: None,
                     object: None,
                     grant: None,
+                    seen_missing: false,
+                    stamp: None,
                 });
                 self.entries.len() - 1
             }
@@ -314,11 +357,14 @@ impl FileRegistry {
                 entry.reported.push(touch.path.clone());
             }
             if touch.action == FileAction::Delete {
-                // The object is gone as far as the report is concerned; keep
-                // `origin`/`object` so a later recreation reads as
-                // `Replaced`, and keep any grant — `access` already requires
-                // the grant to match the live object.
+                // A reported delete revokes the grant immediately and marks
+                // the missing period: `origin`/`object` stay so a later
+                // recreation reads as `Replaced` — even when the filesystem
+                // reuses the same inode, which cannot prove it is the same
+                // file (issue #54).
                 entry.state = ObjectState::Missing;
+                entry.seen_missing = true;
+                entry.grant = None;
                 return;
             }
             entry.sources.insert(match touch.action {
@@ -327,7 +373,10 @@ impl FileRegistry {
                 FileAction::Delete => unreachable!("handled above"),
             });
         }
-        self.observe(index);
+        // A Write report is itself proof the agent changed this object, so
+        // its new stamp becomes the accepted baseline instead of evidence
+        // of an unobserved swap.
+        self.observe(index, touch.action == FileAction::Write);
     }
 
     /// Register a batch of reports from one event; each path is its own
@@ -342,7 +391,7 @@ impl FileRegistry {
     /// recreations and link retargets that happened since the last report.
     pub fn refresh(&mut self) {
         for index in 0..self.entries.len() {
-            self.observe(index);
+            self.observe(index, false);
         }
     }
 
@@ -381,35 +430,78 @@ impl FileRegistry {
         self.root.as_deref()
     }
 
-    /// Fold the latest probe into the entry's object state.
-    fn observe(&mut self, index: usize) {
+    /// Drop the grant on the entry at canonical `path` — a live probe
+    /// showed the granted object is no longer the one on disk.
+    pub(crate) fn clear_grant_for(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
+            entry.grant = None;
+        }
+    }
+
+    /// Probe the entry's path and fold the result into its object state.
+    /// `trust_content` marks reports that themselves changed the file (a
+    /// Write): the new stamp is then the accepted baseline rather than
+    /// evidence of an unobserved swap.
+    fn observe(&mut self, index: usize, trust_content: bool) {
         let path = self.entries[index].path.clone();
-        match probe(&path) {
-            Probe::Missing => self.entries[index].state = ObjectState::Missing,
+        let found = probe(&path);
+        self.apply_probe(index, found, trust_content);
+    }
+
+    /// Fold one probe result into the entry's object state. Kept separate
+    /// from [`Self::observe`] so tests can inject object ids instead of
+    /// relying on the filesystem to hand out fresh inodes.
+    fn apply_probe(&mut self, index: usize, found: Probe, trust_content: bool) {
+        match found {
+            Probe::Missing => {
+                let entry = &mut self.entries[index];
+                entry.state = ObjectState::Missing;
+                entry.seen_missing = true;
+                entry.grant = None;
+            }
             Probe::Unknown => {}
-            Probe::Present { is_dir, object } => {
+            Probe::Present {
+                is_dir,
+                object,
+                stamp,
+            } => {
                 if is_dir {
                     // A file replaced by a directory at the same path is
                     // not the reported object anymore.
-                    self.entries[index].state = ObjectState::Missing;
+                    let entry = &mut self.entries[index];
+                    entry.state = ObjectState::Missing;
+                    entry.seen_missing = true;
+                    entry.grant = None;
                     return;
                 }
                 let entry = &mut self.entries[index];
-                match object {
-                    Some(object) => {
-                        if entry.origin.is_none() {
-                            entry.origin = Some(object);
-                        }
-                        entry.object = Some(object);
-                        entry.state = if entry.origin == Some(object) {
-                            ObjectState::Present
-                        } else {
-                            ObjectState::Replaced
-                        };
-                    }
+                let Some(object) = object else {
                     // No stable object id on this platform: presence is
                     // all we can say.
-                    None => entry.state = ObjectState::Present,
+                    entry.state = ObjectState::Present;
+                    entry.seen_missing = false;
+                    return;
+                };
+                let had_origin = entry.origin.is_some();
+                if entry.origin.is_none() {
+                    entry.origin = Some(object);
+                }
+                entry.object = Some(object);
+                let same_object = entry.origin == Some(object);
+                let content_ok =
+                    trust_content || entry.stamp.is_none() || entry.stamp == Some(stamp);
+                // A missing period between the origin object and this one
+                // breaks continuity: even a reused inode cannot prove this
+                // is the same file, so it reads as `Replaced` (issue #54).
+                let continuous = !entry.seen_missing || !had_origin;
+                if same_object && content_ok && continuous {
+                    entry.state = ObjectState::Present;
+                    entry.stamp = Some(stamp);
+                    entry.seen_missing = false;
+                } else {
+                    // Not provably the same object: no grant carries over.
+                    entry.state = ObjectState::Replaced;
+                    entry.grant = None;
                 }
             }
         }
@@ -559,6 +651,109 @@ mod tests {
         let entry = &registry.entries()[0];
         assert_eq!(entry.path, root.join("logo.png").canonicalize().unwrap());
         assert_eq!(entry.state, ObjectState::Present);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Inject a probe result for entry `index` — object ids and stamps are
+    /// chosen by the test, so nothing depends on the filesystem reusing or
+    /// changing inodes.
+    fn inject(registry: &mut FileRegistry, index: usize, object: ObjectId, stamp: (u64, i64)) {
+        registry.apply_probe(
+            index,
+            Probe::Present {
+                is_dir: false,
+                object: Some(object),
+                stamp,
+            },
+            false,
+        );
+    }
+
+    #[test]
+    fn delete_report_revokes_the_grant_and_same_object_recreate_is_replaced() {
+        let root = tempdir("replaced-inject");
+        let outside = tempdir("replaced-inject-outside");
+        let target = outside.join("data.bin");
+        std::fs::write(&target, b"first").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(
+            &root,
+            &touch(&target.display().to_string(), FileAction::Write),
+        );
+        let object = registry.entries()[0].object.expect("probe saw an object");
+        assert!(registry.grant(&target));
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::Granted
+        );
+
+        // The Delete report alone must revoke the grant and mark the gap.
+        registry.report(
+            &root,
+            &touch(&target.display().to_string(), FileAction::Delete),
+        );
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Missing);
+        assert_eq!(
+            entry.access(registry.root().unwrap()),
+            Access::External,
+            "a delete report revokes the grant immediately"
+        );
+
+        // The path comes back reporting the SAME object id — inode reuse
+        // cannot prove it is the same file, so it is still Replaced and
+        // the grant stays revoked.
+        inject(&mut registry, 0, object, (2, 2));
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Replaced);
+        assert_eq!(entry.access(registry.root().unwrap()), Access::External);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn an_unobserved_same_object_swap_is_replaced_by_stamp() {
+        let root = tempdir("stamp");
+        let file = root.join("f.txt");
+        std::fs::write(&file, "aaaa").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("f.txt", FileAction::Read));
+        let object = registry.entries()[0].object.unwrap();
+        let stamp = registry.entries()[0].stamp().unwrap();
+        assert_eq!(registry.entries()[0].state, ObjectState::Present);
+
+        // Same inode, different (size, mtime): deleted+recreated while no
+        // probe ran. Not provably the same object → Replaced.
+        inject(&mut registry, 0, object, (stamp.0 + 1, stamp.1 + 1));
+        assert_eq!(registry.entries()[0].state, ObjectState::Replaced);
+
+        // A Write report is trusted to have changed the file itself: the
+        // new stamp becomes the baseline and the entry is Present again…
+        // only if the object still matches the origin.
+        registry.report(&root, &touch("f.txt", FileAction::Write));
+        // The real file still has the original stamp, so the trusted probe
+        // re-accepts it.
+        assert_eq!(registry.entries()[0].state, ObjectState::Present);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn first_object_after_a_missing_report_is_present_not_replaced() {
+        let root = tempdir("first-object");
+        let file = root.join("later.txt");
+        // Report a Write for a file that does not exist yet: entry is
+        // created Missing with `seen_missing`, but no origin was ever set.
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("later.txt", FileAction::Write));
+        assert_eq!(registry.entries()[0].state, ObjectState::Missing);
+
+        // The file appears: this is its FIRST observed object, not a
+        // recreation of a lost one.
+        std::fs::write(&file, "new").unwrap();
+        registry.refresh();
+        assert_eq!(registry.entries()[0].state, ObjectState::Present);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -123,6 +123,9 @@ pub struct Snapshot {
     pub intent: ReadIntent,
     /// Filesystem object observed at read time, for replacement checks.
     pub object: Option<ObjectId>,
+    /// (size, mtime) observed at read time; together with `object` it is
+    /// the identity re-checked before a reload or an external open.
+    pub stamp: Option<(u64, i64)>,
     /// File size observed at read time, for "showing X of Y" notices.
     pub file_size: u64,
     /// Set for PNG/JPEG snapshots. `bytes` then holds the *encoded* image;
@@ -242,6 +245,9 @@ pub struct RawRead {
     pub size: u64,
     /// Filesystem object at read time.
     pub object: Option<ObjectId>,
+    /// (size, mtime) fingerprint at read time — with `object` it is the
+    /// identity external-open and reload re-checks on disk.
+    pub stamp: Option<(u64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +300,7 @@ impl ReadBackend for FsBackend {
             truncated,
             size: meta.len(),
             object: files::object_id(path),
+            stamp: Some(files::stamp_of(&meta)),
         })
     }
 }
@@ -320,6 +327,7 @@ fn snapshot_of(raw: RawRead, intent: ReadIntent) -> Snapshot {
         version,
         intent,
         object: raw.object,
+        stamp: raw.stamp,
         file_size: raw.size,
         image: None,
     }
@@ -654,8 +662,10 @@ impl App {
                 return true;
             }
             // Oldest-viewed evictable reading: any task but the protected
-            // (current) one, holding bytes, and not pinned — a pin is the
-            // user's explicit "keep this", so it outranks LRU.
+            // (current) one, holding bytes. Non-pinned snapshots go first
+            // (a pin is the user's explicit "keep this"); pinned ones are
+            // evicted only as a last resort so the budget can never
+            // deadlock on pins alone.
             let victim = self
                 .tasks
                 .iter()
@@ -663,24 +673,24 @@ impl App {
                 .filter(|(index, _)| Some(*index) != protected)
                 .filter_map(|(index, task)| {
                     let reading = task.reading.as_ref()?;
-                    if reading.pinned {
-                        return None;
-                    }
                     reading.snapshot.as_ref()?;
-                    Some((index, reading.last_viewed))
+                    Some((index, reading.pinned, reading.last_viewed))
                 })
-                .min_by_key(|(_, viewed)| *viewed)
-                .map(|(index, _)| index);
-            let Some(victim) = victim else {
+                .min_by_key(|(_, pinned, viewed)| (*pinned, *viewed))
+                .map(|(index, pinned, _)| (index, pinned));
+            let Some((victim, was_pinned)) = victim else {
                 return false;
             };
             if let Some(reading) = self.tasks[victim].reading.as_mut() {
                 reading.snapshot = None;
                 reading.aux_bytes = 0;
                 reading.status = ReadStatus::Released;
-                reading.detail = Some(
-                    "snapshot released to stay within the memory budget; reopen to reload".into(),
-                );
+                reading.detail = Some(if was_pinned {
+                    "pinned snapshot released to stay within the memory budget; reopen to reload"
+                        .into()
+                } else {
+                    "snapshot released to stay within the memory budget; reopen to reload".into()
+                });
             }
         }
     }
@@ -732,20 +742,59 @@ impl App {
     /// by path because the UI reports on an idle tick, after the user may
     /// already have switched tasks. The value resets on every new
     /// snapshot; the UI re-reports after rendering.
-    pub fn set_reading_aux(&mut self, path: &Path, bytes: usize) {
+    ///
+    /// The report is enforced against the budget: bytes that would push
+    /// the total over `max_bytes` are refused — already-counted bytes are
+    /// never dropped to make room, so the running total cannot exceed the
+    /// cap through this path.
+    pub fn set_reading_aux(&mut self, path: &Path, bytes: usize) -> Result<(), String> {
+        let (_, mut used_bytes) = self.budget_used();
         let mut changed = false;
+        let mut rejected = false;
         for task in &mut self.tasks {
             let Some(reading) = task.reading.as_mut() else {
                 continue;
             };
-            if reading.path == path && reading.aux_bytes != bytes {
-                reading.aux_bytes = bytes;
-                changed = true;
+            if reading.path != path || reading.aux_bytes == bytes {
+                continue;
             }
+            if used_bytes - reading.aux_bytes + bytes > self.read_budget.max_bytes {
+                rejected = true;
+                continue;
+            }
+            used_bytes = used_bytes - reading.aux_bytes + bytes;
+            reading.aux_bytes = bytes;
+            changed = true;
         }
         if changed {
             self.touch();
         }
+        if rejected {
+            Err("embedded images exceed the snapshot memory budget".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Would `bytes` of UI-reported decoded images still fit the budget
+    /// for the reading at `path`? The UI asks BEFORE decoding so an
+    /// over-budget embedded image is refused with a reason instead of
+    /// decoded and then dropped after the fact.
+    pub fn aux_fits(&self, path: &Path, bytes: usize) -> bool {
+        let (_, mut used_bytes) = self.budget_used();
+        for task in &self.tasks {
+            let Some(reading) = task.reading.as_ref() else {
+                continue;
+            };
+            if reading.path != path {
+                continue;
+            }
+            if used_bytes - reading.aux_bytes + bytes > self.read_budget.max_bytes {
+                return false;
+            }
+            used_bytes = used_bytes - reading.aux_bytes + bytes;
+        }
+        true
     }
 
     /// Decide whether the current reading may be handed to the OS "open"
@@ -783,27 +832,40 @@ impl App {
                 ObjectState::Present => {}
             }
         }
+        // Identity is (object id, size+mtime stamp): a delete + recreate
+        // can reuse the inode, but rarely reproduces the stamp, so a
+        // mismatch on either refuses the open.
+        let expected_object = reading
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.object)
+            .or_else(|| entry.and_then(|entry| entry.object));
+        let expected_stamp = reading
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.stamp)
+            .or_else(|| entry.and_then(|entry| entry.stamp()));
         match files::probe(&path) {
             files::Probe::Missing => Err("the file no longer exists".into()),
             files::Probe::Present { is_dir: true, .. } => {
                 Err("the path is now a directory".into())
             }
             files::Probe::Present {
-                object: Some(now), ..
+                object: now_object,
+                stamp: now_stamp,
+                ..
             } => {
-                let expected = reading
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.object)
-                    .or_else(|| entry.and_then(|entry| entry.object));
-                match expected {
-                    Some(expected) if expected != now => {
-                        Err("the file was replaced since it was read".into())
-                    }
-                    _ => Ok(path),
+                let object_ok = match (expected_object, now_object) {
+                    (Some(expected), Some(now)) => expected == now,
+                    _ => true,
+                };
+                let stamp_ok = expected_stamp.is_none_or(|expected| expected == now_stamp);
+                if object_ok && stamp_ok {
+                    Ok(path)
+                } else {
+                    Err("the file was replaced since it was read".into())
                 }
             }
-            files::Probe::Present { object: None, .. } => Ok(path),
             files::Probe::Unknown => Err("could not verify the file on disk".into()),
         }
     }
@@ -833,20 +895,46 @@ impl App {
         backend: &dyn ReadBackend,
         replace_slot: bool,
     ) -> Option<ReadStatus> {
+        // Re-resolve the live target: a symlink retargeted since the path
+        // was canonicalized is judged where it points NOW — a workspace
+        // file swapped for a link to an outside file must not read as
+        // workspace content.
+        let canon = files::canonicalize_lenient(&canon);
         let (root, old) = {
             let task = self.tasks.get(task_index)?;
             let root = crate::model::task_file_root(&self.workspaces, task);
             (root, task.reading.clone())
         };
+        // A reload whose path now resolves elsewhere is a retarget: judge
+        // it as a new target would need an explicit open, so refuse and
+        // keep the old reading (bytes and path) with a reason — never
+        // silently swap the slot for the new location.
+        if !replace_slot {
+            if let Some(old_reading) = &old {
+                if old_reading.path != canon {
+                    let mut kept = old_reading.clone();
+                    kept.status = ReadStatus::Unauthorized;
+                    kept.detail =
+                        Some("the file at this path now resolves elsewhere; reopen it explicitly".into());
+                    kept.pending_update = false;
+                    self.store_reading(task_index, kept);
+                    return Some(ReadStatus::Unauthorized);
+                }
+            }
+        }
         let same_path = old.as_ref().is_some_and(|r| r.path == canon);
-        let label = {
+        let entry_pos = {
             let task = &self.tasks[task_index];
-            let canon_root = files::canonical_root(&root);
             task.files
                 .entries()
                 .iter()
-                .find(|entry| entry.path == canon)
-                .map(|entry| entry.label(&canon_root))
+                .position(|entry| entry.path == canon)
+        };
+        let label = {
+            let task = &self.tasks[task_index];
+            let canon_root = files::canonical_root(&root);
+            entry_pos
+                .map(|index| task.files.entries()[index].label(&canon_root))
                 .unwrap_or_else(|| {
                     canon
                         .file_name()
@@ -857,13 +945,8 @@ impl App {
         let access = {
             let task = &self.tasks[task_index];
             let canon_root = files::canonical_root(&root);
-            match task
-                .files
-                .entries()
-                .iter()
-                .find(|entry| entry.path == canon)
-            {
-                Some(entry) => entry.access(&canon_root),
+            match entry_pos {
+                Some(index) => task.files.entries()[index].access(&canon_root),
                 None if canon.starts_with(&canon_root) => Access::Workspace,
                 None => Access::External,
             }
@@ -882,6 +965,18 @@ impl App {
             aux_bytes: 0,
         };
 
+        // A dangling symlink cannot be judged — same refusal
+        // `markdown_image_target` gives embedded images.
+        if canon.is_symlink() && canon.canonicalize().is_err() {
+            reading.status = ReadStatus::Unreadable;
+            reading.detail = Some("link target cannot be resolved".into());
+            if same_path {
+                reading.snapshot = old.and_then(|r| r.snapshot);
+            }
+            self.store_reading(task_index, reading);
+            return Some(ReadStatus::Unreadable);
+        }
+
         if access == Access::External {
             reading.status = ReadStatus::Unauthorized;
             reading.detail =
@@ -895,6 +990,69 @@ impl App {
             }
             self.store_reading(task_index, reading);
             return Some(ReadStatus::Unauthorized);
+        }
+
+        // Live re-check before any bytes are read: a granted external file
+        // must still be the granted object on disk, and a same-path reload
+        // must not silently swap in a replaced object — both refuse with
+        // a reason instead of reading something other than what was
+        // authorized or shown.
+        let found = files::probe(&canon);
+        if access == Access::Granted {
+            let (granted, granted_stamp) = entry_pos
+                .map(|index| {
+                    let entry = &self.tasks[task_index].files.entries()[index];
+                    (entry.granted_object(), entry.stamp())
+                })
+                .unwrap_or((None, None));
+            if let files::Probe::Present {
+                object: Some(now),
+                stamp: now_stamp,
+                ..
+            } = &found
+            {
+                // The grant binds the object; the stamp guards the same
+                // inode-reuse case the registry's Replaced check covers.
+                let object_bad = granted.is_some_and(|granted| granted != *now);
+                let stamp_bad = granted_stamp.is_some_and(|stamp| stamp != *now_stamp);
+                if object_bad || stamp_bad {
+                    self.tasks[task_index].files.clear_grant_for(&canon);
+                    reading.status = ReadStatus::Unauthorized;
+                    reading.detail = Some(
+                        "the granted file was replaced; authorize it again".into(),
+                    );
+                    if same_path && !replace_slot {
+                        reading.snapshot = old.and_then(|r| r.snapshot);
+                    }
+                    self.store_reading(task_index, reading);
+                    return Some(ReadStatus::Unauthorized);
+                }
+            }
+        }
+        if same_path && !replace_slot {
+            let seen = old
+                .as_ref()
+                .and_then(|r| r.snapshot.as_ref())
+                .and_then(|s| s.object);
+            if let (Some(seen), files::Probe::Present {
+                object: Some(now), ..
+            }) = (seen, &found)
+            {
+                if seen != *now {
+                    // The object behind the path is not the snapshot's —
+                    // keep the old reading whole and say why, never swap
+                    // bytes the user did not ask to replace.
+                    let mut kept = old.expect("same_path implies old");
+                    kept.object_replaced = true;
+                    kept.detail = Some(
+                        "the file was replaced since this snapshot; open it again to load the new version"
+                            .into(),
+                    );
+                    let status = kept.status;
+                    self.store_reading(task_index, kept);
+                    return Some(status);
+                }
+            }
         }
 
         let raw = match backend.read_capped(&canon, intent.cap()) {
@@ -950,19 +1108,19 @@ impl App {
         let charge = snapshot.charge();
         let fits = self.make_room(protected, charge, 1);
         if !fits {
-            // No room even after evicting every non-current snapshot. A
-            // reload of the same path keeps the old bytes and says why;
-            // anything else becomes an OverBudget status, never a silent
-            // drop of somebody else's reading.
-            if same_path && had_snapshot {
-                let mut kept = old.expect("had_snapshot implies old");
-                kept.detail = Some(
+            // No room even after evicting. Whatever reading the task had
+            // stays whole — a different-path open must not drop the
+            // snapshot the user was looking at, and a same-path reload
+            // keeps the previous bytes under the reason.
+            if let Some(mut kept) = old {
+                kept.detail = Some(if same_path {
                     "new version did not fit the snapshot budget; still showing the previous one"
-                        .into(),
-                );
-                kept.last_viewed = self.read_clock + 1;
+                        .into()
+                } else {
+                    "the file did not fit the snapshot budget; keeping the current reading"
+                        .into()
+                });
                 self.store_reading(task_index, kept);
-                self.touch();
                 return Some(ReadStatus::OverBudget);
             }
             reading.status = ReadStatus::OverBudget;
@@ -993,9 +1151,9 @@ impl App {
     fn store_reading(&mut self, task_index: usize, mut reading: Reading) {
         self.touch();
         reading.last_viewed = self.read_clock;
-        // A new snapshot invalidates whatever rendered cache the UI had
-        // reported; it re-reports via `set_reading_aux` after rendering.
-        reading.aux_bytes = 0;
+        // `aux_bytes` is deliberately NOT reset here: a freshly built
+        // reading starts at 0, and a kept reading's rendered cache still
+        // matches its unchanged snapshot.
         if let Some(task) = self.tasks.get_mut(task_index) {
             task.reading = Some(reading);
         }
@@ -1833,14 +1991,14 @@ mod tests {
         let path = app.reading(task).unwrap().path.clone();
 
         // 20 MiB of decoded embedded images + snapshots must fit 24 MiB.
-        app.set_reading_aux(&path, 20 * 1024 * 1024);
+        app.set_reading_aux(&path, 20 * 1024 * 1024).unwrap();
         assert_eq!(app.reading(task).unwrap().aux_bytes, 20 * 1024 * 1024);
 
         // A second task's read cannot fit alongside the aux charge: the
         // oldest non-current snapshot is evicted instead. 4.5 MiB stays
         // under the 5 MiB read cap but pushes total charged bytes over
         // the 24 MiB budget (20 MiB aux + ~4.5 MiB + small snapshots).
-        let mut app2_root = tempdir("aux2");
+        let app2_root = tempdir("aux2");
         std::fs::write(app2_root.join("big.txt"), "z".repeat(4_718_592)).unwrap();
         app.workspaces.push(crate::model::Workspace {
             id: "w2".into(),
@@ -1875,11 +2033,266 @@ mod tests {
         let (mut app3, task3) = app_with_file(&root, "doc.md");
         app3.open_reading(task3, &root.join("doc.md"), ReadIntent::Explicit, &FsBackend);
         let path3 = app3.reading(task3).unwrap().path.clone();
-        app3.set_reading_aux(&path3, 4096);
+        app3.set_reading_aux(&path3, 4096).unwrap();
         app3.view_reading_latest(task3, &FsBackend);
         assert_eq!(app3.reading(task3).unwrap().aux_bytes, 0);
 
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&app2_root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_symlink_is_judged_at_its_live_target() {
+        let root = tempdir("retarget");
+        let outside = tempdir("retarget-out");
+        let real = root.join("doc.md");
+        std::fs::write(&real, "# inside\n").unwrap();
+        let link = root.join("link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(outside.join("secret.md"), "# secret\n").unwrap();
+
+        let (mut app, task) = app_with_file(&root, "link.md");
+        let status = app.open_reading(task, &link, ReadIntent::Explicit, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Ready));
+
+        // The workspace path is swapped for a symlink pointing outside:
+        // the live target — not the reported one — decides access.
+        std::fs::remove_file(&real).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), &real).unwrap();
+        let status = app.view_reading_latest(task, &FsBackend);
+        assert_eq!(
+            status,
+            Some(ReadStatus::Unauthorized),
+            "a retargeted symlink must not read outside content"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_refused_not_missing() {
+        let root = tempdir("dangling");
+        let link = root.join("ghost.md");
+        std::os::unix::fs::symlink(root.join("nowhere.md"), &link).unwrap();
+
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task = app.begin_task("dangling").unwrap();
+        app.tasks[task].workspace_id = Some("w".into());
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: "ghost.md".into(),
+                action: FileAction::Read,
+            },
+        );
+        let status = app.open_reading(task, &link, ReadIntent::Explicit, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Unreadable));
+        assert!(app
+            .reading(task)
+            .unwrap()
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("cannot be resolved"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_swapped_granted_file_is_unauthorized_on_reload() {
+        let root = tempdir("grant-swap");
+        let outside = tempdir("grant-swap-out");
+        let file = outside.join("data.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task = app.begin_task("grant swap").unwrap();
+        app.tasks[task].workspace_id = Some("w".into());
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: file.display().to_string(),
+                action: FileAction::Write,
+            },
+        );
+        assert!(app.grant_artifact_file(task, &file));
+        let status = app.open_reading(task, &file, ReadIntent::Explicit, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Ready));
+
+        // The granted object is swapped behind the app's back: the live
+        // probe no longer matches the grant, which is revoked on the spot.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "v2-replaced").unwrap();
+        let status = app.view_reading_latest(task, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Unauthorized));
+        let entry = &app.tasks[task].files.entries()[0];
+        assert_eq!(entry.access(app.tasks[task].files.root().unwrap()), Access::External);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn aux_reports_cannot_push_the_total_over_budget() {
+        let root = tempdir("aux-cap");
+        std::fs::write(root.join("doc.md"), "hi\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.md");
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 8,
+            max_bytes: 1024 * 1024,
+        };
+        app.open_reading(task, &root.join("doc.md"), ReadIntent::Explicit, &FsBackend);
+        let path = app.reading(task).unwrap().path.clone();
+
+        // Over the remaining budget: refused, nothing counted.
+        assert!(app.set_reading_aux(&path, 2 * 1024 * 1024).is_err());
+        assert_eq!(app.reading(task).unwrap().aux_bytes, 0);
+        // aux_fits agrees before decode.
+        assert!(!app.aux_fits(&path, 2 * 1024 * 1024));
+        assert!(app.aux_fits(&path, 512 * 1024));
+
+        // Within budget: counted.
+        app.set_reading_aux(&path, 512 * 1024).unwrap();
+        assert_eq!(app.reading(task).unwrap().aux_bytes, 512 * 1024);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_different_path_over_budget_keeps_the_current_reading() {
+        let root = tempdir("keep-old");
+        std::fs::write(root.join("a.txt"), "small-a").unwrap();
+        std::fs::write(root.join("b.txt"), "b".repeat(4096)).unwrap();
+        let (mut app, task) = app_with_file(&root, "a.txt");
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: "b.txt".into(),
+                action: FileAction::Write,
+            },
+        );
+        app.open_reading(task, &root.join("a.txt"), ReadIntent::Explicit, &FsBackend);
+        let a_path = app.reading(task).unwrap().path.clone();
+
+        // Budget fits a.txt but not b.txt — and nothing else can be
+        // evicted (same task is protected), so the open must keep a.txt.
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 8,
+            max_bytes: 2048,
+        };
+        let status = app.open_reading(task, &root.join("b.txt"), ReadIntent::Explicit, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::OverBudget));
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.path, a_path, "the old reading stays, not a blank");
+        assert!(reading.snapshot.is_some());
+        assert!(reading.detail.as_deref().unwrap_or_default().contains("budget"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pinned_snapshots_evict_only_as_a_last_resort() {
+        let root = tempdir("pinned-evict");
+        std::fs::write(root.join("a.txt"), "aaa").unwrap();
+        std::fs::write(root.join("b.txt"), "bbb");
+        let (mut app, tasks) = {
+            let mut app = App::new();
+            app.workspaces.push(crate::model::Workspace {
+                id: "w".into(),
+                name: "w".into(),
+                root: root.display().to_string(),
+                created_at: 0,
+                updated_at: 0,
+                state: crate::model::WorkspaceState::Kept,
+            });
+            let a = app.begin_task("a").unwrap();
+            app.tasks[a].workspace_id = Some("w".into());
+            let b = app.begin_task("b").unwrap();
+            app.tasks[b].workspace_id = Some("w".into());
+            for task in [a, b] {
+                for name in ["a.txt", "b.txt"] {
+                    app.tasks[task].files.report(
+                        &root,
+                        &FileTouch {
+                            path: name.into(),
+                            action: FileAction::Write,
+                        },
+                    );
+                }
+            }
+            (app, vec![a, b])
+        };
+        let [a, b] = [tasks[0], tasks[1]];
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 1,
+            max_bytes: 1024 * 1024,
+        };
+
+        app.open_task(a);
+        app.open_reading(a, &root.join("a.txt"), ReadIntent::Explicit, &FsBackend);
+        app.set_reading_pinned(a, true);
+
+        // b's read cannot fit beside a's pinned snapshot; with only the
+        // pin left evictable, it is released — with the reason saying so —
+        // rather than deadlocking the budget.
+        app.open_task(b);
+        app.open_reading(b, &root.join("b.txt"), ReadIntent::Explicit, &FsBackend);
+        let evicted = app.reading(a).unwrap();
+        assert_eq!(evicted.status, ReadStatus::Released);
+        assert!(evicted.detail.as_deref().unwrap_or_default().contains("pinned"));
+        assert!(app.reading(b).unwrap().snapshot.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn switching_tasks_counts_as_viewing_the_reading() {
+        let root = tempdir("viewed");
+        std::fs::write(root.join("a.txt"), "aaa").unwrap();
+        std::fs::write(root.join("b.txt"), "bbb").unwrap();
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let a = app.begin_task("a").unwrap();
+        app.tasks[a].workspace_id = Some("w".into());
+        let b = app.begin_task("b").unwrap();
+        app.tasks[b].workspace_id = Some("w".into());
+        for task in [a, b] {
+            for name in ["a.txt", "b.txt"] {
+                app.tasks[task].files.report(
+                    &root,
+                    &FileTouch {
+                        path: name.into(),
+                        action: FileAction::Write,
+                    },
+                );
+            }
+        }
+        app.open_task(a);
+        app.open_reading(a, &root.join("a.txt"), ReadIntent::Explicit, &FsBackend);
+        let viewed_at_open = app.reading(a).unwrap().last_viewed;
+        app.open_task(b);
+        app.open_task(a);
+        assert!(app.reading(a).unwrap().last_viewed > viewed_at_open);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

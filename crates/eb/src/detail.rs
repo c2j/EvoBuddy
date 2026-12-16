@@ -63,6 +63,10 @@ pub struct FilesWiring {
     /// reading path — they are a decoded-image cache and count toward the
     /// snapshot budget. Deferred to idle time by the caller.
     pub report_aux: Rc<dyn Fn(String, usize)>,
+    /// Would `bytes` more decoded image bytes still fit the snapshot
+    /// budget for the reading at `path`? Asked BEFORE decoding so an
+    /// over-budget embedded image is refused up front.
+    pub aux_fits: Rc<dyn Fn(&str, usize) -> bool>,
 }
 
 #[derive(Clone)]
@@ -708,6 +712,11 @@ fn file_row(
             }
             return;
         }
+        if let Some(view) = view_weak.upgrade() {
+            // Leave the list so the opened file's reading page shows —
+            // one click enters the reading, not just queues the open.
+            view.borrow_mut().show_files_list = false;
+        }
         open(path.clone());
     });
     button
@@ -997,11 +1006,23 @@ fn markdown_file_view(source: &Rc<str>, wiring: &FilesWiring, path: &str) -> gtk
     let decoded = Rc::new(Cell::new(0usize));
     let resolve = {
         let resolve_image = wiring.resolve_image.clone();
+        let aux_fits = wiring.aux_fits.clone();
         let decoded = decoded.clone();
+        let path = path.to_string();
         move |_alt: &str, src: &str| -> gtk::Widget {
             match resolve_image(src) {
                 Ok(image_path) => {
-                    let (widget, bytes) = crate::images::widget_for_path(&image_path);
+                    // Pre-decode admission: the header-estimated decoded
+                    // size plus what earlier images already hold must fit
+                    // the remaining budget, or the image is refused with
+                    // a reason instead of decoded-then-dropped.
+                    let running = decoded.clone();
+                    let key = path.clone();
+                    let admit = |estimated: u64| {
+                        aux_fits(&key, running.get() + estimated as usize)
+                    };
+                    let (widget, bytes) =
+                        crate::images::widget_for_path(&image_path, &admit);
                     decoded.set(decoded.get() + bytes);
                     widget
                 }
