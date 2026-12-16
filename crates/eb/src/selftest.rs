@@ -1939,11 +1939,9 @@ fn start_mount_flow(
             observe: Rc::new(move |views| observe_mount(views, &observed, expect)),
         }
     };
-    let open_page: Rc<dyn Fn(&Views)> = Rc::new(|views| {
-        if let Some(row) = nav_row(views, "插件") {
-            click(&row.upcast(), &views.window);
-        } else {
-            eprintln!("mount: no 插件 nav row, so nothing to rescan");
+    let open_page: Rc<dyn Fn(&Views)> = Rc::new(|_| {
+        if open_plugin_settings().is_none() {
+            eprintln!("mount: could not open Settings → Plugins");
         }
     });
     let install: Rc<dyn Fn(&Views)> = {
@@ -1955,7 +1953,7 @@ fn start_mount_flow(
     };
     let rescan: Rc<dyn Fn(&Views)> = Rc::new(|views| {
         if let Some(button) = button(views, "重新扫描") {
-            click(&button, &views.window);
+            click_owning(&button);
         } else {
             eprintln!("mount: no 重新扫描 button on the page");
         }
@@ -1969,7 +1967,7 @@ fn start_mount_flow(
     });
     let uninstall: Rc<dyn Fn(&Views)> = Rc::new(|views| {
         if let Some(button) = button(views, "卸载") {
-            click(&button, &views.window);
+            click_owning(&button);
         } else {
             eprintln!("mount: no 卸载 button on the page");
         }
@@ -2309,16 +2307,16 @@ fn mount_cleanup(state: &MountState) {
 
 // ------------------------------------------------------- the plugin page flow
 //
-// `EB_PLUGIN_FLOW=<dir>` walks the 插件 page the way the M1.8 gate asks it to:
-// open it, start the plugin, switch it off, rescan, switch it back on, unload.
+// `EB_PLUGIN_FLOW=<dir>` walks Settings → Plugins the way the M1.8 gate asks it
+// to: open it, start the plugin, switch it off, rescan, switch it back on, unload.
 // The host is never restarted, so a step that only works on paper shows up here
 // as a row that will not move. Each step photographs the window and prints what
 // the loader, the sidebar and `ps` agree on; `ps` is the only one of the three
 // that can see a child process the loader has forgotten about. The last step
 // leaves the management page and opens the plugin's own workbench, because the
-// management page lives inside the `unbuilt` placeholder pane and its route name
-// says nothing about the web host. With `EB_ASSERT=1` a workbench route that does
-// not move is an exit status, not a line of output.
+// management page lives in the Settings window, not in the main stack, and its
+// route name says nothing about the web host. With `EB_ASSERT=1` a workbench route
+// that does not move is an exit status, not a line of output.
 
 struct PluginFlow {
     label: &'static str,
@@ -2335,11 +2333,9 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
         PluginFlow {
             label: "1-open",
             settle: 400,
-            act: Rc::new(|views| {
-                if let Some(row) = nav_row(views, "插件") {
-                    click(&row.upcast(), &views.window);
-                } else {
-                    eprintln!("plugin: no 插件 nav row");
+            act: Rc::new(|_| {
+                if open_plugin_settings().is_none() {
+                    eprintln!("plugin: could not open Settings → Plugins");
                 }
             }),
             observe: Rc::new(observe_plugins),
@@ -2359,7 +2355,7 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             settle: 3000,
             act: Rc::new(|views| {
                 if let Some(switch) = switches(views).into_iter().next() {
-                    click(&switch.upcast(), &views.window);
+                    click_owning(&switch.upcast());
                 } else {
                     eprintln!("plugin: no switch on the page");
                 }
@@ -2371,7 +2367,7 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             settle: 600,
             act: Rc::new(|views| {
                 if let Some(button) = button(views, "重新扫描") {
-                    click(&button, &views.window);
+                    click_owning(&button);
                 }
             }),
             observe: Rc::new(observe_plugins),
@@ -2381,7 +2377,7 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             settle: 1500,
             act: Rc::new(|views| {
                 if let Some(switch) = switches(views).into_iter().next() {
-                    click(&switch.upcast(), &views.window);
+                    click_owning(&switch.upcast());
                 }
             }),
             observe: Rc::new(observe_plugins),
@@ -2401,7 +2397,7 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             settle: 3000,
             act: Rc::new(|views| {
                 if let Some(button) = button(views, "卸载") {
-                    click(&button, &views.window);
+                    click_owning(&button);
                 } else {
                     eprintln!("plugin: no 卸载 button on the page");
                 }
@@ -2415,13 +2411,13 @@ fn start_plugin_flow(views: &Rc<Views>, application: &gtk::Application, dir: std
             settle: 800,
             act: Rc::new(|views| {
                 if let Some(rescan) = button(views, "重新扫描") {
-                    click(&rescan, &views.window);
+                    click_owning(&rescan);
                 }
             }),
             observe: Rc::new(observe_plugins),
         },
-        // The step before this one never opens the page it manages: the 插件 page is
-        // painted inside the `unbuilt` placeholder pane, so its route name proves nothing
+        // The step before this one never opens the page it manages: Plugins lives in
+        // the Settings window, not in the main stack, so the route name proves nothing
         // about the web host. Click the plugin's own row and read back the shell's answer.
         PluginFlow {
             label: "9-workbench",
@@ -2576,13 +2572,14 @@ fn observe_plugins(views: &Views) -> String {
             )
         })
         .collect();
-    let rows = widgets(views)
-        .into_iter()
+    let page_widgets = settings_widgets();
+    let rows = page_widgets
+        .iter()
         .filter(|widget| widget.style_context().has_class("eb-plugin-row"))
         .count();
-    let notes: Vec<String> = widgets(views)
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+    let notes: Vec<String> = page_widgets
+        .iter()
+        .filter_map(|widget| widget.clone().downcast::<gtk::Label>().ok())
         .filter(|label| label.style_context().has_class("eb-plugin-note"))
         .map(|label| label.text().to_string())
         .collect();
@@ -2624,7 +2621,8 @@ fn plugin_with_backend() -> Option<eb_plugin_ext_loader::PluginEntry> {
 }
 
 fn switches(views: &Views) -> Vec<gtk::Switch> {
-    widgets(views)
+    let _ = views;
+    settings_widgets()
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::Switch>().ok())
         .filter(|switch| switch.is_visible())
@@ -2632,7 +2630,8 @@ fn switches(views: &Views) -> Vec<gtk::Switch> {
 }
 
 fn button(views: &Views, label: &str) -> Option<gtk::Widget> {
-    widgets(views).into_iter().find(|widget| {
+    let _ = views;
+    settings_widgets().into_iter().find(|widget| {
         widget
             .downcast_ref::<gtk::Button>()
             .map(|button| button.label().map(|text| text.as_str() == label).unwrap_or(false))
@@ -2640,19 +2639,47 @@ fn button(views: &Views, label: &str) -> Option<gtk::Widget> {
     })
 }
 
-fn nav_row(views: &Views, label: &str) -> Option<gtk::Button> {
-    let rows = views.sidebar.nav.borrow().clone();
-    rows.iter().find_map(|row| {
-        let mut found = Vec::new();
-        walk(&row.clone().upcast(), &mut found);
-        let matched = found.iter().any(|widget| {
-            widget
-                .downcast_ref::<gtk::Label>()
-                .map(|text| text.text().as_str() == label)
-                .unwrap_or(false)
-        });
-        matched.then(|| row.clone())
+/// The Settings window, when it is open.
+fn settings_window() -> Option<gtk::Window> {
+    gtk::Window::list_toplevels().into_iter().find_map(|widget| {
+        let window = widget.downcast::<gtk::Window>().ok()?;
+        (window.title().as_deref() == Some("Settings") && window.is_visible()).then_some(window)
     })
+}
+
+fn settings_widgets() -> Vec<gtk::Widget> {
+    let Some(window) = settings_window() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    walk(window.upcast_ref(), &mut found);
+    found
+}
+
+/// Open Settings on its Plugins page. The external-plugin manager lives there
+/// now instead of on a sidebar row; returns the window it occupies.
+fn open_plugin_settings() -> Option<gtk::Window> {
+    if settings_window().is_none() {
+        crate::settings::open();
+    }
+    let window = settings_window()?;
+    let page = settings_widgets().into_iter().find_map(|widget| {
+        let button = widget.downcast::<gtk::Button>().ok()?;
+        (button.label().as_deref() == Some("Plugins")).then_some(button)
+    });
+    match page {
+        Some(button) => button.clicked(),
+        None => eprintln!("plugin: no Plugins page in Settings"),
+    }
+    Some(window)
+}
+
+/// Activate a widget in whichever toplevel owns it.
+fn click_owning(widget: &gtk::Widget) {
+    match widget.toplevel() {
+        Some(toplevel) => click(widget, &toplevel),
+        None => eprintln!("click: the widget has no toplevel"),
+    }
 }
 /// Direct children of the host, read off the process table. A leaked plugin
 /// child shows up here even when the loader's own registry has forgotten it.

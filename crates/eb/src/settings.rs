@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use gtk::prelude::*;
 
-use crate::widgets::{class, flat_button, text, vbox};
+use crate::shell::Refresher;
+use crate::widgets::{class, clear, flat_button, text, vbox};
 
 #[derive(Clone, Copy)]
 struct Plugin {
@@ -1439,6 +1440,39 @@ fn simple_page(_title: &str, body: &str) -> gtk::Box {
     page
 }
 
+/// Settings → Plugins: the external (out-of-process) plugin manager that used
+/// to be a sidebar row.
+fn external_plugins_page(alive: Rc<Cell<bool>>) -> gtk::Box {
+    let page = vbox(8);
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    let body = vbox(8);
+    class(&body, "eb-settings-groups");
+    scroller.add(&body);
+    page.pack_start(&scroller, true, true, 0);
+    let state = crate::ext_plugins_ui::PageState::new();
+    let refresher = Refresher::new();
+    let body_for_repaint = body.clone();
+    let refresher_for_repaint = refresher.clone();
+    let alive_for_repaint = alive.clone();
+    let state_for_repaint = state.clone();
+    refresher.install(Rc::new(move || {
+        // The shell still needs the loader's new answer even if this page is
+        // already being torn down.
+        crate::ext_plugins_ui::notify_shell();
+        if !alive_for_repaint.get() {
+            return;
+        }
+        clear(&body_for_repaint);
+        crate::ext_plugins_ui::fill(&body_for_repaint, &refresher_for_repaint, &state_for_repaint);
+        body_for_repaint.show_all();
+    }));
+    crate::ext_plugins_ui::fill(&body, &refresher, &state);
+    crate::ext_plugins_ui::watch(body.clone(), refresher, alive, state);
+    page
+}
+
 /// Open the Settings window. The window owns the controller; closing it stops
 /// the sidecar so the experiment leaves no process behind.
 pub fn open() {
@@ -1479,9 +1513,11 @@ pub fn open() {
 
     let controller = Controller::new();
     let route_chips: RouteChips = Rc::new(RefCell::new(Vec::new()));
+    let alive = Rc::new(Cell::new(true));
     stack.add_named(&general_page(), "general");
     stack.add_named(&models_page(route_chips.clone()), "models");
     stack.add_named(&plugins_page(controller.clone()), "plugins");
+    stack.add_named(&external_plugins_page(alive.clone()), "external-plugins");
     stack.add_named(&presets_page(route_chips.clone()), "presets");
     stack.add_named(
         &simple_page("About", concat!("EvoBuddy ", env!("CARGO_PKG_VERSION"), " — WorkBuddy-style GTK client.")),
@@ -1495,6 +1531,7 @@ pub fn open() {
         ("general", "General", "Settings", "Overview"),
         ("models", "Models", "Models", "dsh providers and custom models"),
         ("plugins", "Built-in plugins", "Built-in plugins", "Runtime dsh host plugins"),
+        ("external-plugins", "Plugins", "Plugins", "External plugins in ~/.evobuddy/plugins"),
         ("presets", "Agent presets", "Agent presets", "ACP agents, experts and skills"),
         ("about", "About", "About", "Application information"),
     ];
@@ -1532,7 +1569,6 @@ pub fn open() {
         }
     });
 
-    let alive = Rc::new(Cell::new(true));
     {
         let alive = alive.clone();
         let controller = controller.clone();
@@ -1541,7 +1577,6 @@ pub fn open() {
             controller.stop();
         });
     }
-    let _ = alive;
     window.show_all();
     // Harness only: open a page by its sidebar label, so a screenshot can show
     // something other than the default page. The click has to happen after

@@ -1781,6 +1781,7 @@ pub fn finish(views: &Rc<Views>, store: &Store) {
         })
     };
     views.refresher.install(refresh);
+    crate::ext_plugins_ui::follow_shell(views.refresher.clone());
     let immediate: Rc<dyn Fn()> = {
         let weak = Rc::downgrade(views);
         let store = store.clone();
@@ -2105,7 +2106,8 @@ impl Views {
     /// Reconcile the surfaces with what the loader currently has: a plugin
     /// installed and rescanned while the host runs gains its row and pane, and a
     /// disabled or unloaded one loses them. Driven from `refresh`, so every
-    /// control on the 插件 page repaints through the same path a click does.
+    /// control on the Settings → Plugins page repaints through the same path a
+    /// click does.
     fn reconcile_plugins(self: &Rc<Self>) {
         let live: Vec<WorkbenchSpec> = eb_plugin_ext_loader::workbench_specs()
             .into_iter()
@@ -2361,8 +2363,7 @@ impl Views {
                 clear_children(&self.unbuilt_info);
                 let specialized = *name == "Experts · Skills · Connectors"
                     || *name == "Scheduled"
-                    || *name == "Library"
-                    || *name == "Plugins";
+                    || *name == "Library";
                 self.unbuilt_note.set_visible(!specialized);
                 self.unbuilt_title.set_visible(!specialized);
                 self.unbuilt_body.set_valign(if specialized {
@@ -2415,8 +2416,6 @@ impl Views {
                     );
                 } else if *name == "Library" {
                     fill_library(&self.unbuilt_info, &self.refresher, store);
-                } else if *name == "Plugins" {
-                    fill_plugins(&self.unbuilt_info, &self.refresher);
                 }
                 self.unbuilt_info.show_all();
                 shown = "unbuilt".to_string();
@@ -4264,209 +4263,6 @@ fn open_add_skill(store: &Store, refresher: &Refresher) {
         }
     });
     window.show_all();
-}
-
-// What the page last showed: the outcome of the last management action, and the
-// runtime phases it was drawn with. Both survive the repaint they trigger.
-thread_local! {
-    static PLUGIN_NOTICE: RefCell<String> = const { RefCell::new(String::new()) };
-    static PLUGIN_SIGNATURE: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-fn plugin_notice(message: String) {
-    PLUGIN_NOTICE.with(|notice| *notice.borrow_mut() = message);
-}
-
-/// One runtime phase, said out loud. The detail is the degrade or dead reason.
-fn plugin_phase(phase: &eb_plugin_ext_loader::Phase) -> (&'static str, String) {
-    use eb_plugin_ext_loader::Phase;
-    match phase {
-        Phase::Stopped => ("未运行", String::new()),
-        Phase::Starting => ("启动中", String::new()),
-        Phase::Ready => ("就绪", String::new()),
-        Phase::Degraded(reason) => ("降级", reason.clone()),
-        Phase::Dead(reason) => ("已退出", reason.clone()),
-    }
-}
-
-/// What the page would draw right now, as one comparable string.
-fn plugin_signature() -> String {
-    eb_plugin_ext_loader::list()
-        .into_iter()
-        .map(|entry| format!("{}:{}:{:?}", entry.id, entry.enabled, entry.phase))
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-/// A plugin's phase moves on its own — it starts when a workbench opens it and
-/// dies when it crashes — so the badge would otherwise be a photo of the last
-/// click. Tick while the page is on screen, and repaint only when the runtime
-/// actually differs from what was drawn.
-fn watch_plugins(container: gtk::Box, refresher: Refresher) {
-    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1000), move || {
-        if !container.is_visible() {
-            return;
-        }
-        let seen = plugin_signature();
-        if PLUGIN_SIGNATURE.with(|slot| slot.replace(seen.clone())) != seen {
-            refresher.request();
-        } else {
-            watch_plugins(container.clone(), refresher.clone());
-        }
-    });
-}
-
-/// The 插件 page (spec §2.7): what is installed, whether it is switched on, and
-/// what its process is doing. Each control calls the loader and repaints, so
-/// enabling, disabling, rescanning and unloading need no host restart.
-fn fill_plugins(container: &gtk::Box, refresher: &Refresher) {
-    let head = hbox(10);
-    head.pack_start(&text("插件", "eb-page-title"), false, false, 0);
-    let rescan = gtk::Button::with_label("重新扫描");
-    rescan.set_valign(gtk::Align::Center);
-    let for_rescan = refresher.clone();
-    rescan.connect_clicked(move |_| {
-        let message = match eb_plugin_ext_loader::rescan() {
-            Ok(changes) => format!("扫描：{}", changes.summary()),
-            Err(reason) => format!("扫描失败：{reason}"),
-        };
-        plugin_notice(message);
-        for_rescan.request();
-    });
-    head.pack_end(&rescan, false, false, 0);
-    container.pack_start(&head, false, false, 0);
-
-    for note in [
-        eb_plugin_ext_loader::state_error(),
-        {
-            let seen = PLUGIN_NOTICE.with(|notice| notice.borrow().clone());
-            (!seen.is_empty()).then_some(seen)
-        },
-    ]
-    .into_iter()
-    .flatten()
-    {
-        container.pack_start(&text(&note, "eb-plugin-note"), false, false, 0);
-    }
-
-    let entries = eb_plugin_ext_loader::list();
-    PLUGIN_SIGNATURE.with(|slot| slot.replace(plugin_signature()));
-    watch_plugins(container.clone(), refresher.clone());
-    if entries.is_empty() {
-        container.pack_start(
-            &text(
-                "没有发现外部插件。把插件目录放进 ~/.evobuddy/plugins，然后点“重新扫描”。",
-                "eb-skill-source",
-            ),
-            false,
-            false,
-            0,
-        );
-        return;
-    }
-
-    let header = hbox(12);
-    for (label, width) in [("插件", 260), ("状态", 90), ("能力", 220), ("开关", 60)] {
-        let label = text(label, "eb-skill-stats");
-        label.set_size_request(width, -1);
-        header.pack_start(&label, false, false, 0);
-    }
-    container.pack_start(&header, false, false, 0);
-    container.pack_start(
-        &gtk::Separator::new(gtk::Orientation::Horizontal),
-        false,
-        false,
-        0,
-    );
-
-    for entry in entries {
-        let row = hbox(12);
-        class(&row, "eb-plugin-row");
-        let left = vbox(2);
-        let name = if entry.nav_label.is_empty() {
-            entry.id.clone()
-        } else {
-            format!("{} · {}", entry.nav_label, entry.id)
-        };
-        left.pack_start(&ellipsized(&name, "eb-plugin-name"), false, false, 0);
-        left.pack_start(
-            &ellipsized(
-                &format!("v{} · {}", entry.version, entry.root.display()),
-                "eb-skill-source",
-            ),
-            false,
-            false,
-            0,
-        );
-        let name_box = vbox(0);
-        name_box.set_size_request(260, -1);
-        name_box.pack_start(&left, false, false, 0);
-        row.pack_start(&name_box, false, false, 0);
-
-        let (word, detail) = plugin_phase(&entry.phase);
-        let phase_box = vbox(0);
-        phase_box.set_size_request(90, -1);
-        let badge = text(word, "eb-plugin-phase");
-        if !detail.is_empty() {
-            class(&badge, "eb-plugin-phase-warn");
-            badge.set_tooltip_text(Some(&detail));
-        }
-        badge.set_valign(gtk::Align::Center);
-        phase_box.pack_start(&badge, false, false, 0);
-        row.pack_start(&phase_box, false, false, 0);
-
-        let caps = if entry.capabilities.is_empty() {
-            "未握手".to_string()
-        } else {
-            entry.capabilities.join(" / ")
-        };
-        let caps_box = vbox(0);
-        caps_box.set_size_request(220, -1);
-        let caps_label = ellipsized(&caps, "eb-skill-source");
-        caps_label.set_valign(gtk::Align::Center);
-        caps_box.pack_start(&caps_label, false, false, 0);
-        row.pack_start(&caps_box, false, false, 0);
-
-        let actions = hbox(6);
-        actions.set_size_request(170, -1);
-        let switch = gtk::Switch::new();
-        switch.set_active(entry.enabled);
-        switch.set_valign(gtk::Align::Center);
-        switch.set_tooltip_text(Some("禁用会立刻结束该插件的子进程"));
-        let id_for_switch = entry.id.clone();
-        let for_switch = refresher.clone();
-        switch.connect_state_set(move |_switch, want| {
-            let id = id_for_switch.clone();
-            let result = if want {
-                eb_plugin_ext_loader::enable(&id)
-            } else {
-                eb_plugin_ext_loader::disable(&id)
-            };
-            plugin_notice(match result {
-                Ok(()) => format!("'{id}' 已{}", if want { "启用" } else { "禁用" }),
-                Err(reason) => format!("操作失败：{reason}"),
-            });
-            for_switch.request();
-            gtk::glib::Propagation::Proceed
-        });
-        actions.pack_start(&switch, false, false, 0);
-
-        let id_for_unload = entry.id.clone();
-        let for_unload = refresher.clone();
-        let unload = gtk::Button::with_label("卸载");
-        unload.connect_clicked(move |_| {
-            let id = id_for_unload.clone();
-            plugin_notice(match eb_plugin_ext_loader::unload(&id) {
-                Ok(()) => format!("'{id}' 已卸载；磁盘上的目录仍在，重新扫描会再登记"),
-                Err(reason) => format!("卸载失败：{reason}"),
-            });
-            for_unload.request();
-        });
-        actions.pack_start(&unload, false, false, 0);
-        row.pack_start(&actions, false, false, 0);
-
-        container.pack_start(&row, false, false, 0);
-    }
 }
 
 /// Open a task from a page that only holds the store (Library, search):
