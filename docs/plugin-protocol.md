@@ -49,7 +49,7 @@
   `plugin.json`），也可以是若干插件根的容器目录。
 * `EVOBUDDY_PLUGIN_DIRS`（`std::env::split_paths` 语义）**仅 debug 构建启用**：
   release 下环境变量可控的插件目录会成为提权面，因此完全不读取。
-* 启动挂载时扫描一次；此后由侧边栏「插件」页的**重新扫描**再扫（§2.7）。禁用状态持久
+* 启动挂载时扫描一次；此后由 Settings → Plugins 页的**重新扫描**再扫（§2.7）。禁用状态持久
   在 `~/.evobuddy/plugin-state.json`，插件目录本身不受启停影响。
 
 ---
@@ -184,7 +184,7 @@ Windows 用 Job Object，宿主退出时整组回收。
 
 ### 2.7 插件管理：启用/禁用、热重扫、运行中卸载
 
-宿主侧入口是侧边栏「插件」页（`eb-plugin-nav` 的一行，路由名 `Plugins`），每一行显示
+宿主侧入口是 Settings 窗口的 **Plugins** 页（账户菜单 → Settings，左侧导航 `Plugins`；不再是侧边栏导航行），每一行显示
 `nav_label · id`、版本、插件根、相位徽标与协商到的能力集，并给出开关与「卸载」。
 
 | 规则 | 行为 |
@@ -228,9 +228,9 @@ EB_PLUGIN_MOUNT=<插件目录> EB_PLUGIN_SHOTS=<截图目录> cargo run
 EB_PLUGIN_TARGET=<临时根> EVOBUDDY_PLUGIN_DIRS=<临时根> EB_PLUGIN_MOUNT=<插件目录> cargo run
 ```
 
-它依次打开「插件」页、拉起后端、关掉开关、重新扫描、打开开关、再拉起、卸载、再扫描，
-最后**点开插件自己的工作台行**（`9-workbench`）——前八步都在「插件」管理页里，那一页画在
-`unbuilt` 占位面板中，它的 `route=` 证明不了页面宿主；只有第九步能看到 stack 子页是否变成
+它依次打开 Settings → Plugins、拉起后端、关掉开关、重新扫描、打开开关、再拉起、卸载、再扫描，
+最后**点开插件自己的工作台行**（`9-workbench`）——前八步都在 Settings 的 Plugins 管理页里，
+不再是主窗口的 stack 路由（`route=` 恒为 `welcome`），它的 `route=` 证明不了页面宿主；只有第九步能看到 stack 子页是否变成
 `workbench:<id>`。每一步打印 loader 的登记、侧边栏行的可见性、页面上的提示，以及 **`ps` 看到的宿主子
 进程**，并把窗口拍进 `<截图目录>/<步骤>.png`。子进程是否回收以 `ps` 为准，而不是以
 loader 自己的记账为准。第九步额外打印 `host_expected=`（Linux 上是否本该有 XEmbed 宿主）与

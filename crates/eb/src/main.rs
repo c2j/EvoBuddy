@@ -43,6 +43,7 @@ mod conversation;
 mod custom_model;
 mod detail;
 mod dsh_agent;
+mod ext_plugins_ui;
 mod host;
 mod icons;
 mod lingma_bridge;
