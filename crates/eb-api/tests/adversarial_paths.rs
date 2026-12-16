@@ -54,6 +54,24 @@ fn register(app: &mut App, task: usize, root: &Path, name: &str, action: FileAct
     );
 }
 
+/// Canonicalize a path for registry calls that take absolute paths.
+fn files_canonicalized(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Register an absolute, outside-workspace path by reporting it against
+/// its own directory as root.
+fn register_outside(app: &mut App, task: usize, canonical: &Path, action: FileAction) {
+    let name = canonical.file_name().unwrap().to_string_lossy().to_string();
+    register(
+        app,
+        task,
+        canonical.parent().unwrap(),
+        &name,
+        action,
+    );
+}
+
 fn snapshot_text(app: &App, task: usize) -> String {
     String::from_utf8(
         app.reading(task)
@@ -106,20 +124,25 @@ fn symlink_retarget_reload_never_shows_outside_content() {
     assert!(!shown.contains("OUTSIDE SECRET"));
 }
 
-/// Review bypass (b): an authorized outside file is swapped for new
-/// content; the grant must not carry to the new object.
+/// Review bypass (b): an authorized OUTSIDE-workspace file is swapped
+/// for new content; the grant must not carry to the new object. (Inode
+/// reuse on Linux can keep the object id, so the swap detection leans on
+/// the stamp recorded with the grant.)
 #[test]
 fn swapped_external_file_requires_fresh_grant() {
     let temp = TempDir::new("swap");
-    let file = temp.path().join("ext.txt");
+    // The workspace is an empty sibling dir; the file is outside it.
+    let outside = TempDir::new("swap-out");
+    let file = outside.path().join("ext.txt");
     fs::write(&file, "GRANTED ORIGINAL").unwrap();
 
     let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
-    register(&mut app, task, temp.path(), "ext.txt", FileAction::Write);
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
     // Outside the workspace: needs an explicit grant.
-    app.grant_artifact_file(task, &file);
+    app.grant_artifact_file(task, &canonical);
     let status = app
-        .open_reading(task, &file, ReadIntent::Explicit, &FsBackend)
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
         .unwrap();
     assert_eq!(status, ReadStatus::Ready);
     assert_eq!(snapshot_text(&app, task), "GRANTED ORIGINAL");
