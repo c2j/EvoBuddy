@@ -30,34 +30,35 @@ fn session_timestamp(session_id: &str) -> Option<u64> {
     Some(if raw > 1_000_000_000_000 { raw / 1_000 } else { raw })
 }
 
+/// One task's persisted shape. The field list is a whitelist: runtime-only
+/// state — the file registry and the reading snapshot — is never written,
+/// so a restart keeps no bytes on disk (issue #54).
+fn task_json(task: &Task) -> serde_json::Value {
+    serde_json::json!({
+        "title": task.title,
+        "session_id": task.session_id,
+        "workspace_id": task.workspace_id,
+        "agent_route": task.agent_route,
+        "last_route": task.last_route,
+        "expert": task.expert,
+        "skills": task.skills,
+        "context_seeded": task.context_seeded,
+        "updated_at": task.updated_at,
+        "pinned": task.pinned,
+        "archived": task.archived,
+        "failure_unseen": task.failure_unseen,
+        "unread": task.unread,
+        "origin": task.origin,
+        "plan_item_id": task.plan_item_id,
+        "dispatch_queued": task.dispatch_queued,
+        "cross_workspace": task.cross_workspace,
+        "turns": serde_json::to_value(&task.turns).unwrap_or_default(),
+    })
+}
+
 pub fn save(store: &Store) {
     let app = store.borrow();
-    let tasks: Vec<_> = app
-        .tasks
-        .iter()
-        .map(|task| {
-            serde_json::json!({
-                "title": task.title,
-                "session_id": task.session_id,
-                "workspace_id": task.workspace_id,
-                "agent_route": task.agent_route,
-                "last_route": task.last_route,
-                "expert": task.expert,
-                "skills": task.skills,
-                "context_seeded": task.context_seeded,
-                "updated_at": task.updated_at,
-                "pinned": task.pinned,
-                "archived": task.archived,
-                "failure_unseen": task.failure_unseen,
-                "unread": task.unread,
-                "origin": task.origin,
-                "plan_item_id": task.plan_item_id,
-                "dispatch_queued": task.dispatch_queued,
-                "cross_workspace": task.cross_workspace,
-                "turns": serde_json::to_value(&task.turns).unwrap_or_default(),
-            })
-        })
-        .collect();
+    let tasks: Vec<_> = app.tasks.iter().map(task_json).collect();
     let workspaces = serde_json::to_value(&app.workspaces).unwrap_or_default();
     drop(app);
 
@@ -171,6 +172,8 @@ pub fn load() -> Loaded {
             turns,
             artifact: None,
             artifacts: Vec::new(),
+            files: eb_api::files::FileRegistry::default(),
+            reading: None,
             session_id,
             workspace_id,
             agent_route: value["agent_route"].as_str().map(str::to_string),
@@ -269,5 +272,42 @@ mod tests {
                     crate::model::Block::Thought { text, collapsed: true } if text == "because"
                 )
         ));
+    }
+
+    /// The persisted shape whitelists fields: a task carrying a file
+    /// registry and a reading snapshot still serializes neither — a restart
+    /// keeps no artifact bytes (issue #54, 「重启不保留」).
+    #[test]
+    fn persisted_tasks_carry_no_registry_or_snapshot() {
+        let mut app = crate::model::App::new();
+        let task = app.begin_task("read it").unwrap();
+        app.tasks[task].reading = Some(eb_api::reading::Reading {
+            path: "/tmp/secret.txt".into(),
+            label: "secret.txt".into(),
+            status: eb_api::reading::ReadStatus::Ready,
+            detail: None,
+            snapshot: Some(eb_api::reading::Snapshot {
+                bytes: b"secret bytes".to_vec(),
+                truncated: false,
+                version: 42,
+                intent: eb_api::reading::ReadIntent::Explicit,
+                object: None,
+                file_size: 12,
+                image: None,
+            }),
+            pending_update: true,
+            object_replaced: false,
+            pinned: true,
+            last_viewed: 7,
+            aux_bytes: 0,
+        });
+        let value = task_json(&app.tasks[task]);
+        let object = value.as_object().unwrap();
+        for key in ["files", "reading", "snapshot", "registry"] {
+            assert!(object.get(key).is_none(), "persisted task leaked {key}");
+        }
+        assert!(!serde_json::to_string(&value)
+            .unwrap()
+            .contains("secret bytes"));
     }
 }

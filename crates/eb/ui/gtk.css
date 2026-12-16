@@ -1232,6 +1232,105 @@ textview.eb-code text {
   font-size: 14px;
 }
 
+/* ---- files page (artifact V1 registry list + reading) ------------------- */
+
+.eb-files-scroll {
+  background-color: @bg_card;
+}
+
+.eb-file-row {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  border-radius: 8px;
+  padding: 8px 16px;
+  min-height: 36px;
+}
+
+.eb-file-row:hover {
+  background-color: @bg_hover_light;
+}
+
+.eb-file-row.eb-file-row-current {
+  background-color: @bg_hover_light;
+}
+
+.eb-file-row-label {
+  color: @eb_text_primary;
+  font-size: 14px;
+}
+
+.eb-file-badges {
+  color: @color_text_subtle;
+  font-size: 12px;
+}
+
+.eb-files-empty {
+  color: @eb_text_secondary;
+  font-size: 13px;
+  padding: 16px;
+}
+
+.eb-files-status {
+  color: @eb_text_secondary;
+  font-size: 12px;
+}
+
+.eb-files-note {
+  color: @eb_text_secondary;
+  font-size: 13px;
+}
+
+button.eb-files-pin {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  border-radius: 8px;
+  padding: 0 8px;
+  min-height: 28px;
+  color: @eb_text_secondary;
+  font-size: 13px;
+}
+
+button.eb-files-pin:hover {
+  background-color: @bg_hover_light;
+}
+
+button.eb-files-grant {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  border-radius: 8px;
+  padding: 0 8px;
+  min-height: 28px;
+  color: @eb_text_primary;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+button.eb-files-grant:hover {
+  background-color: @bg_hover_light;
+}
+
+button.eb-files-md {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  border-radius: 8px;
+  padding: 0 8px;
+  min-height: 28px;
+  color: @eb_text_secondary;
+  font-size: 13px;
+}
+
+button.eb-files-md:hover {
+  background-color: @bg_hover_light;
+}
+
+.eb-markdown-file {
+  padding: 8px 12px;
+}
+
 /* --------------------------------------------------------- unbuilt ------- */
 
 .eb-unbuilt-title {

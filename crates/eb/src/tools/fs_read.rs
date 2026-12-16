@@ -62,6 +62,14 @@ files; the result reports the total line count."
                         offset + selected.len()
                     )
                 };
+                // The artifact registry learns the file from this report;
+                // the path stays the raw spelling the model used.
+                let _ = ctx.sink.send(eb_api::AgentEvent::FileReport {
+                    touches: vec![eb_api::files::FileTouch {
+                        path: raw.to_string(),
+                        action: eb_api::files::FileAction::Read,
+                    }],
+                });
                 report_file(
                     ctx,
                     "Ran",

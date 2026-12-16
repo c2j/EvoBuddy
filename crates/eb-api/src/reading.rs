@@ -1,0 +1,1885 @@
+//! Artifact V1 step 2: per-task reading snapshots, versions and quoting.
+//!
+//! A [`Reading`] is the right panel's current file for one task: the bytes
+//! actually read, the version those bytes hash to, the truncation state and
+//! the authorization/state flags around them. It is a snapshot of what was
+//! read — never a live view of the file — so a quote taken from it cannot
+//! silently pick up bytes the user never saw.
+//!
+//! Discovery and identity stay in [`crate::files`]; this module only reads
+//! what the registry already knows and keeps the panel honest about it:
+//!
+//! - **caps follow the request** — [`ReadIntent::AgentPreview`] reads at
+//!   most [`AGENT_PREVIEW_CAP`] (512 KiB) for agent-write-triggered probes;
+//!   [`ReadIntent::Explicit`] reads at [`USER_READ_CAP`] (5 MiB) for `Read`
+//!   row clicks, list opens and 「查看新版」. Merging sources never re-reads.
+//! - **no focus stealing** — agent writes only set `pending_update` (and
+//!   probe at the agent cap to confirm the displayed version still matches);
+//!   the snapshot is replaced only by an explicit user open or reload.
+//! - **one snapshot per task** — pinned state and the current snapshot live
+//!   on [`crate::model::Task`], survive task switches and panel collapse,
+//!   and are never persisted.
+//! - **global budget** — [`SnapshotBudget`] caps snapshot count and bytes
+//!   across all tasks. Eviction drops the least-recently-viewed snapshot of
+//!   a *non-current* task first; the open task's reading is never evicted,
+//!   and a load that still does not fit degrades to a status instead of
+//!   silently dropping what the user is reading.
+
+use std::path::{Path, PathBuf};
+
+use crate::files::{self, Access, FileAction, FileTouch, ObjectId, ObjectState};
+use crate::media::{self, ImageMeta};
+use crate::model::{App, Route};
+
+/// Cap for reads an agent write event triggers: a probe to learn whether the
+/// displayed version still matches, never a user-facing open.
+pub const AGENT_PREVIEW_CAP: usize = 512 * 1024;
+/// Cap for explicit user reads: `Read` row clicks, list opens, 「查看新版」.
+/// Images are held to the same encoded-byte cap; their *decoded* size is
+/// checked separately against [`IMAGE_DECODED_HARD_CAP`] and the snapshot
+/// budget.
+pub const USER_READ_CAP: usize = 5 * 1024 * 1024;
+/// Hard stop on decoded image size (RGBA bytes). A tiny encoded PNG can
+/// still expand without bound, so the header dimensions are checked before
+/// the snapshot is even budgeted. The global budget's `max_bytes` is the
+/// real limit in practice; this only guards a raised budget.
+pub const IMAGE_DECODED_HARD_CAP: u64 = 256 * 1024 * 1024;
+
+/// Global snapshot budget defaults. Eight 5 MiB snapshots would be 40 MiB;
+/// the byte cap bites first at 24 MiB. TODO(V1): revisit with image decode
+/// budgets when V3 lands — decoded images count toward `max_bytes` too.
+pub const DEFAULT_MAX_SNAPSHOTS: usize = 8;
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
+
+/// What asked for the read. The cap follows the request, not the entry, so
+/// the same file previews smaller for the agent and fuller for the user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadIntent {
+    /// Agent-write-triggered probe: [`AGENT_PREVIEW_CAP`].
+    AgentPreview,
+    /// User asked (`Read` row, list open, 「查看新版」): [`USER_READ_CAP`].
+    Explicit,
+}
+
+impl ReadIntent {
+    pub fn cap(self) -> usize {
+        match self {
+            ReadIntent::AgentPreview => AGENT_PREVIEW_CAP,
+            ReadIntent::Explicit => USER_READ_CAP,
+        }
+    }
+}
+
+/// The display state of a reading. Every variant has a label — the panel
+/// never shows a blank for a file it cannot display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadStatus {
+    /// Snapshot holds the complete file (within the request's cap).
+    Ready,
+    /// Snapshot holds only the first `cap` bytes; the tail is unverified.
+    Truncated,
+    /// The path does not resolve right now. A kept snapshot still shows —
+    /// it is the last bytes actually read, labelled as such.
+    Missing,
+    /// Outside the workspace with no live per-object grant.
+    Unauthorized,
+    /// IO error or non-UTF-8 text (`detail` carries the reason).
+    Unreadable,
+    /// The snapshot budget could not fit this read; nothing was loaded.
+    OverBudget,
+    /// Bytes were evicted to make room elsewhere. Path, pin and version
+    /// hints survive; the panel offers a reload instead of silently
+    /// showing a newer version.
+    Released,
+}
+
+impl ReadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadStatus::Ready => "Ready",
+            ReadStatus::Truncated => "Truncated",
+            ReadStatus::Missing => "Missing",
+            ReadStatus::Unauthorized => "Not authorized",
+            ReadStatus::Unreadable => "Unreadable",
+            ReadStatus::OverBudget => "Over snapshot budget",
+            ReadStatus::Released => "Snapshot released",
+        }
+    }
+}
+
+/// Bytes actually read, plus what proves which version they are. `version`
+/// hashes the displayed bytes — path, inode and mtime alone never stand in
+/// for content (issue #54: 「所见即所引」).
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// Bytes that were read, already cut to the request's cap: UTF-8 text,
+    /// or the encoded PNG/JPEG when [`Self::image`] is set.
+    pub bytes: Vec<u8>,
+    /// The file was longer than the cap; only the displayed part is known.
+    pub truncated: bool,
+    /// Content version: FNV-1a over `bytes` mixed with `truncated`.
+    pub version: u64,
+    /// Which request produced this snapshot.
+    pub intent: ReadIntent,
+    /// Filesystem object observed at read time, for replacement checks.
+    pub object: Option<ObjectId>,
+    /// File size observed at read time, for "showing X of Y" notices.
+    pub file_size: u64,
+    /// Set for PNG/JPEG snapshots. `bytes` then holds the *encoded* image;
+    /// the budget charges [`ImageMeta::decoded_bytes`] instead of
+    /// `bytes.len()`.
+    pub image: Option<ImageMeta>,
+}
+
+impl Snapshot {
+    /// Display text for text snapshots; `None` for image snapshots, whose
+    /// bytes are not UTF-8 and have no selectable text.
+    pub fn text(&self) -> Option<&str> {
+        if self.image.is_some() {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes).ok()
+    }
+
+    /// What this snapshot costs the budget: decoded RGBA bytes for images
+    /// (the cache the user actually holds), encoded bytes for text.
+    pub fn charge(&self) -> usize {
+        match self.image {
+            Some(image) => usize::try_from(image.decoded_bytes()).unwrap_or(usize::MAX),
+            None => self.bytes.len(),
+        }
+    }
+
+    pub fn status(&self) -> ReadStatus {
+        if self.truncated {
+            ReadStatus::Truncated
+        } else {
+            ReadStatus::Ready
+        }
+    }
+}
+
+/// The task's current file reading: pinned path, latest snapshot, and the
+/// hints that say the disk moved on without touching what is displayed.
+#[derive(Clone, Debug)]
+pub struct Reading {
+    /// Canonical target path — the same identity the registry merges by.
+    pub path: PathBuf,
+    /// Display label (workspace-relative when inside, full path outside).
+    pub label: String,
+    /// What the panel shows right now.
+    pub status: ReadStatus,
+    /// Human-readable reason for `status` when it is not self-evident.
+    pub detail: Option<String>,
+    /// The displayed snapshot. `None` for Released/OverBudget/Unauthorized
+    /// reads, or kept alongside `Missing`/`Unreadable` as last-known bytes.
+    pub snapshot: Option<Snapshot>,
+    /// A write/delete was reported for this path since the snapshot was
+    /// taken — 「查看新版」offers the newer version.
+    pub pending_update: bool,
+    /// The filesystem object behind `path` is not the snapshot's object:
+    /// deleted-and-recreated or a retargeted link. Grants never carried.
+    pub object_replaced: bool,
+    /// The user fixed this file; nothing moves it but an explicit action.
+    pub pinned: bool,
+    /// Logical clock of the last user-visible interaction, for LRU eviction.
+    pub last_viewed: u64,
+    /// Decoded bytes the UI reported for this reading's rendered view —
+    /// markdown-embedded images live outside the snapshot but are still a
+    /// decoded-image cache, so they count toward the same budget. Reset
+    /// whenever a new snapshot lands; the UI re-reports after rendering.
+    pub aux_bytes: usize,
+}
+
+impl Reading {
+    /// Snapshot text for display, `None` when there is nothing to show
+    /// (released, image, or non-text payload).
+    pub fn text(&self) -> Option<&str> {
+        self.snapshot.as_ref().and_then(Snapshot::text)
+    }
+
+    /// Whether selection quoting is possible: needs displayed *text*
+    /// bytes — image snapshots have none.
+    pub fn quotable(&self) -> bool {
+        self.text().is_some()
+    }
+}
+
+/// Global budget for snapshots across every task. Counted in snapshots
+/// that hold bytes; status-only readings cost nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotBudget {
+    pub max_snapshots: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for SnapshotBudget {
+    fn default() -> Self {
+        SnapshotBudget {
+            max_snapshots: DEFAULT_MAX_SNAPSHOTS,
+            max_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+        }
+    }
+}
+
+/// Where snapshot bytes come from. The filesystem implementation is the
+/// default; tests inject a stub to prove quoting never touches disk.
+pub trait ReadBackend {
+    fn read_capped(&self, path: &Path, cap: usize) -> Result<RawRead, ReadFailure>;
+}
+
+/// What a backend returns for one capped read. `bytes` are raw — UTF-8
+/// validity and image classification happen in [`App::load_reading`], so
+/// binary files reach the image path instead of dying at the backend.
+#[derive(Clone, Debug)]
+pub struct RawRead {
+    /// Bytes kept, at most `cap` (a text snapshot later trims a split
+    /// trailing char; an image needs the cap intact to stay decodable).
+    pub bytes: Vec<u8>,
+    /// The file was longer than `cap`.
+    pub truncated: bool,
+    /// File size at read time.
+    pub size: u64,
+    /// Filesystem object at read time.
+    pub object: Option<ObjectId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// Path does not resolve to a file.
+    Missing,
+    /// Bytes are not UTF-8 and not a PNG/JPEG — a backend that can tell
+    /// early may still report this; [`FsBackend`] leaves the call to the
+    /// load path, which classifies raw bytes itself.
+    NotUtf8,
+    /// Any other IO failure; the string is the reason.
+    Io(String),
+}
+
+/// The production backend: the same capped read `preview_session::
+/// read_preview` performs, minus its UTF-8 gate — binary files are images
+/// now, and non-UTF-8 text is rejected by the caller with a reason.
+pub struct FsBackend;
+
+impl ReadBackend for FsBackend {
+    fn read_capped(&self, path: &Path, cap: usize) -> Result<RawRead, ReadFailure> {
+        let meta = std::fs::metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ReadFailure::Missing
+            } else {
+                ReadFailure::Io(error.to_string())
+            }
+        })?;
+        if meta.is_dir() {
+            return Err(ReadFailure::Io("is a directory".into()));
+        }
+        let file = std::fs::File::open(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ReadFailure::Missing
+            } else {
+                ReadFailure::Io(error.to_string())
+            }
+        })?;
+        let mut buf = Vec::new();
+        use std::io::Read;
+        file.take(cap as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|error| ReadFailure::Io(error.to_string()))?;
+        let truncated = buf.len() > cap;
+        if truncated {
+            buf.truncate(cap);
+        }
+        Ok(RawRead {
+            bytes: buf,
+            truncated,
+            size: meta.len(),
+            object: files::object_id(path),
+        })
+    }
+}
+
+/// FNV-1a over the displayed bytes plus the truncation flag. Deliberately
+/// not a cryptographic hash: it identifies "the bytes on screen", nothing
+/// more.
+fn content_version(bytes: &[u8], truncated: bool) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= u64::from(truncated);
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash
+}
+
+fn snapshot_of(raw: RawRead, intent: ReadIntent) -> Snapshot {
+    let version = content_version(&raw.bytes, raw.truncated);
+    Snapshot {
+        bytes: raw.bytes,
+        truncated: raw.truncated,
+        version,
+        intent,
+        object: raw.object,
+        file_size: raw.size,
+        image: None,
+    }
+}
+
+/// UTF-8 bytes for a text snapshot. A read cut mid-character at the cap
+/// trims the partial char; genuinely invalid bytes — including a file that
+/// simply ends mid-sequence — are not text.
+fn utf8_text_bytes(bytes: &[u8], truncated: bool) -> Option<Vec<u8>> {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Some(bytes.to_vec()),
+        Err(error) if error.error_len().is_none() && truncated => {
+            Some(bytes[..error.valid_up_to()].to_vec())
+        }
+        Err(_) => None,
+    }
+}
+
+/// The bytes a snapshot of this raw read would hash: UTF-8 text trimmed to
+/// a char boundary, encoded image bytes kept whole. `None` when the read
+/// yields nothing displayable — mirrors [`payload_of`] without the status.
+fn version_bytes(raw: &RawRead) -> Option<Vec<u8>> {
+    if media::image_format(&raw.bytes).is_some() {
+        // An image snapshot only exists for a complete read; a truncated
+        // probe can never match it.
+        (!raw.truncated).then(|| raw.bytes.clone())
+    } else {
+        utf8_text_bytes(&raw.bytes, raw.truncated)
+    }
+}
+
+/// What a successful capped read becomes: a snapshot plus the status and
+/// reason to show. `None` snapshot means "read happened, nothing displayable"
+/// — the caller keeps last-known bytes on a same-path reload.
+fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus, Option<String>) {
+    if media::image_format(&raw.bytes).is_some() {
+        return image_payload(raw, intent);
+    }
+    match utf8_text_bytes(&raw.bytes, raw.truncated) {
+        Some(bytes) => {
+            let snapshot = snapshot_of(
+                RawRead {
+                    bytes,
+                    ..raw
+                },
+                intent,
+            );
+            let status = snapshot.status();
+            (Some(snapshot), status, None)
+        }
+        None => (
+            None,
+            ReadStatus::Unreadable,
+            Some("file is not UTF-8 text".to_string()),
+        ),
+    }
+}
+
+/// PNG/JPEG path. The encoded bytes are already capped by the request; a
+/// truncated image cannot be trusted to decode, and the decoded size is
+/// checked against [`IMAGE_DECODED_HARD_CAP`] before the budget ever sees
+/// it — a small file must not expand into an unbounded decode.
+fn image_payload(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus, Option<String>) {
+    if raw.truncated {
+        return (
+            None,
+            ReadStatus::Truncated,
+            Some("image is larger than the read cap; only the first part was read".into()),
+        );
+    }
+    let Some(meta) = media::image_meta(&raw.bytes) else {
+        return (
+            None,
+            ReadStatus::Unreadable,
+            Some("not a readable PNG or JPEG image".into()),
+        );
+    };
+    if meta.decoded_bytes() > IMAGE_DECODED_HARD_CAP {
+        return (
+            None,
+            ReadStatus::Unreadable,
+            Some(format!(
+                "image is {}x{} — too large to decode within the image limit",
+                meta.width, meta.height
+            )),
+        );
+    }
+    let mut snapshot = snapshot_of(raw, intent);
+    snapshot.image = Some(meta);
+    (Some(snapshot), ReadStatus::Ready, None)
+}
+
+/// Pure resolution half of [`App::markdown_image`]: `markdown` is the
+/// path of the file being rendered, `root` the task workspace root.
+/// Returns the canonical target only when it stays inside `root`.
+pub fn markdown_image_target(
+    root: &Path,
+    markdown: &Path,
+    src: &str,
+) -> Result<PathBuf, String> {
+    let raw = src.trim();
+    // `![a](<my img.png>)` may bracket spaces; unbracketed src ends at the
+    // first whitespace (an optional "title" may follow it).
+    let inner = if let Some(bracketed) = raw
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+    {
+        bracketed.trim().to_string()
+    } else {
+        raw.split_whitespace()
+            .next()
+            .unwrap_or(raw)
+            .to_string()
+    };
+    if inner.is_empty() {
+        return Err("empty image source".into());
+    }
+    if inner.starts_with('#') {
+        return Err("fragment links are not images".into());
+    }
+    let lower = inner.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("//") {
+        return Err("remote images are not loaded".into());
+    }
+    if ["data:", "javascript:", "vbscript:", "file:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return Err("only relative image paths inside the workspace are loaded".into());
+    }
+    let decoded = percent_decode(&inner);
+    // Absolute before *and* after decoding: `%2Fws%2Fimg.png` is still an
+    // absolute path, just spelled indirectly.
+    if Path::new(&inner).is_absolute() || Path::new(&decoded).is_absolute() {
+        return Err("absolute image paths are not loaded".into());
+    }
+    let canon_root = files::canonical_root(root);
+    let md = files::canonicalize_lenient(markdown);
+    if !md.starts_with(&canon_root) {
+        return Err(
+            "the markdown file is outside the workspace; its images are not authorized".into(),
+        );
+    }
+    let base = md.parent().ok_or("markdown path has no parent")?;
+    // Normalize *before* canonicalizing so `..` collapses lexically —
+    // otherwise a not-yet-existing path could smuggle an escape past the
+    // containment check.
+    let joined = files::normalize(&base.join(decoded));
+    let target = files::canonicalize_lenient(&joined);
+    if !target.starts_with(&canon_root) {
+        return Err("image path escapes the workspace".into());
+    }
+    // A dangling symlink keeps the link path here (lenient canonicalize
+    // re-appends the missing leaf). The link still *names* a target
+    // outside the workspace that may appear later, so it cannot be judged
+    // by its actual target — refuse it; a resolvable link is already
+    // judged by its real target above.
+    if target.is_symlink() {
+        return Err(
+            "symlink target cannot be resolved; it may point outside the workspace".into(),
+        );
+    }
+    Ok(target)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` escapes in a URL-ish image source. Invalid escapes pass
+/// through literally; the result is interpreted as a path either way.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 3 <= bytes.len() {
+            if let (Some(high), Some(low)) = (
+                hex_val(bytes[index + 1]),
+                hex_val(bytes[index + 2]),
+            ) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A selection range in *source* coordinates: 0-based lines, columns in
+/// chars within the line. The UI maps its guttered view back to these; the
+/// model slices the snapshot, so the quote can only contain bytes the user
+/// actually saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuoteRange {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+/// What quoting produced: the text to insert plus the identity of the
+/// snapshot it came from.
+#[derive(Clone, Debug)]
+pub struct Quote {
+    /// Ready to insert into the composer — file name, line span, version
+    /// and the `> `-quoted selection. Never auto-sent.
+    pub insert: String,
+    pub label: String,
+    pub version: u64,
+    /// 1-based, inclusive.
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+/// Byte offset of the start of every line (the `\n` belongs to the
+/// previous line's span).
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+/// Map (line, col-in-chars) to a byte offset, clamped to the line's end.
+fn offset_at(text: &str, starts: &[usize], line: usize, col_chars: usize) -> Option<usize> {
+    let start = *starts.get(line)?;
+    let rest = &text[start..];
+    let line_end = rest.find('\n').map(|i| start + i).unwrap_or(text.len());
+    let mut offset = start;
+    for (seen, ch) in rest[..line_end - start].chars().enumerate() {
+        if seen == col_chars {
+            break;
+        }
+        offset += ch.len_utf8();
+    }
+    Some(offset.min(line_end))
+}
+
+/// One registry entry as the panel lists it.
+#[derive(Clone, Debug)]
+pub struct FileRow {
+    pub path: PathBuf,
+    pub label: String,
+    pub access: Access,
+    pub state: ObjectState,
+    pub sources: files::FileSources,
+}
+
+impl App {
+    /// The task's registry entries as panel rows, in report order.
+    pub fn artifact_file_rows(&self, task: usize) -> Vec<FileRow> {
+        let Some(task) = self.tasks.get(task) else {
+            return Vec::new();
+        };
+        let root = task.files.root();
+        task.files
+            .entries()
+            .iter()
+            .map(|entry| FileRow {
+                path: entry.path.clone(),
+                label: root
+                    .map(|root| entry.label(root))
+                    .unwrap_or_else(|| entry.path.display().to_string()),
+                access: root
+                    .map(|root| entry.access(root))
+                    .unwrap_or(Access::External),
+                state: entry.state,
+                sources: entry.sources,
+            })
+            .collect()
+    }
+
+    /// The task's current reading, if any.
+    pub fn reading(&self, task: usize) -> Option<&Reading> {
+        self.tasks.get(task)?.reading.as_ref()
+    }
+
+    /// The route's task index — the "current" task whose snapshot the
+    /// budget protects from eviction.
+    fn current_task(&self) -> Option<usize> {
+        match self.route {
+            Route::Task(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// (snapshot count, charged bytes) across all tasks. Images charge
+    /// their decoded size; markdown-embedded image caches the UI reported
+    /// via [`Self::set_reading_aux`] count too.
+    fn budget_used(&self) -> (usize, usize) {
+        let mut count = 0;
+        let mut bytes = 0usize;
+        for task in &self.tasks {
+            if let Some(reading) = &task.reading {
+                if let Some(snapshot) = &reading.snapshot {
+                    count += 1;
+                    bytes = bytes.saturating_add(snapshot.charge());
+                }
+                bytes = bytes.saturating_add(reading.aux_bytes);
+            }
+        }
+        (count, bytes)
+    }
+
+    /// Drop the least-recently-viewed snapshot belonging to a task other
+    /// than `protected`, until `needed_bytes`/`needed_count` fit or nothing
+    /// evictable remains. Returns whether the budget now fits.
+    fn make_room(
+        &mut self,
+        protected: Option<usize>,
+        needed_bytes: usize,
+        needed_count: usize,
+    ) -> bool {
+        let budget = self.read_budget;
+        loop {
+            let (count, bytes) = self.budget_used();
+            if count + needed_count <= budget.max_snapshots
+                && bytes + needed_bytes <= budget.max_bytes
+            {
+                return true;
+            }
+            // Oldest-viewed evictable reading: any task but the protected
+            // (current) one, holding bytes, and not pinned — a pin is the
+            // user's explicit "keep this", so it outranks LRU.
+            let victim = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != protected)
+                .filter_map(|(index, task)| {
+                    let reading = task.reading.as_ref()?;
+                    if reading.pinned {
+                        return None;
+                    }
+                    reading.snapshot.as_ref()?;
+                    Some((index, reading.last_viewed))
+                })
+                .min_by_key(|(_, viewed)| *viewed)
+                .map(|(index, _)| index);
+            let Some(victim) = victim else {
+                return false;
+            };
+            if let Some(reading) = self.tasks[victim].reading.as_mut() {
+                reading.snapshot = None;
+                reading.aux_bytes = 0;
+                reading.status = ReadStatus::Released;
+                reading.detail = Some(
+                    "snapshot released to stay within the memory budget; reopen to reload".into(),
+                );
+            }
+        }
+    }
+
+    fn touch(&mut self) {
+        self.read_clock += 1;
+    }
+
+    /// Open `reported` as the task's current reading. `reported` resolves
+    /// like every registry path (relative to the task workspace). Explicit
+    /// opens are the only way the displayed snapshot changes besides
+    /// 「查看新版」 — agent writes never reach this method.
+    pub fn open_reading(
+        &mut self,
+        task_index: usize,
+        reported: &Path,
+        intent: ReadIntent,
+        backend: &dyn ReadBackend,
+    ) -> Option<ReadStatus> {
+        let task = self.tasks.get(task_index)?;
+        let root = crate::model::task_file_root(&self.workspaces, task);
+        let canon = files::resolve_reported(&root, &reported.to_string_lossy())?;
+        self.load_reading(task_index, canon, intent, backend, true)
+    }
+
+    /// 「查看新版」: re-read the current reading's path at the explicit cap
+    /// and replace the snapshot. Keeps the old bytes on failure — a missing
+    /// or unreadable file shows its state over the last good snapshot.
+    pub fn view_reading_latest(
+        &mut self,
+        task_index: usize,
+        backend: &dyn ReadBackend,
+    ) -> Option<ReadStatus> {
+        let path = self.tasks.get(task_index)?.reading.as_ref()?.path.clone();
+        self.load_reading(task_index, path, ReadIntent::Explicit, backend, false)
+    }
+
+    /// Pin or unpin the current reading. Pinning is what the user does by
+    /// choosing to look; it survives task switches with the task.
+    pub fn set_reading_pinned(&mut self, task: usize, pinned: bool) {
+        if let Some(reading) = self.tasks.get_mut(task).and_then(|t| t.reading.as_mut()) {
+            reading.pinned = pinned;
+        }
+    }
+
+    /// UI-reported decoded bytes a reading's rendered view is holding —
+    /// markdown-embedded images decode outside the snapshot but are still
+    /// a decoded-image cache, so they count toward the same budget. Keyed
+    /// by path because the UI reports on an idle tick, after the user may
+    /// already have switched tasks. The value resets on every new
+    /// snapshot; the UI re-reports after rendering.
+    pub fn set_reading_aux(&mut self, path: &Path, bytes: usize) {
+        let mut changed = false;
+        for task in &mut self.tasks {
+            let Some(reading) = task.reading.as_mut() else {
+                continue;
+            };
+            if reading.path == path && reading.aux_bytes != bytes {
+                reading.aux_bytes = bytes;
+                changed = true;
+            }
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
+    /// Decide whether the current reading may be handed to the OS "open"
+    /// verb, and return the path to open. Re-checks authorization *and*
+    /// object identity at action time: a file deleted, replaced or
+    /// de-authorized since it was read refuses with a reason instead of
+    /// opening something other than what the user saw.
+    pub fn external_open_target(&mut self, task_index: usize) -> Result<PathBuf, String> {
+        let task = self.tasks.get(task_index).ok_or("no such task")?;
+        let reading = task.reading.as_ref().ok_or("nothing is open")?;
+        let path = reading.path.clone();
+        let root = crate::model::task_file_root(&self.workspaces, task);
+        let canon_root = files::canonical_root(&root);
+        let entry = task
+            .files
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path);
+        let access = entry.map(|entry| entry.access(&canon_root)).unwrap_or_else(|| {
+            if path.starts_with(&canon_root) {
+                Access::Workspace
+            } else {
+                Access::External
+            }
+        });
+        if access == Access::External {
+            return Err("outside the workspace and not authorized".into());
+        }
+        if let Some(entry) = entry {
+            match entry.state {
+                ObjectState::Missing => return Err("the file no longer exists".into()),
+                ObjectState::Replaced => {
+                    return Err("the file was replaced since it was read".into());
+                }
+                ObjectState::Present => {}
+            }
+        }
+        match files::probe(&path) {
+            files::Probe::Missing => Err("the file no longer exists".into()),
+            files::Probe::Present { is_dir: true, .. } => {
+                Err("the path is now a directory".into())
+            }
+            files::Probe::Present {
+                object: Some(now), ..
+            } => {
+                let expected = reading
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.object)
+                    .or_else(|| entry.and_then(|entry| entry.object));
+                match expected {
+                    Some(expected) if expected != now => {
+                        Err("the file was replaced since it was read".into())
+                    }
+                    _ => Ok(path),
+                }
+            }
+            files::Probe::Present { object: None, .. } => Ok(path),
+            files::Probe::Unknown => Err("could not verify the file on disk".into()),
+        }
+    }
+
+    /// Resolve a `![alt](src)` reference from the current reading's
+    /// markdown file to an authorized local path. Only *relative* sources
+    /// whose canonical target stays inside the task workspace resolve —
+    /// remote URLs, absolute paths, `data:` URIs, `../` escapes and
+    /// symlink escapes all refuse, and a markdown file outside the
+    /// workspace never auto-authorizes its images.
+    pub fn markdown_image(&self, task_index: usize, src: &str) -> Result<PathBuf, String> {
+        let task = self.tasks.get(task_index).ok_or("no such task")?;
+        let reading = task.reading.as_ref().ok_or("nothing is open")?;
+        let root = crate::model::task_file_root(&self.workspaces, task);
+        markdown_image_target(&root, &reading.path, src)
+    }
+
+    /// Shared load path for [`Self::open_reading`] and
+    /// [`Self::view_reading_latest`]. `replace_slot` distinguishes a fresh
+    /// open (the old reading is gone either way) from a reload of the same
+    /// path (the old snapshot survives a failed reload).
+    fn load_reading(
+        &mut self,
+        task_index: usize,
+        canon: PathBuf,
+        intent: ReadIntent,
+        backend: &dyn ReadBackend,
+        replace_slot: bool,
+    ) -> Option<ReadStatus> {
+        let (root, old) = {
+            let task = self.tasks.get(task_index)?;
+            let root = crate::model::task_file_root(&self.workspaces, task);
+            (root, task.reading.clone())
+        };
+        let same_path = old.as_ref().is_some_and(|r| r.path == canon);
+        let label = {
+            let task = &self.tasks[task_index];
+            let canon_root = files::canonical_root(&root);
+            task.files
+                .entries()
+                .iter()
+                .find(|entry| entry.path == canon)
+                .map(|entry| entry.label(&canon_root))
+                .unwrap_or_else(|| {
+                    canon
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| canon.display().to_string())
+                })
+        };
+        let access = {
+            let task = &self.tasks[task_index];
+            let canon_root = files::canonical_root(&root);
+            match task
+                .files
+                .entries()
+                .iter()
+                .find(|entry| entry.path == canon)
+            {
+                Some(entry) => entry.access(&canon_root),
+                None if canon.starts_with(&canon_root) => Access::Workspace,
+                None => Access::External,
+            }
+        };
+
+        let mut reading = Reading {
+            path: canon.clone(),
+            label,
+            status: ReadStatus::Missing,
+            detail: None,
+            snapshot: None,
+            pending_update: false,
+            object_replaced: false,
+            pinned: old.as_ref().is_some_and(|r| r.path == canon && r.pinned),
+            last_viewed: 0,
+            aux_bytes: 0,
+        };
+
+        if access == Access::External {
+            reading.status = ReadStatus::Unauthorized;
+            reading.detail =
+                Some("outside the workspace; the user must grant this file explicitly".into());
+            // A reload that lost authorization keeps the last bytes on
+            // screen — they were read while authorized — with the notice.
+            if same_path && !replace_slot {
+                if let Some(old) = old {
+                    reading.snapshot = old.snapshot;
+                }
+            }
+            self.store_reading(task_index, reading);
+            return Some(ReadStatus::Unauthorized);
+        }
+
+        let raw = match backend.read_capped(&canon, intent.cap()) {
+            Ok(raw) => raw,
+            Err(failure) => {
+                let (status, detail) = match failure {
+                    ReadFailure::Missing => (ReadStatus::Missing, None),
+                    ReadFailure::NotUtf8 => (
+                        ReadStatus::Unreadable,
+                        Some("file is not UTF-8 text".to_string()),
+                    ),
+                    ReadFailure::Io(reason) => (ReadStatus::Unreadable, Some(reason)),
+                };
+                reading.status = status;
+                reading.detail = detail;
+                if same_path {
+                    // Reload of the same path keeps the last snapshot under
+                    // the failure notice; a fresh open of a missing file
+                    // simply has nothing to show.
+                    reading.snapshot = old.and_then(|r| r.snapshot);
+                }
+                self.store_reading(task_index, reading);
+                return Some(status);
+            }
+        };
+
+        let (snapshot, payload_status, payload_detail) = payload_of(raw, intent);
+        let had_snapshot = old.as_ref().is_some_and(|r| r.snapshot.is_some());
+        let protected = self.current_task();
+
+        let Some(snapshot) = snapshot else {
+            // Read succeeded but nothing displayable came of it (non-UTF-8
+            // text, oversized/corrupt/truncated image). A same-path reload
+            // keeps the last good bytes under the reason; a fresh open just
+            // shows the status.
+            reading.status = payload_status;
+            reading.detail = payload_detail;
+            if same_path {
+                reading.snapshot = old.and_then(|r| r.snapshot);
+            }
+            self.store_reading(task_index, reading);
+            return Some(payload_status);
+        };
+
+        // The slot being replaced frees its old bytes first; the budget
+        // only has to find room for the delta plus evictions elsewhere.
+        if had_snapshot {
+            if let Some(current) = self.tasks[task_index].reading.as_mut() {
+                current.snapshot = None;
+                current.aux_bytes = 0;
+            }
+        }
+        let charge = snapshot.charge();
+        let fits = self.make_room(protected, charge, 1);
+        if !fits {
+            // No room even after evicting every non-current snapshot. A
+            // reload of the same path keeps the old bytes and says why;
+            // anything else becomes an OverBudget status, never a silent
+            // drop of somebody else's reading.
+            if same_path && had_snapshot {
+                let mut kept = old.expect("had_snapshot implies old");
+                kept.detail = Some(
+                    "new version did not fit the snapshot budget; still showing the previous one"
+                        .into(),
+                );
+                kept.last_viewed = self.read_clock + 1;
+                self.store_reading(task_index, kept);
+                self.touch();
+                return Some(ReadStatus::OverBudget);
+            }
+            reading.status = ReadStatus::OverBudget;
+            reading.detail = Some(format!(
+                "snapshot needs {charge} bytes; budget is {} bytes across {} snapshots",
+                self.read_budget.max_bytes, self.read_budget.max_snapshots
+            ));
+            self.store_reading(task_index, reading);
+            return Some(ReadStatus::OverBudget);
+        }
+
+        let status = snapshot.status();
+        let object_replaced = {
+            let task = &self.tasks[task_index];
+            task.files
+                .entries()
+                .iter()
+                .find(|entry| entry.path == canon)
+                .is_some_and(|entry| entry.state == ObjectState::Replaced)
+        };
+        reading.status = status;
+        reading.snapshot = Some(snapshot);
+        reading.object_replaced = object_replaced;
+        self.store_reading(task_index, reading);
+        Some(status)
+    }
+
+    fn store_reading(&mut self, task_index: usize, mut reading: Reading) {
+        self.touch();
+        reading.last_viewed = self.read_clock;
+        // A new snapshot invalidates whatever rendered cache the UI had
+        // reported; it re-reports via `set_reading_aux` after rendering.
+        reading.aux_bytes = 0;
+        if let Some(task) = self.tasks.get_mut(task_index) {
+            task.reading = Some(reading);
+        }
+    }
+
+    /// Quote the current snapshot's selection. Pure: the bytes come from
+    /// the stored snapshot, so quoting can never re-read the disk — a test
+    /// stub proves no backend call happens.
+    pub fn quote_reading(&mut self, task_index: usize, range: QuoteRange) -> Option<Quote> {
+        let (insert, label, version, first, last) = {
+            let reading = self.tasks.get(task_index)?.reading.as_ref()?;
+            let snapshot = reading.snapshot.as_ref()?;
+            let text = snapshot.text()?;
+            let starts = line_starts(text);
+            let start = offset_at(text, &starts, range.start_line, range.start_col)?;
+            let end = offset_at(text, &starts, range.end_line, range.end_col)?;
+            if end < start {
+                return None;
+            }
+            let selected = &text[start..end];
+            let first = range.start_line + 1;
+            let last = range.end_line + 1;
+            let mut insert = format!(
+                "{} (lines {}-{}, snapshot {:016x}):\n",
+                reading.label, first, last, snapshot.version
+            );
+            for line in selected.lines() {
+                insert.push_str("> ");
+                insert.push_str(line);
+                insert.push('\n');
+            }
+            (insert, reading.label.clone(), snapshot.version, first, last)
+        };
+        self.touch();
+        if let Some(reading) = self
+            .tasks
+            .get_mut(task_index)
+            .and_then(|task| task.reading.as_mut())
+        {
+            reading.last_viewed = self.read_clock;
+        }
+        Some(Quote {
+            insert,
+            label,
+            version,
+            start_line: first,
+            end_line: last,
+        })
+    }
+
+    /// Agent file touches landed on this task's registry: mark the current
+    /// reading when they concern its path. Writes additionally probe at the
+    /// agent cap — if the displayed bytes still hash the same and the
+    /// snapshot was not truncated, the write changed nothing visible and
+    /// `pending_update` clears; anything else (or a failed probe) keeps the
+    /// 「查看新版」 hint. The snapshot itself is never touched here.
+    pub(crate) fn note_file_touches(&mut self, task_index: usize, touches: &[FileTouch]) {
+        /// What a matching touch asks the reading to do.
+        enum Hit {
+            /// Re-probe at the agent cap to learn whether the displayed
+            /// version still matches.
+            Probe {
+                path: PathBuf,
+                version: u64,
+                was_truncated: bool,
+            },
+            /// Just flag that a newer version may exist.
+            Mark,
+        }
+        let mut hits = Vec::new();
+        {
+            let Some(task) = self.tasks.get(task_index) else {
+                return;
+            };
+            let Some(reading) = task.reading.as_ref() else {
+                return;
+            };
+            let root = crate::model::task_file_root(&self.workspaces, task);
+            for touch in touches {
+                if touch.action == FileAction::Read {
+                    continue;
+                }
+                let Some(target) = files::resolve_reported(&root, &touch.path) else {
+                    continue;
+                };
+                if target != reading.path {
+                    continue;
+                }
+                match touch.action {
+                    FileAction::Write => hits.push(match &reading.snapshot {
+                        Some(snapshot) => Hit::Probe {
+                            path: reading.path.clone(),
+                            version: snapshot.version,
+                            was_truncated: snapshot.truncated,
+                        },
+                        None => Hit::Mark,
+                    }),
+                    FileAction::Delete => hits.push(Hit::Mark),
+                    FileAction::Read => unreachable!(),
+                }
+            }
+        }
+        for hit in hits {
+            match hit {
+                Hit::Mark => {
+                    if let Some(reading) = self.tasks[task_index].reading.as_mut() {
+                        reading.pending_update = true;
+                    }
+                }
+                Hit::Probe {
+                    path,
+                    version,
+                    was_truncated,
+                } => {
+                    let raw = FsBackend.read_capped(&path, AGENT_PREVIEW_CAP).ok();
+                    let still_current = raw.is_some_and(|raw| {
+                        !was_truncated
+                            && version_bytes(&raw)
+                                .is_some_and(|bytes| {
+                                    content_version(&bytes, raw.truncated) == version
+                                })
+                    });
+                    if let Some(reading) = self.tasks[task_index].reading.as_mut() {
+                        reading.pending_update = !still_current;
+                    }
+                }
+            }
+        }
+        self.sync_reading(task_index);
+    }
+
+    /// Reconcile the reading's flags with the registry's freshest object
+    /// state: missing paths mark `Missing` (kept bytes stay), replaced
+    /// objects set `object_replaced`, and a restored object clears a stale
+    /// `Missing` back to the snapshot's own status.
+    pub(crate) fn sync_reading(&mut self, task_index: usize) {
+        let Some(task) = self.tasks.get(task_index) else {
+            return;
+        };
+        let Some(reading) = task.reading.as_ref() else {
+            return;
+        };
+        let path = reading.path.clone();
+        let snapshot_object = reading.snapshot.as_ref().and_then(|s| s.object);
+        let snapshot_truncated = reading.snapshot.as_ref().is_some_and(|s| s.truncated);
+        let had_missing = reading.status == ReadStatus::Missing;
+        let entry = task
+            .files
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| (entry.state, entry.object));
+        let Some((state, object)) = entry else {
+            return;
+        };
+        let Some(reading) = self.tasks[task_index].reading.as_mut() else {
+            return;
+        };
+        match state {
+            ObjectState::Missing => {
+                if reading.status != ReadStatus::Unauthorized
+                    && reading.status != ReadStatus::Released
+                {
+                    reading.status = ReadStatus::Missing;
+                }
+            }
+            ObjectState::Replaced => {
+                reading.object_replaced = true;
+                reading.pending_update = true;
+            }
+            ObjectState::Present => {
+                if let (Some(seen), Some(now)) = (snapshot_object, object) {
+                    if seen != now {
+                        reading.object_replaced = true;
+                        reading.pending_update = true;
+                    }
+                }
+                if had_missing && reading.snapshot.is_some() {
+                    reading.status = if snapshot_truncated {
+                        ReadStatus::Truncated
+                    } else {
+                        ReadStatus::Ready
+                    };
+                    reading.object_replaced = false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::App;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("eb-read-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An app whose task lives in a workspace rooted at `root`, with `name`
+    /// already registered the way a tool report would register it.
+    fn app_with_file(root: &Path, name: &str) -> (App, usize) {
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task = app.begin_task("read it").unwrap();
+        app.tasks[task].workspace_id = Some("w".into());
+        app.tasks[task].files.report(
+            root,
+            &FileTouch {
+                path: name.to_string(),
+                action: FileAction::Write,
+            },
+        );
+        (app, task)
+    }
+
+    #[test]
+    fn explicit_open_reads_up_to_five_mib_and_agent_probe_only_512_kib() {
+        let root = tempdir("caps");
+        // 600 KiB: between the two caps.
+        let body = "x".repeat(600 * 1024);
+        std::fs::write(root.join("big.txt"), &body).unwrap();
+
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task = app.begin_task("caps").unwrap();
+        app.tasks[task].workspace_id = Some("w".into());
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: "big.txt".into(),
+                action: FileAction::Write,
+            },
+        );
+
+        // Agent-triggered probe: truncated at 512 KiB.
+        let status = app.open_reading(
+            task,
+            &root.join("big.txt"),
+            ReadIntent::AgentPreview,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Truncated));
+        let snap = app.reading(task).unwrap().snapshot.as_ref().unwrap();
+        assert_eq!(snap.bytes.len(), AGENT_PREVIEW_CAP);
+        assert!(snap.truncated);
+
+        // Explicit open: the full 600 KiB fits under 5 MiB — no truncation.
+        let status = app.open_reading(
+            task,
+            &root.join("big.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let snap = app.reading(task).unwrap().snapshot.as_ref().unwrap();
+        assert_eq!(snap.bytes.len(), body.len());
+        assert!(!snap.truncated);
+        assert_eq!(snap.intent, ReadIntent::Explicit);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn consecutive_updates_keep_the_old_snapshot_until_view_latest() {
+        let root = tempdir("versions");
+        std::fs::write(root.join("doc.md"), "version one").unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.md");
+        app.open_reading(task, &root.join("doc.md"), ReadIntent::Explicit, &FsBackend);
+        let first = app
+            .reading(task)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .version;
+
+        // The agent rewrites the file and reports it: the display keeps v1.
+        std::fs::write(root.join("doc.md"), "version two").unwrap();
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: "doc.md".into(),
+                action: FileAction::Write,
+            },
+        );
+        app.note_file_touches(
+            task,
+            &[FileTouch {
+                path: "doc.md".into(),
+                action: FileAction::Write,
+            }],
+        );
+        let reading = app.reading(task).unwrap();
+        assert_eq!(
+            reading.snapshot.as_ref().unwrap().version,
+            first,
+            "the old snapshot stays"
+        );
+        assert_eq!(reading.snapshot.as_ref().unwrap().text(), Some("version one"));
+        assert!(reading.pending_update, "a newer version is hinted");
+
+        // 「查看新版」 is the only way the new bytes appear.
+        app.view_reading_latest(task, &FsBackend);
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.snapshot.as_ref().unwrap().text(), Some("version two"));
+        assert_ne!(reading.snapshot.as_ref().unwrap().version, first);
+        assert!(!reading.pending_update);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn quoting_comes_from_the_snapshot_and_never_reads_disk() {
+        let root = tempdir("quote");
+        std::fs::write(root.join("q.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "q.txt");
+        app.open_reading(task, &root.join("q.txt"), ReadIntent::Explicit, &FsBackend);
+
+        // Change the file on disk; the quote must still serve v1. The quote
+        // API takes no backend at all — it can only slice stored bytes.
+        std::fs::write(root.join("q.txt"), "changed on disk\n").unwrap();
+
+        let quote = app
+            .quote_reading(
+                task,
+                QuoteRange {
+                    start_line: 1,
+                    start_col: 0,
+                    end_line: 1,
+                    end_col: 4,
+                },
+            )
+            .expect("selection inside the snapshot");
+        assert!(quote.insert.contains("beta"), "{}", quote.insert);
+        assert!(quote.insert.contains("q.txt"));
+        assert_eq!(quote.start_line, 2);
+        assert_eq!(quote.end_line, 2);
+        assert_eq!(
+            quote.version,
+            app.reading(task)
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .version
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn merging_sources_does_not_replace_the_current_snapshot() {
+        let root = tempdir("merge");
+        std::fs::write(root.join("m.md"), "body").unwrap();
+        let (mut app, task) = app_with_file(&root, "m.md");
+        app.open_reading(task, &root.join("m.md"), ReadIntent::Explicit, &FsBackend);
+        let version = app
+            .reading(task)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .version;
+
+        // Read then Write reports merge into one registry entry — and must
+        // not touch the reading.
+        for action in [FileAction::Read, FileAction::Write] {
+            app.tasks[task].files.report(
+                &root,
+                &FileTouch {
+                    path: "m.md".into(),
+                    action,
+                },
+            );
+        }
+        app.note_file_touches(
+            task,
+            &[FileTouch {
+                path: "m.md".into(),
+                action: FileAction::Write,
+            }],
+        );
+        // The write probe re-read identical bytes: no new version is hinted
+        // because the displayed content did not change.
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.snapshot.as_ref().unwrap().version, version);
+        assert!(!reading.pending_update);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn task_switch_and_panel_collapse_keep_the_snapshot() {
+        let root = tempdir("persist");
+        std::fs::write(root.join("keep.txt"), "still here").unwrap();
+        let (mut app, task) = app_with_file(&root, "keep.txt");
+        app.open_reading(
+            task,
+            &root.join("keep.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+
+        // Switch away and back; collapse is just detail_visible — neither
+        // touches Task.reading.
+        app.open_task(task);
+        app.detail_visible = false;
+        app.open_task(task);
+        assert_eq!(
+            app.reading(task).unwrap().snapshot.as_ref().unwrap().text(),
+            Some("still here")
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn budget_evicts_the_oldest_non_current_snapshot_but_never_the_current_one() {
+        let root = tempdir("budget");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(root.join(name), format!("{name} body")).unwrap();
+        }
+        let mut app = App::new();
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 2,
+            max_bytes: 1 << 20,
+        };
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let task = app.begin_task("t").unwrap();
+            app.tasks[task].workspace_id = Some("w".into());
+            app.tasks[task].files.report(
+                &root,
+                &FileTouch {
+                    path: "a.txt".into(),
+                    action: FileAction::Write,
+                },
+            );
+            tasks.push(task);
+        }
+        // Each task opens a different file; only two snapshots fit.
+        for (task, name) in tasks.iter().zip(["a.txt", "b.txt", "c.txt"]) {
+            app.open_reading(*task, &root.join(name), ReadIntent::Explicit, &FsBackend);
+        }
+        // Route on the last task: its snapshot is protected, the oldest of
+        // the others was evicted.
+        app.open_task(tasks[2]);
+        app.open_reading(
+            tasks[2],
+            &root.join("c.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        let states: Vec<ReadStatus> = tasks
+            .iter()
+            .map(|task| app.reading(*task).unwrap().status)
+            .collect();
+        assert_eq!(states[2], ReadStatus::Ready, "current task keeps its read");
+        assert!(
+            states[..2].contains(&ReadStatus::Released),
+            "one older snapshot was evicted: {states:?}"
+        );
+
+        // A load that still cannot fit becomes OverBudget, and the current
+        // reading is untouched.
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 1,
+            max_bytes: 1 << 20,
+        };
+        let big = "y".repeat(4096);
+        std::fs::write(root.join("big.txt"), &big).unwrap();
+        app.tasks[tasks[0]].files.report(
+            &root,
+            &FileTouch {
+                path: "big.txt".into(),
+                action: FileAction::Write,
+            },
+        );
+        let status = app.open_reading(
+            tasks[0],
+            &root.join("big.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::OverBudget));
+        assert_eq!(app.reading(tasks[2]).unwrap().status, ReadStatus::Ready);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unauthorized_and_missing_have_labels_not_blanks() {
+        let root = tempdir("states");
+        let outside = tempdir("outside");
+        std::fs::write(outside.join("secret.txt"), "shh").unwrap();
+        let (mut app, task) = app_with_file(&root, "gone.txt");
+        // Report then delete: the entry exists but the file is missing.
+        std::fs::remove_file(root.join("gone.txt")).ok();
+
+        let status = app.open_reading(
+            task,
+            &root.join("gone.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Missing));
+        assert_eq!(app.reading(task).unwrap().status.label(), "Missing");
+
+        // A path outside the workspace with no grant is Unauthorized.
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: outside.join("secret.txt").display().to_string(),
+                action: FileAction::Read,
+            },
+        );
+        let status = app.open_reading(
+            task,
+            &outside.join("secret.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Unauthorized));
+        assert!(app.reading(task).unwrap().snapshot.is_none());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// Minimal PNG: signature + IHDR with the given dimensions. Not a
+    /// decodable image — the model only reads the header.
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn png_and_jpeg_open_as_image_snapshots_charged_by_decoded_size() {
+        let root = tempdir("img");
+        std::fs::write(root.join("pic.png"), png_bytes(64, 32)).unwrap();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&480u16.to_be_bytes());
+        jpeg.extend_from_slice(&640u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        std::fs::write(root.join("photo.jpg"), &jpeg).unwrap();
+
+        for (name, width, height) in [("pic.png", 64, 32), ("photo.jpg", 640, 480)] {
+            let (mut app, task) = app_with_file(&root, name);
+            let status = app.open_reading(
+                task,
+                &root.join(name),
+                ReadIntent::Explicit,
+                &FsBackend,
+            );
+            assert_eq!(status, Some(ReadStatus::Ready), "{name}");
+            let reading = app.reading(task).unwrap();
+            let snapshot = reading.snapshot.as_ref().unwrap();
+            let image = snapshot.image.expect("image snapshot");
+            assert_eq!((image.width, image.height), (width, height));
+            // The budget charges decoded RGBA bytes, not the tiny header.
+            assert_eq!(snapshot.charge(), (width * height * 4) as usize);
+            // No text to quote or copy from an image.
+            assert!(snapshot.text().is_none());
+            assert!(!reading.quotable());
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_and_oversized_images_fail_with_reasons() {
+        let root = tempdir("img-bad");
+        // PNG signature but a header too short to parse.
+        std::fs::write(root.join("corrupt.png"), b"\x89PNG\r\n\x1a\nshort").unwrap();
+        // Tiny encoded file claiming a gigantic decode.
+        std::fs::write(root.join("huge.png"), png_bytes(100_000, 100_000)).unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.txt");
+        std::fs::write(root.join("doc.txt"), "keep me").unwrap();
+        app.open_reading(task, &root.join("doc.txt"), ReadIntent::Explicit, &FsBackend);
+
+        for (name, status) in [
+            ("corrupt.png", ReadStatus::Unreadable),
+            ("huge.png", ReadStatus::Unreadable),
+        ] {
+            app.tasks[task].files.report(
+                &root,
+                &FileTouch {
+                    path: name.into(),
+                    action: FileAction::Write,
+                },
+            );
+            let got = app.open_reading(
+                task,
+                &root.join(name),
+                ReadIntent::Explicit,
+                &FsBackend,
+            );
+            assert_eq!(got, Some(status), "{name}");
+            let reading = app.reading(task).unwrap();
+            assert!(reading.detail.is_some(), "{name} needs a reason");
+            assert!(reading.snapshot.is_none(), "{name} holds no snapshot");
+        }
+
+        // A same-path reload that turns corrupt keeps the last good bytes.
+        std::fs::write(root.join("doc.txt"), "still fine").unwrap();
+        app.open_reading(task, &root.join("doc.txt"), ReadIntent::Explicit, &FsBackend);
+        std::fs::write(root.join("doc.txt"), b"\x89PNG\r\n\x1a\nshort").unwrap();
+        app.view_reading_latest(task, &FsBackend);
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.status, ReadStatus::Unreadable);
+        assert_eq!(
+            reading.snapshot.as_ref().unwrap().text(),
+            Some("still fine")
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn huge_decoded_image_over_budget_is_rejected_without_losing_current() {
+        let root = tempdir("img-budget");
+        // 3000x3000 RGBA = 36 MB decoded — over the 24 MiB default budget,
+        // from a header-only file.
+        std::fs::write(root.join("dense.png"), png_bytes(3000, 3000)).unwrap();
+        std::fs::write(root.join("v1.png"), png_bytes(8, 8)).unwrap();
+
+        let (mut app, task) = app_with_file(&root, "v1.png");
+        app.open_reading(task, &root.join("v1.png"), ReadIntent::Explicit, &FsBackend);
+        let version = app
+            .reading(task)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .version;
+
+        // Replace v1.png with the huge-dims version and reload the same path.
+        std::fs::copy(root.join("dense.png"), root.join("v1.png")).unwrap();
+        let status = app.view_reading_latest(task, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::OverBudget));
+        // The previous snapshot survives — nothing was silently dropped.
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.snapshot.as_ref().unwrap().version, version);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn image_larger_than_the_read_cap_is_truncated_not_decoded() {
+        let root = tempdir("img-trunc");
+        let mut bytes = png_bytes(4, 4);
+        bytes.resize(USER_READ_CAP + 16, 0);
+        std::fs::write(root.join("big.png"), &bytes).unwrap();
+        let (mut app, task) = app_with_file(&root, "big.png");
+        let status = app.open_reading(
+            task,
+            &root.join("big.png"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Truncated));
+        let reading = app.reading(task).unwrap();
+        assert!(reading.snapshot.is_none());
+        assert!(reading.detail.is_some());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn markdown_images_resolve_only_relative_paths_inside_the_workspace() {
+        let root = tempdir("md-img");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/pic.png"), png_bytes(4, 4)).unwrap();
+        std::fs::write(root.join("doc.md"), "# hi\n").unwrap();
+        let outside = tempdir("md-outside");
+        std::fs::write(outside.join("ext.png"), png_bytes(4, 4)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("ext.png"), root.join("link.png")).unwrap();
+
+        let md = files::canonicalize_lenient(&root.join("doc.md"));
+        let assets = files::canonicalize_lenient(&root.join("assets/pic.png"));
+
+        // Relative paths that stay inside resolve, including `./`,
+        // subdirectory hops that never leave, and percent-escapes.
+        assert_eq!(
+            markdown_image_target(&root, &md, "assets/pic.png").unwrap(),
+            assets
+        );
+        assert_eq!(
+            markdown_image_target(&root, &md, "./assets/../assets/pic.png").unwrap(),
+            assets
+        );
+        assert_eq!(
+            markdown_image_target(&root, &md, "assets%2Fpic.png").unwrap(),
+            assets
+        );
+
+        // Every escape hatch refuses.
+        for (src, why) in [
+            ("../outside.png", "escapes"),
+            ("assets/../../outside.png", "escapes"),
+            ("/etc/passwd", "absolute"),
+            ("https://example.com/x.png", "remote"),
+            ("//example.com/x.png", "remote"),
+            ("data:image/png;base64,AAAA", "relative"),
+            ("file:///etc/passwd", "relative"),
+            ("%2Fetc%2Fpasswd", "absolute"),
+            ("%2e%2e%2foutside.png", "escapes"),
+        ] {
+            let result = markdown_image_target(&root, &md, src);
+            assert!(result.is_err(), "{src} must refuse ({why})");
+        }
+        #[cfg(unix)]
+        {
+            // A symlink inside the workspace pointing outside resolves to
+            // its real target — outside — and refuses.
+            assert!(markdown_image_target(&root, &md, "link.png").is_err());
+        }
+        // A markdown file outside the workspace never auto-authorizes its
+        // images, even for a perfectly relative source.
+        let outside_md = files::canonicalize_lenient(&outside.join("doc.md"));
+        std::fs::write(outside.join("doc.md"), "![x](ext.png)\n").unwrap();
+        assert!(markdown_image_target(&root, &outside_md, "ext.png").is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn markdown_image_uses_the_current_reading_as_base() {
+        let root = tempdir("md-base");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/pic.png"), png_bytes(4, 4)).unwrap();
+        std::fs::write(root.join("sub/doc.md"), "![p](pic.png)\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "sub/doc.md");
+        app.open_reading(
+            task,
+            &root.join("sub/doc.md"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        let resolved = app.markdown_image(task, "pic.png").unwrap();
+        assert!(resolved.ends_with("pic.png"));
+        assert!(resolved.starts_with(files::canonical_root(&root)));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn external_open_rechecks_authorization_and_identity() {
+        let root = tempdir("ext-open");
+        std::fs::write(root.join("ok.txt"), "fine").unwrap();
+        let (mut app, task) = app_with_file(&root, "ok.txt");
+        app.open_reading(task, &root.join("ok.txt"), ReadIntent::Explicit, &FsBackend);
+        assert!(app.external_open_target(task).is_ok());
+
+        // Deleted after the read: refuse.
+        std::fs::remove_file(root.join("ok.txt")).unwrap();
+        assert!(app.external_open_target(task).is_err());
+        std::fs::write(root.join("ok.txt"), "fine").unwrap();
+        // Recreated = a different object: refuse as replaced.
+        assert!(app.external_open_target(task).is_err());
+
+        // Unauthorized external file: the reading itself refuses to load,
+        // and the open decision refuses too.
+        let outside = tempdir("ext-outside");
+        std::fs::write(outside.join("secret.txt"), "shh").unwrap();
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: outside.join("secret.txt").display().to_string(),
+                action: FileAction::Read,
+            },
+        );
+        app.open_reading(
+            task,
+            &outside.join("secret.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert!(app.external_open_target(task).is_err());
+        // After an explicit grant the same file opens.
+        assert!(app.grant_artifact_file(task, &outside.join("secret.txt")));
+        app.open_reading(
+            task,
+            &outside.join("secret.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert!(app.external_open_target(task).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn embedded_image_bytes_count_toward_the_budget_and_reset() {
+        let root = tempdir("aux");
+        std::fs::write(root.join("doc.md"), "![p](pic.png)\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.md");
+        app.open_reading(task, &root.join("doc.md"), ReadIntent::Explicit, &FsBackend);
+        let path = app.reading(task).unwrap().path.clone();
+
+        // 20 MiB of decoded embedded images + snapshots must fit 24 MiB.
+        app.set_reading_aux(&path, 20 * 1024 * 1024);
+        assert_eq!(app.reading(task).unwrap().aux_bytes, 20 * 1024 * 1024);
+
+        // A second task's read cannot fit alongside the aux charge: the
+        // oldest non-current snapshot is evicted instead. 4.5 MiB stays
+        // under the 5 MiB read cap but pushes total charged bytes over
+        // the 24 MiB budget (20 MiB aux + ~4.5 MiB + small snapshots).
+        let mut app2_root = tempdir("aux2");
+        std::fs::write(app2_root.join("big.txt"), "z".repeat(4_718_592)).unwrap();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w2".into(),
+            name: "w2".into(),
+            root: app2_root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task2 = app.begin_task("other").unwrap();
+        app.tasks[task2].workspace_id = Some("w2".into());
+        app.tasks[task2].files.report(
+            &app2_root,
+            &FileTouch {
+                path: "big.txt".into(),
+                action: FileAction::Write,
+            },
+        );
+        // Route onto the new task so the first task's reading is evictable.
+        app.open_task(task2);
+        let status = app.open_reading(
+            task2,
+            &app2_root.join("big.txt"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        // task's snapshot was evicted to pay for task2's read + the aux.
+        assert_eq!(app.reading(task).unwrap().status, ReadStatus::Released);
+
+        // A reload resets the aux charge — the UI re-reports after render.
+        let (mut app3, task3) = app_with_file(&root, "doc.md");
+        app3.open_reading(task3, &root.join("doc.md"), ReadIntent::Explicit, &FsBackend);
+        let path3 = app3.reading(task3).unwrap().path.clone();
+        app3.set_reading_aux(&path3, 4096);
+        app3.view_reading_latest(task3, &FsBackend);
+        assert_eq!(app3.reading(task3).unwrap().aux_bytes, 0);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&app2_root).unwrap();
+    }
+}

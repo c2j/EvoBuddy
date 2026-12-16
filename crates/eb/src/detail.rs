@@ -16,7 +16,8 @@
 //! colours, so the code is shown as plain monospace — the frame is faithful, the
 //! highlighting is not (ui-spec §10).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -24,6 +25,45 @@ use gtk::prelude::*;
 use crate::model::Artifact;
 use crate::widgets::*;
 use eb_api::contrib::Contribs;
+use eb_api::files::Access;
+use eb_api::media::ImageFormat;
+use eb_api::reading::{FileRow, QuoteRange, ReadStatus, Reading};
+
+/// Which page the panel body shows. `Artifacts` is the written-files tab
+/// strip; `Files` is the V1 registry list plus the current reading.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PanelPage {
+    Artifacts,
+    Files,
+}
+
+/// Actions the files page needs from the shell: every one is an explicit
+/// user request, so the model only ever sees intentional opens.
+#[derive(Clone)]
+pub struct FilesWiring {
+    /// Open a listed file — an explicit read at the user cap.
+    pub open: Rc<dyn Fn(String)>,
+    /// 「查看新版」: re-read the current snapshot's path.
+    pub reload: Rc<dyn Fn()>,
+    /// Pin or unpin the current reading.
+    pub pin: Rc<dyn Fn(bool)>,
+    /// Quote the text selection into the composer. The range is in
+    /// snapshot coordinates — the model slices stored bytes, never disk.
+    pub quote: Rc<dyn Fn(QuoteRange)>,
+    /// Authorize one outside-workspace file, then open it.
+    pub grant: Rc<dyn Fn(String)>,
+    /// Resolve a markdown `![alt](src)` to an authorized local path. The
+    /// model decides; the `Err` text is the refusal reason to display.
+    pub resolve_image: Rc<dyn Fn(&str) -> Result<PathBuf, String>>,
+    /// 「Open externally」: re-checks authorization and object identity at
+    /// action time, then hands the path to the OS default app. `Err` is
+    /// the refusal reason.
+    pub open_external: Rc<dyn Fn() -> Result<(), String>>,
+    /// Report decoded bytes held by rendered embedded images, keyed by
+    /// reading path — they are a decoded-image cache and count toward the
+    /// snapshot budget. Deferred to idle time by the caller.
+    pub report_aux: Rc<dyn Fn(String, usize)>,
+}
 
 #[derive(Clone)]
 pub struct Wiring {
@@ -35,6 +75,8 @@ pub struct Wiring {
     pub expand: Rc<dyn Fn()>,
     /// Open one dsh component-host plugin in the side panel.
     pub plugin: Rc<dyn Fn(&'static str)>,
+    /// The V1 files page's store callbacks.
+    pub files: FilesWiring,
 }
 
 pub struct Detail {
@@ -60,6 +102,26 @@ struct ArtifactView {
     files: Vec<Artifact>,
     selected: usize,
     tab_close: Rc<dyn Fn(usize)>,
+    /// Which page `body` is showing.
+    page: PanelPage,
+    /// Chrome widgets hidden while the files page owns the panel.
+    header: gtk::Box,
+    tabs_scroll: gtk::ScrolledWindow,
+    add: gtk::Button,
+    /// Last data `fill_files` saw, kept so page toggles rebuild without a
+    /// store round-trip.
+    files_rows: Vec<FileRow>,
+    files_reading: Option<FilesReading>,
+    files_key: Option<String>,
+    /// The user asked for the list even though a reading exists.
+    show_files_list: bool,
+    /// 成品/源码 mode for the current markdown reading: `(path, rendered)`.
+    /// Kept across signature refreshes so an agent update does not flip
+    /// the user's chosen view back.
+    files_md_mode: Option<(String, bool)>,
+    /// The code view's text widget, for selection→quote mapping.
+    code_view: Option<gtk::TextView>,
+    files_wiring: FilesWiring,
     /// The tab strip already built for exactly these (name, content) pairs; a
     /// refresh that changes nothing must not churn the widget tree (see the
     /// old `shown` note: a freshly created text view can paint blank
@@ -67,11 +129,126 @@ struct ArtifactView {
     built: Option<Vec<(String, String)>>,
 }
 
+/// Owned display data for an image snapshot: header dims for the status
+/// line plus the encoded bytes to decode — cloned only when the reading's
+/// signature changes, like the text.
+#[derive(Clone)]
+struct FilesImage {
+    width: u32,
+    height: u32,
+    format: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// Owned display data for the current [`Reading`]. The snapshot text is
+/// cloned only when the reading's signature changes — a refresh must not
+/// copy megabytes to discover nothing moved. `text` is `Rc` so toolbar
+/// closures can share it without another copy.
+#[derive(Clone)]
+struct FilesReading {
+    path: String,
+    label: String,
+    status: ReadStatus,
+    detail: Option<String>,
+    version: Option<u64>,
+    file_size: u64,
+    shown_bytes: usize,
+    pending_update: bool,
+    object_replaced: bool,
+    pinned: bool,
+    text: Option<Rc<str>>,
+    image: Option<FilesImage>,
+    /// `.md`/`.markdown`/`.mdown`/`.mkd` — earns the 成品/源码 toggle.
+    is_markdown: bool,
+}
+
+fn is_markdown_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd"
+            )
+        })
+}
+
+fn files_reading_of(reading: &Reading) -> FilesReading {
+    let snapshot = reading.snapshot.as_ref();
+    FilesReading {
+        path: reading.path.to_string_lossy().into_owned(),
+        label: reading.label.clone(),
+        status: reading.status,
+        detail: reading.detail.clone(),
+        version: snapshot.map(|s| s.version),
+        file_size: snapshot.map(|s| s.file_size).unwrap_or(0),
+        shown_bytes: snapshot.map(|s| s.bytes.len()).unwrap_or(0),
+        pending_update: reading.pending_update,
+        object_replaced: reading.object_replaced,
+        pinned: reading.pinned,
+        text: snapshot.and_then(|s| s.text()).map(Rc::from),
+        image: snapshot.and_then(|s| {
+            s.image.map(|meta| FilesImage {
+                width: meta.width,
+                height: meta.height,
+                format: match meta.format {
+                    ImageFormat::Png => "PNG",
+                    ImageFormat::Jpeg => "JPEG",
+                },
+                bytes: s.bytes.clone(),
+            })
+        }),
+        is_markdown: is_markdown_path(&reading.path),
+    }
+}
+
+/// Identity of everything the files page paints. Text content is covered by
+/// the snapshot version — same version means same bytes.
+fn files_signature(rows: &[FileRow], reading: Option<&Reading>) -> String {
+    let mut key = String::new();
+    for row in rows {
+        key.push_str(&format!(
+            "{:?}|{}|{:?}|{:?}|{:?}\n",
+            row.path, row.label, row.access, row.state, row.sources
+        ));
+    }
+    if let Some(reading) = reading {
+        let snap = reading.snapshot.as_ref();
+        key.push_str(&format!(
+            "R|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
+            reading.path.display(),
+            reading.label,
+            reading.status,
+            reading.detail,
+            snap.map(|s| s.version),
+            snap.map(|s| s.file_size).unwrap_or(0),
+            reading.pending_update,
+            reading.object_replaced,
+            reading.pinned,
+            snap.map(|s| s.bytes.len()).unwrap_or(0),
+            snap.is_some_and(|s| s.image.is_some()),
+        ));
+    }
+    key
+}
+
 fn rebuild(view: &Rc<RefCell<ArtifactView>>) {
-    let (tabs, body) = {
+    let (tabs, body, header, tabs_scroll, add) = {
         let view = view.borrow();
-        (view.tabs.clone(), view.body.clone())
+        (
+            view.tabs.clone(),
+            view.body.clone(),
+            view.header.clone(),
+            view.tabs_scroll.clone(),
+            view.add.clone(),
+        )
     };
+    // Back from the files page: the native chrome belongs to this page.
+    header
+        .style_context()
+        .remove_class("eb-detail-header-compact");
+    reveal(&tabs_scroll);
+    reveal(&add);
     clear(&tabs);
     clear(&body);
     let (selected, names) = {
@@ -93,14 +270,18 @@ fn rebuild(view: &Rc<RefCell<ArtifactView>>) {
             0,
         );
     }
+    let mut code_view = None;
     {
         let view_for_copy = Rc::clone(view);
         let view = view.borrow();
         if let Some(file) = view.files.get(selected) {
             body.pack_start(&toolbar(&file.name, &view_for_copy), false, false, 0);
-            body.pack_start(&code(&file.code), true, true, 0);
+            let (scroll, text_view) = code(&file.code);
+            code_view = Some(text_view);
+            body.pack_start(&scroll, true, true, 0);
         }
     }
+    view.borrow_mut().code_view = code_view;
     tabs.show_all();
     body.show_all();
     // Children created after the window's first `show_all` are *visible* but
@@ -216,21 +397,53 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
         crate::preview_host::attach_socket(anchor);
     }
 
+    let view = Rc::new(RefCell::new(ArtifactView {
+        tabs: tabs.clone(),
+        body: body.clone(),
+        files: Vec::new(),
+        selected: 0,
+        tab_close: wiring.tab_close.clone(),
+        page: PanelPage::Artifacts,
+        header: header.clone(),
+        tabs_scroll: tabs_scroll.clone(),
+        add: add.clone(),
+        files_rows: Vec::new(),
+        files_reading: None,
+        files_key: None,
+        show_files_list: false,
+        files_md_mode: None,
+        code_view: None,
+        files_wiring: wiring.files.clone(),
+        built: None,
+    }));
+
+    // The files-page toggle sits leftmost in the icon cluster. It flips the
+    // body between the artifact strip and the V1 registry list; the rebuild
+    // uses the data the last `fill`/`fill_files` cached, so no store round
+    // trip is needed for the switch itself.
+    let files_toggle = icon_button("≡", "eb-icon", "Task files");
+    files_toggle.connect_clicked({
+        let view = Rc::downgrade(&view);
+        move |_| {
+            let Some(view) = view.upgrade() else { return };
+            let page = match view.borrow().page {
+                PanelPage::Artifacts => PanelPage::Files,
+                PanelPage::Files => PanelPage::Artifacts,
+            };
+            view.borrow_mut().page = page;
+            rebuild_current(&view);
+        }
+    });
+    actions.pack_start(&files_toggle, false, false, 0);
+
     Detail {
         root,
         header,
-        tabs: tabs.clone(),
-        body: body.clone(),
+        tabs,
+        body,
         tabs_scroll,
         add,
-        view: Rc::new(RefCell::new(ArtifactView {
-            tabs,
-            body,
-            files: Vec::new(),
-            selected: 0,
-            tab_close: wiring.tab_close.clone(),
-            built: None,
-        })),
+        view,
     }
 }
 
@@ -359,6 +572,490 @@ pub fn select(detail: &Detail, index: usize) {
     rebuild(&detail.view);
 }
 
+/// The page the panel body is showing.
+pub fn page(detail: &Detail) -> PanelPage {
+    detail.view.borrow().page
+}
+
+/// Switch pages and rebuild from cached data. The shell calls this when the
+/// available content changes (e.g. the last file row disappears).
+pub fn set_page(detail: &Detail, page: PanelPage) {
+    detail.view.borrow_mut().page = page;
+    rebuild_current(&detail.view);
+}
+
+/// Feed the files page the task's registry rows and current reading. The
+/// widget tree only rebuilds when the painted signature changes, and the
+/// snapshot text is cloned only then — a refresh per streamed token must
+/// not copy the file.
+pub fn fill_files(detail: &Detail, rows: &[FileRow], reading: Option<&Reading>) {
+    let key = files_signature(rows, reading);
+    {
+        let mut view = detail.view.borrow_mut();
+        if view.files_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        view.files_rows = rows.to_vec();
+        view.files_reading = reading.map(files_reading_of);
+        view.files_key = Some(key);
+    }
+    if page(detail) == PanelPage::Files {
+        rebuild_files(&detail.view);
+    }
+}
+
+fn rebuild_current(view: &Rc<RefCell<ArtifactView>>) {
+    let page = view.borrow().page;
+    match page {
+        PanelPage::Artifacts => rebuild(view),
+        PanelPage::Files => rebuild_files(view),
+    }
+}
+
+/// The files page owns the body: the tab strip and `+` hide, the header
+/// keeps only its icon buttons (the web view's compact treatment).
+fn files_chrome(view: &ArtifactView) {
+    conceal(&view.tabs_scroll);
+    conceal(&view.add);
+    view.header
+        .style_context()
+        .add_class("eb-detail-header-compact");
+}
+
+fn rebuild_files(view: &Rc<RefCell<ArtifactView>>) {
+    let (body, rows, reading, show_list, wiring) = {
+        let view = view.borrow();
+        files_chrome(&view);
+        (
+            view.body.clone(),
+            view.files_rows.clone(),
+            view.files_reading.clone(),
+            view.show_files_list,
+            view.files_wiring.clone(),
+        )
+    };
+    clear(&body);
+    let current_path = reading.as_ref().map(|r| r.path.clone());
+    if show_list || reading.is_none() {
+        files_list(&body, &rows, current_path.as_deref(), &wiring, view);
+    } else if let Some(reading) = reading {
+        reading_page(&body, &reading, &wiring, view);
+    }
+    body.show_all();
+    if let Some(window) = body
+        .ancestor(gtk::Window::static_type())
+        .and_then(|widget| widget.downcast::<gtk::Window>().ok())
+    {
+        window.queue_resize();
+    }
+}
+
+/// One registry row: label plus its source/state/access badges. Clicking
+/// opens the file — an explicit read, the only way a snapshot is replaced.
+fn file_row(
+    row: &FileRow,
+    is_current: bool,
+    wiring: &FilesWiring,
+    view: &Rc<RefCell<ArtifactView>>,
+) -> gtk::Button {
+    let button = flat_button("eb-file-row");
+    if is_current {
+        class(&button, "eb-file-row-current");
+    }
+    button.set_tooltip_text(Some(&row.path.display().to_string()));
+
+    let line = hbox(8);
+    line.set_valign(gtk::Align::Center);
+    let label = ellipsized(&row.label, "eb-file-row-label");
+    label.set_hexpand(true);
+    line.pack_start(&label, true, true, 0);
+
+    let mut badges = Vec::new();
+    if row.sources.contains(eb_api::files::FileSources::READ) {
+        badges.push("read");
+    }
+    if row.sources.contains(eb_api::files::FileSources::WRITTEN) {
+        badges.push("written");
+    }
+    match row.state {
+        eb_api::files::ObjectState::Missing => badges.push("missing"),
+        eb_api::files::ObjectState::Replaced => badges.push("replaced"),
+        eb_api::files::ObjectState::Present => {}
+    }
+    if row.access == Access::External {
+        badges.push("external");
+    }
+    if !badges.is_empty() {
+        line.pack_start(
+            &text(&badges.join(" · "), "eb-file-badges"),
+            false,
+            false,
+            0,
+        );
+    }
+    button.add(&line);
+
+    let path = row.path.to_string_lossy().into_owned();
+    let is_current = is_current;
+    let view_weak = Rc::downgrade(view);
+    let open = wiring.open.clone();
+    button.connect_clicked(move |_| {
+        if is_current {
+            // Already the reading on screen: just leave the list.
+            if let Some(view) = view_weak.upgrade() {
+                view.borrow_mut().show_files_list = false;
+                rebuild_files(&view);
+            }
+            return;
+        }
+        open(path.clone());
+    });
+    button
+}
+
+/// The registry list: every reliably reported file, in report order.
+fn files_list(
+    body: &gtk::Box,
+    rows: &[FileRow],
+    current: Option<&str>,
+    wiring: &FilesWiring,
+    view: &Rc<RefCell<ArtifactView>>,
+) {
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroll.set_propagate_natural_width(false);
+    scroll.set_min_content_width(120);
+    class(&scroll, "eb-files-scroll");
+    let column = vbox(0);
+    class(&column, "eb-files-list");
+    if rows.is_empty() {
+        column.pack_start(
+            &text("No files reported for this task yet.", "eb-files-empty"),
+            false,
+            false,
+            0,
+        );
+    }
+    for row in rows {
+        let is_current = current == Some(row.path.to_string_lossy().as_ref());
+        column.pack_start(&file_row(row, is_current, wiring, view), false, false, 0);
+    }
+    scroll.add(&column);
+    body.pack_start(&scroll, true, true, 0);
+}
+
+/// The one-line status under the reading's name: state, version, size and
+/// the update hints — every `ReadStatus` has words, never a blank.
+fn status_line(reading: &FilesReading) -> String {
+    let mut parts = vec![reading.status.label().to_string()];
+    if let Some(version) = reading.version {
+        parts.push(format!("v{version:016x}"));
+    }
+    if let Some(image) = &reading.image {
+        parts.push(format!("{} {}x{}", image.format, image.width, image.height));
+    }
+    if reading.file_size > 0 && reading.shown_bytes < reading.file_size as usize {
+        parts.push(format!(
+            "showing {} of {} bytes",
+            reading.shown_bytes, reading.file_size
+        ));
+    }
+    if reading.object_replaced {
+        parts.push("file was replaced".into());
+    }
+    if reading.pending_update {
+        parts.push("update available".into());
+    }
+    if let Some(detail) = &reading.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(" · ")
+}
+
+/// The current reading: toolbar (back, name, status, actions) over the
+/// snapshot — image, rendered markdown, source text, or the status
+/// explanation when there are no bytes.
+fn reading_page(
+    body: &gtk::Box,
+    reading: &FilesReading,
+    wiring: &FilesWiring,
+    view: &Rc<RefCell<ArtifactView>>,
+) {
+    let column = vbox(0);
+    class(&column, "eb-files-reading");
+
+    // 成品/源码 only exists for markdown with displayable text, and the
+    // mode survives refreshes via `files_md_mode` keyed on the path.
+    let markdown_rendered = reading.is_markdown
+        && reading.text.is_some()
+        && match &view.borrow().files_md_mode {
+            Some((path, rendered)) if *path == reading.path => *rendered,
+            _ => true,
+        };
+    // Quoting maps a guttered source selection back to snapshot lines —
+    // the rendered view has no such mapping, so it cannot quote.
+    let quotable = reading.text.is_some() && !(reading.is_markdown && markdown_rendered);
+
+    let bar = hbox(8);
+    class(&bar, "eb-detail-toolbar");
+
+    let back = icon_button("‹", "eb-icon-mini", "Back to the file list");
+    {
+        let view = Rc::downgrade(view);
+        back.connect_clicked(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.borrow_mut().show_files_list = true;
+                rebuild_files(&view);
+            }
+        });
+    }
+    bar.pack_start(&back, false, false, 0);
+
+    let name = gtk::Label::new(Some(&reading.label));
+    name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    class(&name, "eb-detail-file");
+    bar.pack_start(&name, false, false, 0);
+
+    let status = text(&status_line(reading), "eb-files-status");
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    bar.pack_start(&status, true, true, 0);
+
+    if reading.is_markdown && reading.text.is_some() {
+        let toggle = flat_button("eb-files-md");
+        let label = if markdown_rendered {
+            "源码"
+        } else {
+            "成品"
+        };
+        toggle.set_tooltip_text(Some("Switch between rendered and source view"));
+        toggle.add(&text(label, "eb-files-md-label"));
+        {
+            let view = Rc::downgrade(view);
+            let path = reading.path.clone();
+            let rendered = markdown_rendered;
+            toggle.connect_clicked(move |_| {
+                if let Some(view) = view.upgrade() {
+                    view.borrow_mut().files_md_mode = Some((path.clone(), !rendered));
+                    rebuild_files(&view);
+                }
+            });
+        }
+        bar.pack_end(&toggle, false, false, 0);
+    }
+
+    let copy = icon_button("⧉", "eb-icon-mini", "Copy the snapshot text");
+    {
+        let text = reading.text.clone();
+        copy.connect_clicked(move |button| {
+            let Some(text) = &text else {
+                flash(button, "!", "Nothing to copy");
+                return;
+            };
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            clipboard.set_text(text);
+            clipboard.store();
+            flash(button, "✓", "Copied");
+        });
+    }
+    copy.set_sensitive(reading.text.is_some());
+    bar.pack_end(&copy, false, false, 0);
+
+    let external = icon_button(
+        "↗",
+        "eb-icon-mini",
+        "Open the file on disk with the default app",
+    );
+    {
+        let open_external = wiring.open_external.clone();
+        external.connect_clicked(move |button| {
+            if let Err(reason) = open_external() {
+                flash(button, "!", &reason);
+            }
+        });
+    }
+    bar.pack_end(&external, false, false, 0);
+
+    let reload = icon_button("↻", "eb-icon-mini", "View latest version");
+    {
+        let reload_cb = wiring.reload.clone();
+        reload.connect_clicked(move |_| reload_cb());
+    }
+    bar.pack_end(&reload, false, false, 0);
+
+    let pin_label = if reading.pinned { "Unpin" } else { "Pin" };
+    let pin = flat_button("eb-files-pin");
+    pin.set_tooltip_text(Some("Keep this file; agent writes never move it"));
+    pin.add(&text(pin_label, "eb-files-pin-label"));
+    {
+        let pin_cb = wiring.pin.clone();
+        let pinned = reading.pinned;
+        pin.connect_clicked(move |_| pin_cb(!pinned));
+    }
+    bar.pack_end(&pin, false, false, 0);
+
+    if reading.status == ReadStatus::Unauthorized {
+        let grant = flat_button("eb-files-grant");
+        grant.set_tooltip_text(Some("Authorize this file outside the workspace"));
+        grant.add(&text("Authorize", "eb-files-grant-label"));
+        {
+            let grant_cb = wiring.grant.clone();
+            let path = reading.path.clone();
+            grant.connect_clicked(move |_| grant_cb(path.clone()));
+        }
+        bar.pack_end(&grant, false, false, 0);
+    }
+
+    let quote = icon_button("❝", "eb-icon-mini", "Quote the selection into the chat");
+    quote.set_sensitive(quotable);
+    if !quotable && reading.text.is_some() {
+        quote.set_tooltip_text(Some("Switch to the source view to quote"));
+    }
+    {
+        let view = Rc::downgrade(view);
+        let quote_cb = wiring.quote.clone();
+        quote.connect_clicked(move |button| {
+            let Some(view) = view.upgrade() else { return };
+            let text_view = view.borrow().code_view.clone();
+            let Some(text_view) = text_view else {
+                flash(button, "!", "Nothing to quote");
+                return;
+            };
+            let buffer = buffer_of(&text_view);
+            let Some((start, end)) = buffer.selection_bounds() else {
+                flash(button, "!", "Select text to quote");
+                return;
+            };
+            match selection_range(&buffer, &start, &end) {
+                Some(range) => quote_cb(range),
+                None => flash(button, "!", "Select text to quote"),
+            }
+        });
+    }
+    bar.pack_end(&quote, false, false, 0);
+
+    column.pack_start(&bar, false, false, 0);
+
+    if reading.is_markdown && reading.text.is_some() && !markdown_rendered {
+        // Source mode holds no embedded-image cache: release whatever the
+        // rendered view reported.
+        report_files_aux(wiring, &reading.path, 0);
+    }
+
+    if let Some(image) = &reading.image {
+        view.borrow_mut().code_view = None;
+        let widget = crate::images::widget_for_bytes(&image.bytes);
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        scroll.add(&widget);
+        column.pack_start(&scroll, true, true, 0);
+    } else if let Some(text) = &reading.text {
+        if reading.is_markdown && markdown_rendered {
+            view.borrow_mut().code_view = None;
+            column.pack_start(
+                &markdown_file_view(text, wiring, &reading.path),
+                true,
+                true,
+                0,
+            );
+        } else {
+            let (scroll, text_view) = code(text);
+            view.borrow_mut().code_view = Some(text_view);
+            column.pack_start(&scroll, true, true, 0);
+        }
+    } else {
+        view.borrow_mut().code_view = None;
+        let note = text(
+            reading.detail.as_deref().unwrap_or(reading.status.label()),
+            "eb-files-note",
+        );
+        note.set_line_wrap(true);
+        note.set_margin_start(12);
+        note.set_margin_top(12);
+        note.set_margin_bottom(12);
+        column.pack_start(&note, false, false, 0);
+        column.pack_start(&gtk::Label::new(None), true, true, 0);
+    }
+    body.pack_start(&column, true, true, 0);
+}
+
+/// Report embedded-image decoded bytes to the snapshot budget on an idle
+/// tick — `fill_files` runs while the store is borrowed, so a synchronous
+/// callback would double-borrow it. Path-keyed so a task switch in between
+/// cannot misattribute the charge.
+fn report_files_aux(wiring: &FilesWiring, path: &str, bytes: usize) {
+    let report = wiring.report_aux.clone();
+    let path = path.to_string();
+    gtk::glib::idle_add_local_once(move || report(path, bytes));
+}
+
+/// The 成品 view: rendered markdown in a scroller. Embedded images resolve
+/// through the model (`resolve_image`) — remote/absolute/escaping sources
+/// come back as reason labels, never reads. Decoded bytes are summed and
+/// reported to the snapshot budget; a source-mode or non-markdown rebuild
+/// reports zero so the aux charge cannot linger.
+fn markdown_file_view(source: &Rc<str>, wiring: &FilesWiring, path: &str) -> gtk::ScrolledWindow {
+    let decoded = Rc::new(Cell::new(0usize));
+    let resolve = {
+        let resolve_image = wiring.resolve_image.clone();
+        let decoded = decoded.clone();
+        move |_alt: &str, src: &str| -> gtk::Widget {
+            match resolve_image(src) {
+                Ok(image_path) => {
+                    let (widget, bytes) = crate::images::widget_for_path(&image_path);
+                    decoded.set(decoded.get() + bytes);
+                    widget
+                }
+                Err(reason) => {
+                    let note = text(&format!("Image not shown: {reason}"), "eb-files-note");
+                    note.set_line_wrap(true);
+                    note.set_margin_start(12);
+                    note.set_margin_top(8);
+                    note.set_margin_bottom(8);
+                    note.upcast()
+                }
+            }
+        }
+    };
+    let rendered = crate::markdown::render_file(source, &resolve);
+    report_files_aux(wiring, path, decoded.get());
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroll.add(&rendered);
+    scroll
+}
+
+/// Map a `GtkTextBuffer` selection back to snapshot line/column coordinates.
+/// The code view's buffer is `{number}\t{line}` per row, so the gutter is
+/// subtracted here — the model then slices only bytes the user saw.
+fn selection_range(
+    buffer: &gtk::TextBuffer,
+    start: &gtk::TextIter,
+    end: &gtk::TextIter,
+) -> Option<QuoteRange> {
+    fn position(buffer: &gtk::TextBuffer, iter: &gtk::TextIter) -> Option<(usize, usize)> {
+        let line = iter.line();
+        if line < 0 {
+            return None;
+        }
+        let line_start = buffer.iter_at_line(line);
+        let mut line_end = line_start.clone();
+        line_end.forward_to_line_end();
+        let full = buffer.text(&line_start, &line_end, false)?;
+        let prefix = full.find('\t').map(|i| i + 1).unwrap_or(0);
+        let before = buffer.text(&line_start, iter, false)?;
+        let col = before.chars().count().saturating_sub(prefix);
+        Some((line as usize, col))
+    }
+    let (start_line, start_col) = position(buffer, start)?;
+    let (end_line, end_col) = position(buffer, end)?;
+    Some(QuoteRange {
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    })
+}
+
 /// Measured: 240x32, radius 8, `padding: 0 8px`, 4px gap, 14px/600 when active.
 ///
 /// The tab body is a box rather than a button: the measured close affordance
@@ -465,7 +1162,10 @@ fn toolbar(name: &str, view: &Rc<RefCell<ArtifactView>>) -> gtk::Box {
 /// cannot drift apart. Two side-by-side text views used to stay in step only
 /// while every line measured the same height — ASCII does; CJK falls back to
 /// a taller font and the gutter walked away from the code line by line.
-fn code(source: &str) -> gtk::ScrolledWindow {
+///
+/// Returns the scroller and the text view inside it; the files page keeps
+/// the view so a quote can map the selection back to snapshot coordinates.
+fn code(source: &str) -> (gtk::ScrolledWindow, gtk::TextView) {
     let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     // A non-wrapping text view requests a minimum width equal to its longest
@@ -558,7 +1258,7 @@ fn code(source: &str) -> gtk::ScrolledWindow {
     );
 
     scroll.add(&source_view);
-    scroll
+    (scroll, source_view)
 }
 
 /// The pixel width of the widest line, in the code view's own font.

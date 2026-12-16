@@ -39,12 +39,20 @@ permission. For small edits inside an existing file prefer replace_in_file."
         let write = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
             .and_then(|_| std::fs::write(&path, content));
         match write {
-            Ok(()) => report(
-                ctx,
-                "Ran",
-                format!("Write {raw}"),
-                format!("wrote {} bytes to {raw}", content.len()),
-            ),
+            Ok(()) => {
+                let _ = ctx.sink.send(eb_api::AgentEvent::FileReport {
+                    touches: vec![eb_api::files::FileTouch {
+                        path: raw.clone(),
+                        action: eb_api::files::FileAction::Write,
+                    }],
+                });
+                report(
+                    ctx,
+                    "Ran",
+                    format!("Write {raw}"),
+                    format!("wrote {} bytes to {raw}", content.len()),
+                )
+            }
             Err(error) => report(
                 ctx,
                 "Failed",
@@ -127,6 +135,12 @@ context to make it unique"
         });
         match edit {
             Ok(()) => {
+                let _ = ctx.sink.send(eb_api::AgentEvent::FileReport {
+                    touches: vec![eb_api::files::FileTouch {
+                        path: raw.clone(),
+                        action: eb_api::files::FileAction::Write,
+                    }],
+                });
                 let added = new.lines().count();
                 let removed = old.lines().count();
                 let _ = ctx.sink.send(eb_api::AgentEvent::Block {
@@ -193,6 +207,9 @@ Requires permission; deleting is gated separately from writing."
         };
         let mut results: Vec<String> = Vec::new();
         let mut any_failed = false;
+        // File paths deleted by this call, reported to the artifact
+        // registry as one batch once the loop finishes.
+        let mut deleted: Vec<eb_api::files::FileTouch> = Vec::new();
         for value in paths {
             let Some(raw) = value.as_str() else {
                 continue;
@@ -209,21 +226,34 @@ Requires permission; deleting is gated separately from writing."
                         Err("refusing to delete the workspace root".to_string())
                     } else if path.is_dir() {
                         std::fs::remove_dir_all(&path)
-                            .map(|_| format!("deleted directory {raw}"))
+                            .map(|_| (format!("deleted directory {raw}"), false))
                             .map_err(|error| format!("delete failed: {error}"))
                     } else {
                         std::fs::remove_file(&path)
-                            .map(|_| format!("deleted {raw}"))
+                            .map(|_| (format!("deleted {raw}"), true))
                             .map_err(|error| format!("delete failed: {error}"))
                     }
                 });
             match outcome {
-                Ok(message) => results.push(message),
+                Ok((message, is_file)) => {
+                    if is_file {
+                        deleted.push(eb_api::files::FileTouch {
+                            path: raw.to_string(),
+                            action: eb_api::files::FileAction::Delete,
+                        });
+                    }
+                    results.push(message);
+                }
                 Err(message) => {
                     any_failed = true;
                     results.push(format!("{raw}: {message}"));
                 }
             }
+        }
+        if !deleted.is_empty() {
+            let _ = ctx
+                .sink
+                .send(eb_api::AgentEvent::FileReport { touches: deleted });
         }
         let joined = results.join("\n");
         report(

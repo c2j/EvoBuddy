@@ -22,8 +22,11 @@
 //! both directions.
 
 pub mod contrib;
+pub mod files;
+pub mod media;
 pub mod model;
 pub mod process;
+pub mod reading;
 pub mod rpc;
 
 pub use rutis::CordisError;
@@ -79,6 +82,14 @@ pub enum AgentEvent {
     },
     Artifact {
         artifact: model::Artifact,
+    },
+    /// Files a tool call or agent report reliably identified, for the
+    /// task's artifact file registry. One event may carry several paths
+    /// (a batch delete); each registers on its own. Registration is
+    /// metadata only — it never reads file content and never grants
+    /// access by itself.
+    FileReport {
+        touches: Vec<files::FileTouch>,
     },
     Usage {
         used: u32,

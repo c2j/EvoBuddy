@@ -46,6 +46,7 @@ mod dsh_agent;
 mod ext_plugins_ui;
 mod host;
 mod icons;
+mod images;
 mod lingma_bridge;
 mod markdown;
 mod model;
@@ -727,6 +728,8 @@ fn build_ui(application: &gtk::Application) {
                     name: "demo.py".into(),
                     code: "print('hello')\n".into(),
                 }),
+                files: eb_api::files::FileRegistry::default(),
+                reading: None,
                 // Two files so the tab strip's multi-file path is exercised
                 // by the audit and the screenshots; the newest is selected.
                 artifacts: vec![

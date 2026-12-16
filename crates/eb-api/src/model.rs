@@ -7,6 +7,7 @@
 //! while still rendering the whole message vocabulary.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,14 @@ pub struct Task {
     /// content). The panel shows these as tabs; `artifact` stays the newest
     /// one so the open/reopen logic does not change.
     pub artifacts: Vec<Artifact>,
+    /// The V1 file registry: every file reliably reported for this task,
+    /// merged by canonical target path, with source facts, object state
+    /// and per-object authorization. Runtime-only like `artifacts`.
+    pub files: crate::files::FileRegistry,
+    /// The V1 reading snapshot: the file the right panel is showing, the
+    /// bytes actually read, its content version and the update hints.
+    /// Runtime-only — a restart keeps nothing (issue #54).
+    pub reading: Option<crate::reading::Reading>,
     /// The dsh Session backing this task, once the bridge has bound it.
     pub session_id: Option<String>,
     /// The Workspace this task belongs to. None means unassigned and shown
@@ -316,6 +325,10 @@ pub struct App {
     pub library_query: String,
     /// Last connector test result: (connector name, message).
     pub connector_test: Option<(String, String)>,
+    /// Global cap on reading snapshots across all tasks (count + bytes).
+    pub read_budget: crate::reading::SnapshotBudget,
+    /// Logical clock stamping `Reading::last_viewed` for LRU eviction.
+    pub read_clock: u64,
 }
 
 impl App {
@@ -350,6 +363,8 @@ impl App {
             library_section: 0,
             library_query: String::new(),
             connector_test: None,
+            read_budget: crate::reading::SnapshotBudget::default(),
+            read_clock: 0,
         }
     }
 
@@ -430,6 +445,8 @@ impl App {
             ],
             artifact: None,
             artifacts: Vec::new(),
+            files: crate::files::FileRegistry::default(),
+            reading: None,
             session_id: None,
             workspace_id: None,
             agent_route: None,
@@ -485,6 +502,8 @@ impl App {
             ],
             artifact: None,
             artifacts: Vec::new(),
+            files: crate::files::FileRegistry::default(),
+            reading: None,
             session_id: None,
             workspace_id: None,
             agent_route: None,
@@ -566,6 +585,21 @@ impl App {
             return true;
         }
 
+        // Structured file reports feed the task's file registry. Like the
+        // artifact they live on the task, not the turn.
+        if let AgentEvent::FileReport { touches } = event {
+            let root = self
+                .tasks
+                .get(index)
+                .map(|task| task_file_root(&self.workspaces, task))
+                .unwrap_or_else(fallback_file_root);
+            if let Some(task) = self.tasks.get_mut(index) {
+                task.files.report_all(&root, &touches);
+            }
+            self.note_file_touches(index, &touches);
+            return true;
+        }
+
         // The artifact lives on the task, not the turn; handle it before the
         // mutable borrow of the turn below.
         if let AgentEvent::Artifact { artifact } = event {
@@ -598,6 +632,11 @@ impl App {
         let Some(task) = self.tasks.get_mut(index) else {
             return false;
         };
+        // Root for file reports carried by transcript blocks; resolved
+        // before the turn borrow below. `self.workspaces` is a disjoint
+        // field from the `self.tasks` borrow `task` holds.
+        let file_root = task_file_root(&self.workspaces, task);
+        let mut file_touches: Vec<crate::files::FileTouch> = Vec::new();
         let Some((name, status, blocks, streaming)) =
             task.turns.iter_mut().rev().find_map(|turn| match turn {
                 Turn::Agent {
@@ -645,6 +684,10 @@ impl App {
             }
             AgentEvent::Block { block } => {
                 fold_thoughts(blocks);
+                // Blocks with an explicit path (Diff, read/write tool
+                // rows) are reliable file reports too — external agents
+                // arrive this way rather than through FileReport.
+                file_touches.extend(crate::files::touches_in_block(&block));
                 blocks.push(block);
             }
             AgentEvent::Usage { .. } => unreachable!("handled above"),
@@ -659,7 +702,11 @@ impl App {
                 *status = Some(format!("Failed: {message}"));
             }
             AgentEvent::Artifact { .. } => unreachable!("handled above"),
+            AgentEvent::FileReport { .. } => unreachable!("handled above"),
             AgentEvent::PermissionRequested { .. } => unreachable!("handled above"),
+        }
+        for touch in &file_touches {
+            task.files.report(&file_root, touch);
         }
         if terminal {
             task.started_at = None;
@@ -671,6 +718,8 @@ impl App {
         if failed {
             task.failure_unseen = true;
         }
+        // `task`'s borrow ends above; the reading hints need `&mut self`.
+        self.note_file_touches(index, &file_touches);
         true
     }
 
@@ -678,6 +727,36 @@ impl App {
     /// responder back so the answer reaches the waiting worker.
     pub fn take_pending_permission(&mut self, index: usize) -> Option<PendingPermission> {
         self.tasks.get_mut(index)?.pending_permission.take()
+    }
+
+    /// The task's artifact file entries (the V1 file registry), in report
+    /// order. Empty for tasks and indices that do not exist.
+    pub fn artifact_files(&self, index: usize) -> &[crate::files::FileEntry] {
+        self.tasks
+            .get(index)
+            .map(|task| task.files.entries())
+            .unwrap_or(&[])
+    }
+
+    /// Re-probe the task's file entries against the filesystem, picking up
+    /// deletes, recreations and link retargets since the last report, then
+    /// reconcile the reading's missing/replaced hints with the result.
+    pub fn refresh_artifact_files(&mut self, index: usize) {
+        if let Some(task) = self.tasks.get_mut(index) {
+            task.files.refresh();
+        }
+        self.sync_reading(index);
+    }
+
+    /// The user explicitly authorized one listed file: a single-object
+    /// grant for files outside the workspace. Inside files are already
+    /// authorized by default and need no grant. Returns false when the
+    /// path is not a listed entry or the file is not on disk.
+    pub fn grant_artifact_file(&mut self, index: usize, path: &Path) -> bool {
+        let Some(task) = self.tasks.get_mut(index) else {
+            return false;
+        };
+        task.files.grant(path)
     }
 
     /// Record a completed user + agent turn. Kept for callers/tests that do not
@@ -697,6 +776,21 @@ impl App {
         }
         self.detail_visible = has_artifact;
     }
+}
+
+/// The root a task's file reports resolve against: its workspace root, or
+/// the process directory for unassigned and cross-workspace tasks — the
+/// same fallback the custom model agent's tools use.
+pub(crate) fn task_file_root(workspaces: &[Workspace], task: &Task) -> PathBuf {
+    task.workspace_id
+        .as_deref()
+        .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id))
+        .map(|workspace| PathBuf::from(&workspace.root))
+        .unwrap_or_else(fallback_file_root)
+}
+
+fn fallback_file_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_default()
 }
 
 /// Fold every reasoning block. A thought stays open only while further
@@ -1025,6 +1119,70 @@ mod tests {
         assert_eq!(app.tasks[index].artifacts.len(), 12);
     }
 
+    /// `FileReport` events land on the reporting task's registry only:
+    /// a read-then-write path is one entry with both source facts, a batch
+    /// registers every path, and another task's list stays untouched.
+    #[test]
+    fn file_reports_feed_only_their_own_task_registry() {
+        use crate::files::{FileAction, FileTouch};
+
+        let root = std::env::temp_dir().join(format!("eb-model-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/notes.md"), "hi").unwrap();
+        std::fs::write(root.join("out.bin"), [0u8, 159, 146, 150]).unwrap();
+
+        let mut app = App::new();
+        let mine = app.begin_task("mine").unwrap();
+        let theirs = app.begin_task("theirs").unwrap();
+
+        let touch = |path: &std::path::Path, action| FileTouch {
+            path: path.display().to_string(),
+            action,
+        };
+        app.apply_agent_event(
+            mine,
+            AgentEvent::FileReport {
+                touches: vec![touch(&root.join("src/notes.md"), FileAction::Read)],
+            },
+        );
+        app.apply_agent_event(
+            mine,
+            AgentEvent::FileReport {
+                touches: vec![
+                    touch(&root.join("src/notes.md"), FileAction::Write),
+                    touch(&root.join("out.bin"), FileAction::Write),
+                ],
+            },
+        );
+        app.apply_agent_event(
+            theirs,
+            AgentEvent::FileReport {
+                touches: vec![touch(&root.join("src/notes.md"), FileAction::Write)],
+            },
+        );
+
+        let entries = app.artifact_files(mine);
+        assert_eq!(entries.len(), 2, "read+write merges, the batch adds one");
+        let notes = entries
+            .iter()
+            .find(|entry| entry.path.ends_with("notes.md"))
+            .unwrap();
+        assert!(notes.sources.contains(crate::files::FileSources::READ));
+        assert!(notes.sources.contains(crate::files::FileSources::WRITTEN));
+        // The binary artifact registers as metadata; nothing decodes it.
+        assert!(entries.iter().any(|entry| entry.path.ends_with("out.bin")));
+
+        // The other task reported the same path but keeps its own entry —
+        // reports never leak across tasks.
+        assert_eq!(app.artifact_files(theirs).len(), 1);
+        assert!(app.artifact_files(theirs)[0]
+            .sources
+            .contains(crate::files::FileSources::WRITTEN));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn usage_event_updates_the_task_meter() {
         let mut app = App::new();
@@ -1143,6 +1301,8 @@ mod tests {
             pending_permission: None,
             artifact: None,
             artifacts: Vec::new(),
+            files: crate::files::FileRegistry::default(),
+            reading: None,
             session_id: None,
             workspace_id: None,
             agent_route: None,

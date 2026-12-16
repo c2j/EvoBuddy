@@ -1,0 +1,785 @@
+//! Artifact V1: the per-task file registry behind the right-hand panel.
+//!
+//! Discovery is deliberately narrow (issue #54, acceptance step 1): only
+//! files an agent or tool *reliably* identifies are registered — the
+//! `fs_read`/`fs_write`/`fs_edit` built-ins through
+//! [`AgentEvent::FileReport`](crate::AgentEvent::FileReport), and transcript
+//! blocks that carry an explicit path (`Diff`, `Tool` rows). Nothing scans
+//! the workspace, and command output is never parsed for paths: when the
+//! source cannot be confirmed the file is not guessed.
+//!
+//! Three identities stay distinct:
+//!
+//! - **reported path** — the spelling the tool or agent used; kept on the
+//!   entry for display and debugging, never used for merging;
+//! - **target path** — the canonical path after resolving `.`/`..` and
+//!   symlinks in the existing prefix. Entries merge by this path, so two
+//!   `report.md` files in different directories stay separate rows while a
+//!   symlink and its target share one;
+//! - **object identity** — the file-system object (`dev`+`ino` on unix,
+//!   volume+index on Windows), used only to detect replacement. It is not
+//!   a content version.
+//!
+//! Authorization is per object, not per report: inside the task workspace
+//! the default allows preview; outside, only a user grant bound to the
+//! current object id opens the file. An agent report never grants access,
+//! and a replaced object does not inherit the old grant.
+
+use std::path::{Component, Path, PathBuf};
+
+/// What one reliable report did with the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileAction {
+    /// The file was read (`read_file`, a `Read` tool row).
+    Read,
+    /// The file was created or modified (`write_file`, `replace_in_file`,
+    /// a `Diff` block, write-ish tool rows).
+    Write,
+    /// The file was deleted (`delete_files`).
+    Delete,
+}
+
+/// One file a tool call or agent report reliably identified. `path` is the
+/// path as reported — relative paths resolve against the task workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTouch {
+    pub path: String,
+    pub action: FileAction,
+}
+
+/// Source facts an entry accumulates. A path first `Read` then `Write` is
+/// one entry carrying both facts.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct FileSources(u8);
+
+impl FileSources {
+    pub const READ: FileSources = FileSources(1 << 0);
+    pub const WRITTEN: FileSources = FileSources(1 << 1);
+
+    pub fn contains(self, flag: FileSources) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    fn insert(&mut self, flag: FileSources) {
+        self.0 |= flag.0;
+    }
+}
+
+/// Where the entry's current filesystem object stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjectState {
+    /// The last probe found the reported object in place.
+    Present,
+    /// The path does not resolve to a file right now. Kept on the list —
+    /// V1 does not infer renames, so an old path simply reads as missing.
+    Missing,
+    /// The path exists again but is a different filesystem object than the
+    /// one first observed: deleted and recreated, or a link retargeted onto
+    /// a new file. The old object's state and grant do not carry over.
+    Replaced,
+}
+
+/// Identity of the filesystem object behind a path. Detects replacement;
+/// it says nothing about content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ObjectId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Whether the entry may be previewed/opened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// The canonical target is inside the task workspace: default preview.
+    Workspace,
+    /// Outside the workspace, and the user granted this exact object.
+    Granted,
+    /// Outside the workspace with no live grant. Agent reports never land
+    /// here as authorized — listing the row is allowed, reading is not.
+    External,
+}
+
+/// One logical file in a task's artifact list.
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    /// Canonical target path — the logical identity entries merge by.
+    pub path: PathBuf,
+    /// Distinct reported spellings seen for this entry, oldest first.
+    pub reported: Vec<String>,
+    /// Which source facts were reliably reported (read / written).
+    pub sources: FileSources,
+    /// Object state from the last probe.
+    pub state: ObjectState,
+    /// The object first observed for this entry; `object` differing from it
+    /// is what `Replaced` means.
+    pub origin: Option<ObjectId>,
+    /// The object observed most recently.
+    pub object: Option<ObjectId>,
+    /// The object the user explicitly authorized, when outside the
+    /// workspace. Compared against `object` on every access check, so a
+    /// replaced file silently loses the grant.
+    grant: Option<ObjectId>,
+}
+
+impl FileEntry {
+    /// Whether this entry may be previewed or opened right now.
+    pub fn access(&self, root: &Path) -> Access {
+        if self.path.starts_with(root) {
+            Access::Workspace
+        } else if self.object.is_some() && self.grant == self.object {
+            Access::Granted
+        } else {
+            Access::External
+        }
+    }
+
+    /// Row label: workspace-relative when inside, full path when outside —
+    /// two `report.md` files in different directories stay distinguishable.
+    pub fn label(&self, root: &Path) -> String {
+        match self.path.strip_prefix(root) {
+            Ok(rest) if !rest.as_os_str().is_empty() => rest.display().to_string(),
+            _ => self.path.display().to_string(),
+        }
+    }
+}
+
+/// What one filesystem probe found.
+pub(crate) enum Probe {
+    Missing,
+    Present {
+        is_dir: bool,
+        object: Option<ObjectId>,
+    },
+    /// Stat failed for a reason other than absence; the entry keeps its
+    /// last known state rather than guessing.
+    Unknown,
+}
+
+pub(crate) fn probe(path: &Path) -> Probe {
+    match std::fs::metadata(path) {
+        Ok(meta) => Probe::Present {
+            is_dir: meta.is_dir(),
+            object: object_id(path),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
+        Err(_) => Probe::Unknown,
+    }
+}
+
+/// Filesystem object identity. Unix reads `dev`+`ino` from metadata;
+/// Windows opens the file and asks `GetFileInformationByHandle`, matching
+/// `preview_session::file_identity` (the stable `MetadataExt` index APIs
+/// are not available there).
+pub(crate) fn object_id(path: &Path) -> Option<ObjectId> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        use std::os::unix::fs::MetadataExt;
+        Some(ObjectId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        Some(ObjectId {
+            dev: u64::from(info.dwVolumeSerialNumber),
+            ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Lexically normalize an absolute path: drop `.` and resolve `..` against
+/// preceding components without touching the filesystem, so a path that
+/// does not exist yet still lands on a stable spelling.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalize `path`; when it (or its tail) does not exist yet,
+/// canonicalize the longest existing ancestor and re-append the missing
+/// tail — the same trick `tools::resolve_in` uses for not-yet-written
+/// files. Symlinks in the existing prefix resolve here, which is what
+/// makes a reported link merge into its target's entry.
+pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut existing = path.to_path_buf();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let base = existing.canonicalize().unwrap_or(existing);
+    missing
+        .into_iter()
+        .rev()
+        .fold(base, |acc, part| acc.join(part))
+}
+
+/// Resolve a reported path against the workspace root to its canonical
+/// target path. Returns `None` for an empty report.
+pub(crate) fn resolve_reported(root: &Path, reported: &str) -> Option<PathBuf> {
+    let raw = reported.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    Some(canonicalize_lenient(&normalize(&joined)))
+}
+
+/// The canonical workspace root entries are judged against. Falls back to
+/// the lexical path when the root itself cannot be canonicalized.
+pub(crate) fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// A task's artifact file list. Runtime-only: never persisted, matching
+/// `Task::artifacts` (a restart starts empty).
+#[derive(Clone, Debug, Default)]
+pub struct FileRegistry {
+    /// Canonical workspace root, fixed by the first report. `None` until a
+    /// file is reported; authorization then treats everything as external.
+    root: Option<PathBuf>,
+    entries: Vec<FileEntry>,
+}
+
+impl FileRegistry {
+    /// Register one reliable report. `root` is the task workspace root the
+    /// reported relative paths resolve against.
+    pub fn report(&mut self, root: &Path, touch: &FileTouch) {
+        self.root = Some(canonical_root(root));
+        let Some(path) = resolve_reported(root, &touch.path) else {
+            return;
+        };
+        // A directory is not a file; a report that lands on one does not
+        // become an artifact row.
+        if matches!(probe(&path), Probe::Present { is_dir: true, .. }) {
+            return;
+        }
+        let index = match self.entries.iter().position(|e| e.path == path) {
+            Some(index) => index,
+            None => {
+                self.entries.push(FileEntry {
+                    path: path.clone(),
+                    reported: Vec::new(),
+                    sources: FileSources::default(),
+                    state: ObjectState::Missing,
+                    origin: None,
+                    object: None,
+                    grant: None,
+                });
+                self.entries.len() - 1
+            }
+        };
+        {
+            let entry = &mut self.entries[index];
+            if !entry.reported.iter().any(|seen| seen == &touch.path) && entry.reported.len() < 8 {
+                entry.reported.push(touch.path.clone());
+            }
+            if touch.action == FileAction::Delete {
+                // The object is gone as far as the report is concerned; keep
+                // `origin`/`object` so a later recreation reads as
+                // `Replaced`, and keep any grant — `access` already requires
+                // the grant to match the live object.
+                entry.state = ObjectState::Missing;
+                return;
+            }
+            entry.sources.insert(match touch.action {
+                FileAction::Read => FileSources::READ,
+                FileAction::Write => FileSources::WRITTEN,
+                FileAction::Delete => unreachable!("handled above"),
+            });
+        }
+        self.observe(index);
+    }
+
+    /// Register a batch of reports from one event; each path is its own
+    /// entry, in report order.
+    pub fn report_all(&mut self, root: &Path, touches: &[FileTouch]) {
+        for touch in touches {
+            self.report(root, touch);
+        }
+    }
+
+    /// Re-probe every entry against the filesystem: picks up deletes,
+    /// recreations and link retargets that happened since the last report.
+    pub fn refresh(&mut self) {
+        for index in 0..self.entries.len() {
+            self.observe(index);
+        }
+    }
+
+    /// The user explicitly authorized the file at `reported` — a single
+    /// object grant, bound to the object observed now. Returns false when
+    /// no such entry exists or the file is not currently on disk.
+    pub fn grant(&mut self, reported: &Path) -> bool {
+        let Some(root) = self.root.clone() else {
+            return false;
+        };
+        let Some(path) = resolve_reported(&root, &reported.to_string_lossy()) else {
+            return false;
+        };
+        let Some(index) = self.entries.iter().position(|e| e.path == path) else {
+            return false;
+        };
+        match probe(&self.entries[index].path) {
+            Probe::Present {
+                object: Some(object),
+                ..
+            } => {
+                self.entries[index].grant = Some(object);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn entries(&self) -> &[FileEntry] {
+        &self.entries
+    }
+
+    /// The canonical root entries are judged against, once reports have
+    /// fixed it.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Fold the latest probe into the entry's object state.
+    fn observe(&mut self, index: usize) {
+        let path = self.entries[index].path.clone();
+        match probe(&path) {
+            Probe::Missing => self.entries[index].state = ObjectState::Missing,
+            Probe::Unknown => {}
+            Probe::Present { is_dir, object } => {
+                if is_dir {
+                    // A file replaced by a directory at the same path is
+                    // not the reported object anymore.
+                    self.entries[index].state = ObjectState::Missing;
+                    return;
+                }
+                let entry = &mut self.entries[index];
+                match object {
+                    Some(object) => {
+                        if entry.origin.is_none() {
+                            entry.origin = Some(object);
+                        }
+                        entry.object = Some(object);
+                        entry.state = if entry.origin == Some(object) {
+                            ObjectState::Present
+                        } else {
+                            ObjectState::Replaced
+                        };
+                    }
+                    // No stable object id on this platform: presence is
+                    // all we can say.
+                    None => entry.state = ObjectState::Present,
+                }
+            }
+        }
+    }
+}
+
+/// Source facts a transcript block reliably carries, for agents whose
+/// events arrive as `Block`s rather than `FileReport`s.
+///
+/// `Diff` blocks always mean a write. `Tool` rows only count when they
+/// succeeded (`status == "Ran"`) and the title's verb is a known
+/// read/write/delete word — anything else is not guessed. `Exec` output
+/// is never scanned for paths.
+pub fn touches_in_block(block: &crate::model::Block) -> Vec<FileTouch> {
+    use crate::model::Block;
+    let mut touches = Vec::new();
+    match block {
+        Block::Diff { path, .. } => touches.push(FileTouch {
+            path: path.clone(),
+            action: FileAction::Write,
+        }),
+        Block::Tool {
+            status,
+            primary,
+            path: Some(path),
+            ..
+        } if status == "Ran" => {
+            if let Some(action) = tool_row_action(primary) {
+                touches.push(FileTouch {
+                    path: path.clone(),
+                    action,
+                });
+            }
+        }
+        Block::Group { blocks, .. } => {
+            for nested in blocks {
+                touches.extend(touches_in_block(nested));
+            }
+        }
+        _ => {}
+    }
+    touches
+}
+
+/// The file action a successful tool row's title verb implies, or `None`
+/// when the verb does not identify one.
+fn tool_row_action(primary: &str) -> Option<FileAction> {
+    let verb = primary.split_whitespace().next()?;
+    match verb {
+        "Read" | "Viewed" | "Opened" => Some(FileAction::Read),
+        "Write" | "Wrote" | "Edit" | "Edited" | "Create" | "Created" | "Replace" | "Replaced" => {
+            Some(FileAction::Write)
+        }
+        "Delete" | "Deleted" | "Remove" | "Removed" => Some(FileAction::Delete),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("eb-files-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &str, action: FileAction) -> FileTouch {
+        FileTouch {
+            path: path.to_string(),
+            action,
+        }
+    }
+
+    #[test]
+    fn same_name_in_different_directories_stays_separate() {
+        let root = tempdir("same-name");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/report.md"), "one").unwrap();
+        std::fs::write(root.join("b/report.md"), "two").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("a/report.md", FileAction::Write));
+        registry.report(&root, &touch("b/report.md", FileAction::Write));
+
+        assert_eq!(registry.entries().len(), 2);
+        let labels: Vec<String> = registry
+            .entries()
+            .iter()
+            .map(|entry| entry.label(registry.root().unwrap()))
+            .collect();
+        assert_eq!(labels, ["a/report.md", "b/report.md"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn read_then_write_merges_into_one_entry_with_both_facts() {
+        let root = tempdir("read-write");
+        std::fs::write(root.join("notes.md"), "v1").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("notes.md", FileAction::Read));
+        std::fs::write(root.join("notes.md"), "v2").unwrap();
+        registry.report(&root, &touch("notes.md", FileAction::Write));
+
+        assert_eq!(registry.entries().len(), 1);
+        let entry = &registry.entries()[0];
+        assert!(entry.sources.contains(FileSources::READ));
+        assert!(entry.sources.contains(FileSources::WRITTEN));
+        assert_eq!(entry.state, ObjectState::Present);
+        assert_eq!(entry.access(registry.root().unwrap()), Access::Workspace);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_batch_report_registers_every_path() {
+        let root = tempdir("batch");
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let mut registry = FileRegistry::default();
+        registry.report_all(
+            &root,
+            &[
+                touch("one.txt", FileAction::Delete),
+                touch("two.txt", FileAction::Write),
+                touch("three.txt", FileAction::Read),
+            ],
+        );
+        assert_eq!(registry.entries().len(), 3);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_binary_product_is_registered_without_being_decoded() {
+        let root = tempdir("binary");
+        let bytes: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        std::fs::write(root.join("logo.png"), &bytes).unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("logo.png", FileAction::Write));
+
+        assert_eq!(registry.entries().len(), 1);
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.path, root.join("logo.png").canonicalize().unwrap());
+        assert_eq!(entry.state, ObjectState::Present);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn delete_then_recreate_marks_replaced_and_drops_the_grant() {
+        let root = tempdir("replaced");
+        let outside = tempdir("replaced-outside");
+        let target = outside.join("data.bin");
+        std::fs::write(&target, b"first").unwrap();
+
+        let mut registry = FileRegistry::default();
+        // Report through a path outside the workspace: needs a grant.
+        registry.report(
+            &root,
+            &touch(&target.display().to_string(), FileAction::Write),
+        );
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::External
+        );
+        assert!(registry.grant(&target));
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::Granted
+        );
+
+        // Delete and recreate: a different filesystem object.
+        std::fs::remove_file(&target).unwrap();
+        registry.report(
+            &root,
+            &touch(&target.display().to_string(), FileAction::Delete),
+        );
+        assert_eq!(registry.entries()[0].state, ObjectState::Missing);
+        std::fs::write(&target, b"second").unwrap();
+        registry.refresh();
+
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Replaced);
+        assert_eq!(
+            entry.access(registry.root().unwrap()),
+            Access::External,
+            "the old object's grant must not transfer"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_link_is_judged_against_the_new_target() {
+        let root = tempdir("link");
+        let outside = tempdir("link-outside");
+        std::fs::write(root.join("inside.txt"), "in").unwrap();
+        std::fs::write(outside.join("away.txt"), "out").unwrap();
+        let link = root.join("current.txt");
+        std::os::unix::fs::symlink(root.join("inside.txt"), &link).unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("current.txt", FileAction::Read));
+        // The link resolves to the in-workspace target: one merged entry,
+        // workspace-authorized.
+        assert_eq!(registry.entries().len(), 1);
+        assert_eq!(
+            registry.entries()[0].path,
+            root.join("inside.txt").canonicalize().unwrap()
+        );
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::Workspace
+        );
+
+        // Retarget outside the workspace: the next report resolves to the
+        // outside target, which is unauthorized until the user grants it.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.join("away.txt"), &link).unwrap();
+        registry.report(&root, &touch("current.txt", FileAction::Read));
+
+        assert_eq!(registry.entries().len(), 2);
+        let outside_canonical = outside.canonicalize().unwrap();
+        let outside_entry = registry
+            .entries()
+            .iter()
+            .find(|entry| entry.path.starts_with(&outside_canonical))
+            .expect("the retargeted link reports its real target");
+        assert_eq!(
+            outside_entry.access(registry.root().unwrap()),
+            Access::External
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn workspace_files_default_to_preview_and_outside_files_need_a_grant() {
+        let root = tempdir("access");
+        let outside = tempdir("access-outside");
+        std::fs::write(root.join("inner.txt"), "in").unwrap();
+        std::fs::write(outside.join("outer.txt"), "out").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(&root, &touch("inner.txt", FileAction::Write));
+        registry.report(
+            &root,
+            &touch(
+                &outside.join("outer.txt").display().to_string(),
+                FileAction::Write,
+            ),
+        );
+
+        let granted = registry.grant(&outside.join("outer.txt"));
+        assert!(granted);
+        let root_canon = registry.root().unwrap();
+        for entry in registry.entries() {
+            let want = if entry.path.starts_with(root_canon) {
+                Access::Workspace
+            } else {
+                Access::Granted
+            };
+            assert_eq!(entry.access(root_canon), want, "{}", entry.path.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn an_agent_report_is_not_an_authorization() {
+        let root = tempdir("no-grant");
+        let outside = tempdir("no-grant-outside");
+        std::fs::write(outside.join("secret.txt"), "shh").unwrap();
+
+        let mut registry = FileRegistry::default();
+        // Even a Write report for an outside path stays unauthorized.
+        registry.report(
+            &root,
+            &touch(
+                &outside.join("secret.txt").display().to_string(),
+                FileAction::Write,
+            ),
+        );
+        registry.refresh();
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Present);
+        assert_eq!(entry.access(registry.root().unwrap()), Access::External);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn touches_from_blocks_cover_diff_and_known_tool_verbs() {
+        use crate::model::{Block, DiffLine};
+        let diff = Block::Diff {
+            path: "out.rs".into(),
+            added: 1,
+            removed: 0,
+            lines: vec![DiffLine::Add("x".into())],
+        };
+        assert_eq!(
+            touches_in_block(&diff),
+            vec![FileTouch {
+                path: "out.rs".into(),
+                action: FileAction::Write
+            }]
+        );
+
+        let read = Block::Tool {
+            status: "Ran".into(),
+            primary: "Read src/main.rs".into(),
+            detail: None,
+            path: Some("src/main.rs".into()),
+        };
+        assert_eq!(
+            touches_in_block(&read),
+            vec![FileTouch {
+                path: "src/main.rs".into(),
+                action: FileAction::Read
+            }]
+        );
+
+        // A failed call and an unknown verb register nothing.
+        let failed = Block::Tool {
+            status: "Failed".into(),
+            primary: "Write x".into(),
+            detail: None,
+            path: Some("x".into()),
+        };
+        let searched = Block::Tool {
+            status: "Ran".into(),
+            primary: "Search \"foo\" in .".into(),
+            detail: None,
+            path: Some(".".into()),
+        };
+        assert!(touches_in_block(&failed).is_empty());
+        assert!(touches_in_block(&searched).is_empty());
+    }
+
+    #[test]
+    fn reported_paths_from_other_tasks_stay_out() {
+        // The registry is per task; nothing here merges across instances.
+        let root = tempdir("isolation-a");
+        let other = tempdir("isolation-b");
+        let mut mine = FileRegistry::default();
+        let mut theirs = FileRegistry::default();
+        mine.report(&root, &touch("a.txt", FileAction::Write));
+        theirs.report(&other, &touch("b.txt", FileAction::Write));
+        assert_eq!(mine.entries().len(), 1);
+        assert_eq!(theirs.entries().len(), 1);
+        assert_ne!(mine.entries()[0].path, theirs.entries()[0].path);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn spelling_variants_merge_into_one_entry() {
+        let root = tempdir("spellings");
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        let mut registry = FileRegistry::default();
+        for spelling in ["f.txt", "./f.txt", "sub/../f.txt"] {
+            registry.report(&root, &touch(spelling, FileAction::Read));
+        }
+        assert_eq!(registry.entries().len(), 1);
+        assert!(registry.entries()[0].reported.len() <= 8);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

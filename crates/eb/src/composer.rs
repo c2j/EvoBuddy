@@ -425,6 +425,23 @@ impl Composer {
         self.view.grab_focus();
     }
 
+    /// Append `value` to the draft, separated from existing text by a blank
+    /// line. Used by artifact quoting: the selection lands in the input box
+    /// for the user to edit and send — never auto-sent.
+    pub fn append(&self, value: &str) {
+        let buffer = buffer_of(&self.view);
+        let existing = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        let combined = if existing.trim().is_empty() {
+            value.to_string()
+        } else {
+            format!("{existing}\n\n{value}")
+        };
+        self.fill(&combined);
+    }
+
     /// Click the send/stop button programmatically. The fake-agent harness uses
     /// this to exercise the same path a user's click takes.
     pub fn click_send(&self) {

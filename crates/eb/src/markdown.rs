@@ -30,6 +30,36 @@ pub fn render(value: &str) -> gtk::Box {
             Chunk::Table { header, rows } => {
                 root.pack_start(&table_block(&header, &rows), false, false, 0);
             }
+            Chunk::Image { .. } => {}
+        }
+    }
+    root
+}
+
+/// Render a workspace file's markdown for the artifact panel's 成品 view.
+/// `resolve` maps an image `src` to a widget — the caller owns
+/// authorization and decoding, so this module never touches the
+/// filesystem. Images only resolve when the file view opted in; chat
+/// [`render`] keeps them off.
+pub fn render_file(value: &str, resolve: &dyn Fn(&str, &str) -> gtk::Widget) -> gtk::Box {
+    let root = wrap_column(9);
+    class(&root, "eb-markdown-file");
+    for chunk in parse_with(value, true) {
+        match chunk {
+            Chunk::Text(segs) => {
+                let view = markdown_view();
+                fill_view(&view, &segs);
+                root.pack_start(&view, false, false, 0);
+            }
+            Chunk::Code { language, body } => {
+                root.pack_start(&code_block(&language, &body), false, false, 0);
+            }
+            Chunk::Table { header, rows } => {
+                root.pack_start(&table_block(&header, &rows), false, false, 0);
+            }
+            Chunk::Image { alt, src } => {
+                root.pack_start(&resolve(&alt, &src), false, false, 0);
+            }
         }
     }
     root
@@ -57,6 +87,9 @@ enum Chunk {
         header: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    /// A whole-line `![alt](src)` image. Only produced when the caller
+    /// opted in via [`parse_with`]; chat messages never carry one.
+    Image { alt: String, src: String },
 }
 
 /// Replace the buffer of an existing markdown text view. Returns false when
@@ -193,6 +226,10 @@ fn seg_markup(seg: &Seg) -> String {
 }
 
 fn parse(value: &str) -> Vec<Chunk> {
+    parse_with(value, false)
+}
+
+fn parse_with(value: &str, allow_images: bool) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut segs = Vec::new();
     let mut paragraph = Vec::new();
@@ -242,6 +279,14 @@ fn parse(value: &str) -> Vec<Chunk> {
             position += 1;
             continue;
         }
+        if allow_images {
+            if let Some((alt, src)) = image_line(trimmed) {
+                flush_text(&mut chunks, &mut segs, &mut paragraph);
+                chunks.push(Chunk::Image { alt, src });
+                position += 1;
+                continue;
+            }
+        }
         // A markdown table: `|` row followed by a `|---|---|` separator.
         if trimmed.trim_start().starts_with('|') {
             if let Some((chunk, consumed)) = parse_table(&lines, position) {
@@ -289,6 +334,22 @@ fn parse(value: &str) -> Vec<Chunk> {
     }
     flush_text(&mut chunks, &mut segs, &mut paragraph);
     chunks
+}
+
+/// A line that is *only* `![alt](src)` — inline images inside a sentence
+/// stay literal text, matching what the file view can place as a widget.
+fn image_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("![")?;
+    if !rest.ends_with(')') {
+        return None;
+    }
+    let close = rest.find("](")?;
+    let src = &rest[close + 2..rest.len() - 1];
+    if src.trim().is_empty() {
+        return None;
+    }
+    Some((rest[..close].to_string(), src.to_string()))
 }
 
 /// The table grammar needs each row on its own line, but streamed model text

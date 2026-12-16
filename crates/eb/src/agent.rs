@@ -1659,6 +1659,8 @@ mod tests {
             ],
             artifact: None,
             artifacts: Vec::new(),
+            files: eb_api::files::FileRegistry::default(),
+            reading: None,
             session_id: None,
             workspace_id: None,
             agent_route: Some("acp:grok".into()),

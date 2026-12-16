@@ -295,9 +295,11 @@ pub(crate) fn detail_should_open(
     on_task: bool,
     session_has_docs: bool,
     tool_preview_for_task: bool,
+    has_files: bool,
 ) -> bool {
     detail_visible
         && (has_artifact
+            || has_files
             || match mode {
                 PreviewMode::WebView => on_task && session_has_docs,
                 PreviewMode::Native | PreviewMode::StickyNative => tool_preview_for_task,
@@ -1434,6 +1436,15 @@ pub fn build(
                         eprintln!("[evobuddy] tool row: cannot resolve {raw}");
                         return;
                     };
+                    // The same open feeds the V1 reading snapshot: versioned
+                    // bytes the files page can quote, at the explicit 5 MiB
+                    // cap. The legacy preview below is unchanged.
+                    app.open_reading(
+                        index,
+                        &path,
+                        eb_api::reading::ReadIntent::Explicit,
+                        &eb_api::reading::FsBackend,
+                    );
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().to_string())
@@ -1531,12 +1542,139 @@ pub fn build(
             }
         })
     };
+    // The files page's store callbacks. Every one is an explicit user action,
+    // so the model only ever sees intentional opens/reloads/quotes — agent
+    // writes can set hints but never reach these paths.
+    let files_wiring = detail::FilesWiring {
+        open: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: String| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                // Row badges reflect the last probe; refresh before the open
+                // so a file deleted since the last report reads as missing.
+                app.refresh_artifact_files(index);
+                app.open_reading(
+                    index,
+                    std::path::Path::new(&path),
+                    eb_api::reading::ReadIntent::Explicit,
+                    &eb_api::reading::FsBackend,
+                );
+                app.artifact_dismissed = false;
+                app.detail_visible = true;
+                drop(app);
+                refresher.request();
+            })
+        },
+        reload: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move || {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                app.view_reading_latest(index, &eb_api::reading::FsBackend);
+                drop(app);
+                refresher.request();
+            })
+        },
+        pin: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |pinned: bool| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                app.set_reading_pinned(index, pinned);
+                drop(app);
+                refresher.request();
+            })
+        },
+        quote: {
+            let store = store.clone();
+            let composer = chat_composer.clone();
+            Rc::new(move |range: eb_api::reading::QuoteRange| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                if let Some(quote) = app.quote_reading(index, range) {
+                    composer.append(&quote.insert);
+                }
+            })
+        },
+        grant: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: String| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                if app.grant_artifact_file(index, std::path::Path::new(&path)) {
+                    // Authorized: open it right away so the click does not
+                    // dead-end on the same Unauthorized status.
+                    app.open_reading(
+                        index,
+                        std::path::Path::new(&path),
+                        eb_api::reading::ReadIntent::Explicit,
+                        &eb_api::reading::FsBackend,
+                    );
+                    app.artifact_dismissed = false;
+                    app.detail_visible = true;
+                }
+                drop(app);
+                refresher.request();
+            })
+        },
+        resolve_image: {
+            let store = store.clone();
+            Rc::new(move |src: &str| {
+                let app = store.borrow();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                app.markdown_image(index, src)
+            })
+        },
+        open_external: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move || {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                // Probe first so a file deleted since the last report is
+                // refused here, not by the OS opener.
+                app.refresh_artifact_files(index);
+                let path = app.external_open_target(index)?;
+                drop(app);
+                spawn_external(&path)?;
+                refresher.request();
+                Ok(())
+            })
+        },
+        report_aux: {
+            let store = store.clone();
+            Rc::new(move |path: String, bytes: usize| {
+                let mut app = store.borrow_mut();
+                app.set_reading_aux(std::path::Path::new(&path), bytes);
+            })
+        },
+    };
     let detail = detail::build(
         &detail::Wiring {
             close: hide_detail.clone(),
             tab_close: close_tab,
             expand: maximise,
             plugin: open_feedback,
+            files: files_wiring,
         },
         contribs,
     );
@@ -2574,6 +2712,14 @@ impl Views {
             .clone()
             .filter(|_| app.tool_preview_task == current_task);
         let mut has_docs = session_has_docs();
+        // The V1 registry rows and the task's current reading feed the files
+        // page. Rows are small; the reading borrows the store.
+        let file_rows: Vec<eb_api::reading::FileRow> = current_task
+            .map(|index| app.artifact_file_rows(index))
+            .unwrap_or_default();
+        let has_reading = current_task
+            .is_some_and(|index| app.tasks.get(index).is_some_and(|task| task.reading.is_some()));
+        let has_files = !file_rows.is_empty() || has_reading;
         let mut open = detail_should_open(
             app.detail_visible,
             has_artifact,
@@ -2581,6 +2727,7 @@ impl Views {
             current_task.is_some(),
             has_docs,
             preview.is_some(),
+            has_files,
         ) && !workbench_takeover;
         let was_open = self.detail.root.is_visible();
         if open && !was_open {
@@ -2589,7 +2736,11 @@ impl Views {
             // size-allocate retries if this show has not allocated yet.
             self.detail.root.set_visible(true);
         }
-        let mut show_webview = open && app.preview_mode == PreviewMode::WebView && has_docs;
+        // The files page is native UI: while it owns the body the web view
+        // stays hidden even in WebView mode.
+        let files_page = detail::page(&self.detail) == detail::PanelPage::Files;
+        let mut show_webview =
+            open && app.preview_mode == PreviewMode::WebView && has_docs && !files_page;
         if show_webview {
             detail::detach_native_body(&self.detail);
             if let Some(reason) = crate::preview_host::take_fallback() {
@@ -2612,6 +2763,7 @@ impl Views {
                     current_task.is_some(),
                     has_docs,
                     preview.is_some(),
+                    has_files,
                 ) && !workbench_takeover;
             } else {
                 if let Some(settings) = gtk::Settings::default() {
@@ -2623,9 +2775,30 @@ impl Views {
                 crate::preview_host::wake();
             }
         }
+        // Page auto-selection: the files page appears on its own when it is
+        // the only content (a task that only reported files), and drops back
+        // when the registry empties. An explicit toggle is not second-guessed
+        // while real content exists for the other page.
+        if detail::page(&self.detail) == detail::PanelPage::Files && !has_files {
+            detail::set_page(&self.detail, detail::PanelPage::Artifacts);
+        } else if detail::page(&self.detail) == detail::PanelPage::Artifacts
+            && has_files
+            && !has_artifact
+            && preview.is_none()
+            && !show_webview
+        {
+            detail::set_page(&self.detail, detail::PanelPage::Files);
+        }
+        let files_page = detail::page(&self.detail) == detail::PanelPage::Files;
         if show_webview {
             // The host was presented above. The native editor stays detached.
         } else if open {
+            if files_page {
+                let current_reading =
+                    current_task.and_then(|index| app.reading(index));
+                detail::fill_files(&self.detail, &file_rows, current_reading);
+                detail::show_host(&self.detail, false);
+            } else {
             detail::show_native_chrome(&self.detail);
             // The tab strip shows every file the task has written; the
             // newest one arrives selected. A preview replaces the strip with
@@ -2664,6 +2837,7 @@ impl Views {
             // `fill` ends in `show_all`, which would reveal a host hidden
             // earlier. Hide it after the native editor is in place.
             detail::show_host(&self.detail, false);
+            }
         } else {
             detail::show_host(&self.detail, false);
         }
@@ -3105,6 +3279,23 @@ fn clear_children(container: &gtk::Box) {
     while let Some(child) = container.children().first() {
         container.remove(child);
     }
+}
+
+/// Hand a path the model already authorized and identity-checked to the OS
+/// default app. argv array, never a shell string — a filename cannot
+/// inject arguments.
+fn spawn_external(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not open the file externally: {error}"))
 }
 
 fn fill_catalog(container: &gtk::Box, refresher: &Refresher, store: &Store) {
@@ -4601,6 +4792,7 @@ mod tests {
             PreviewMode::WebView,
             true,
             true,
+            false,
             false
         ));
         assert!(!detail_should_open(
@@ -4609,7 +4801,8 @@ mod tests {
             PreviewMode::WebView,
             true,
             false,
-            true
+            true,
+            false
         ));
         assert!(!detail_should_open(
             true,
@@ -4617,6 +4810,7 @@ mod tests {
             PreviewMode::WebView,
             false,
             true,
+            false,
             false
         ));
         assert!(detail_should_open(
@@ -4624,6 +4818,7 @@ mod tests {
             true,
             PreviewMode::WebView,
             true,
+            false,
             false,
             false
         ));
@@ -4633,7 +4828,8 @@ mod tests {
             PreviewMode::Native,
             true,
             false,
-            true
+            true,
+            false
         ));
         assert!(!detail_should_open(
             true,
@@ -4641,6 +4837,7 @@ mod tests {
             PreviewMode::Native,
             true,
             true,
+            false,
             false
         ));
         assert!(detail_should_open(
@@ -4649,7 +4846,8 @@ mod tests {
             PreviewMode::StickyNative,
             true,
             true,
-            true
+            true,
+            false
         ));
         assert!(!detail_should_open(
             false,
@@ -4657,6 +4855,27 @@ mod tests {
             PreviewMode::WebView,
             true,
             true,
+            true,
+            true
+        ));
+        // Registry files alone keep the panel open in every mode: the files
+        // page is native UI and does not need an artifact or docs.
+        assert!(detail_should_open(
+            true,
+            false,
+            PreviewMode::WebView,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(detail_should_open(
+            true,
+            false,
+            PreviewMode::Native,
+            true,
+            false,
+            false,
             true
         ));
     }
