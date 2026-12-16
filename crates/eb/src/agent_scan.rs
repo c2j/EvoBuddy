@@ -8,19 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Which tier of the manifest a hit belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier {
-    /// A routable entry.
-    Agent,
-    /// A scan-hint entry: reported, never routed.
-    Candidate,
-}
-
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub id: &'static str,
-    pub tier: Tier,
     pub path: PathBuf,
 }
 
@@ -44,6 +34,9 @@ impl Report {
     /// A candidate is reported when its own ACP entry point is on disk, or when
     /// the CLI it adapts is — the settings page then says which one is missing.
     pub fn candidate_present(&self, entry: &crate::agents::AgentEntry) -> bool {
+        if !entry.self_present() {
+            return false;
+        }
         self.hit(entry.id()).is_some()
             || entry
                 .requires()
@@ -52,14 +45,22 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
-        let agents = self.hits.iter().filter(|hit| hit.tier == Tier::Agent).count();
-        let others = crate::agents::candidates()
+        let agents_present = crate::agents::all()
             .iter()
             .filter(|entry| self.candidate_present(entry))
             .count();
+        let candidates_present = crate::agents::candidates()
+            .iter()
+            .filter(|entry| self.candidate_present(entry))
+            .count();
+        let total = crate::agents::all().len() + crate::agents::candidates().len();
         format!(
-            "Scanned {} directories: {agents} agent(s) on disk, {others} other CLI(s) detected.",
-            self.dirs.len()
+            "Scanned {} directories: {} of {} installed ({} agents, {} other CLIs).",
+            self.dirs.len(),
+            agents_present + candidates_present,
+            total,
+            agents_present,
+            candidates_present
         )
     }
 }
@@ -68,21 +69,13 @@ impl Report {
 pub fn scan() -> Report {
     let dirs = dirs();
     let mut hits = Vec::new();
-    for (tier, entries) in [
-        (Tier::Agent, crate::agents::all()),
-        (Tier::Candidate, crate::agents::candidates()),
-    ] {
+    for entries in [crate::agents::all(), crate::agents::candidates()] {
         for entry in entries {
-            let Some(path) = entry
-                .commands()
-                .iter()
-                .find_map(|command| locate_in(&dirs, command))
-            else {
+            let Some(path) = entry_hit(&dirs, entry) else {
                 continue;
             };
             hits.push(Hit {
                 id: entry.id(),
-                tier,
                 path,
             });
         }
@@ -90,11 +83,24 @@ pub fn scan() -> Report {
     Report { dirs, hits }
 }
 
+fn entry_hit(dirs: &[PathBuf], entry: &crate::agents::AgentEntry) -> Option<PathBuf> {
+    if !entry.self_present() {
+        return None;
+    }
+    entry
+        .commands()
+        .iter()
+        .find_map(|command| locate_in(dirs, command))
+}
+
 /// An absolute or separator-bearing command is taken as written; a bare name is
 /// looked up in `dirs` only.
 fn locate_in(dirs: &[PathBuf], command: &str) -> Option<PathBuf> {
     if command.is_empty() {
         return None;
+    }
+    if command == "{self}" {
+        return crate::agents::resolve_self();
     }
     let path = crate::agents::expand_tilde(command);
     if path.is_absolute() || path.components().count() > 1 {
@@ -266,6 +272,71 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(dirs.len(), unique.len());
+    }
+
+    #[test]
+    fn self_command_resolves_to_the_running_binary() {
+        assert_eq!(locate_in(&[], "{self}"), crate::agents::resolve_self());
+        assert!(locate_in(&[], "{self}").is_some());
+    }
+
+    #[test]
+    fn a_self_backed_entry_without_its_home_is_not_a_hit() {
+        let missing = std::env::temp_dir().join(format!(
+            "eb-agent-scan-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let missing_entry: crate::agents::AgentEntry = serde_json::from_value(serde_json::json!({
+            "id": "self-test",
+            "label": "self",
+            "description": "d",
+            "commands": ["{self}"],
+            "args": [],
+            "home": [missing.display().to_string()],
+            "source": {"kind": "user"}
+        }))
+        .unwrap();
+        assert!(!missing_entry.self_present());
+        assert!(!missing_entry.installed());
+        assert_eq!(entry_hit(&[], &missing_entry), None);
+        assert!(!Report::default().candidate_present(&missing_entry));
+
+        let present = scratch("self-present");
+        let present_entry: crate::agents::AgentEntry = serde_json::from_value(serde_json::json!({
+            "id": "self-test",
+            "label": "self",
+            "description": "d",
+            "commands": ["{self}"],
+            "args": [],
+            "home": [present.display().to_string()],
+            "source": {"kind": "user"}
+        }))
+        .unwrap();
+        assert!(present_entry.self_present());
+        assert_eq!(entry_hit(&[], &present_entry), crate::agents::resolve_self());
+    }
+
+    #[test]
+    fn summary_counts_the_same_rows_as_the_table() {
+        let report = scan();
+        let agents_present = crate::agents::all()
+            .iter()
+            .filter(|entry| report.candidate_present(entry))
+            .count();
+        let candidates_present = crate::agents::candidates()
+            .iter()
+            .filter(|entry| report.candidate_present(entry))
+            .count();
+        let total = crate::agents::all().len() + crate::agents::candidates().len();
+        let count = format!(
+            "{} of {} installed ({} agents, {} other CLIs)",
+            agents_present + candidates_present,
+            total,
+            agents_present,
+            candidates_present
+        );
+        assert!(report.summary().contains(&count), "{}", report.summary());
     }
 
     #[test]

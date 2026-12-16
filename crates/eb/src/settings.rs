@@ -644,6 +644,7 @@ fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
         open_model_editor(&page_for_add, &list_for_add, None);
     });
     list.pack_start(&add, false, false, 0);
+    list.show_all();
 }
 
 fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::models::Provider>) {
@@ -919,7 +920,13 @@ fn fill_acp_rows(list: &gtk::Box, status: &gtk::Label) {
             });
             cell.pack_start(&row_status, false, false, 0);
         } else {
-            let reason = if installed {
+            let reason = if installed
+                && entry.home_ok()
+                && entry.experimental()
+                && !crate::agents::experimental_enabled()
+            {
+                "experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1"
+            } else if installed {
                 "home not found"
             } else if on_disk {
                 "no ACP entry point"
@@ -952,6 +959,7 @@ fn fill_acp_rows(list: &gtk::Box, status: &gtk::Label) {
     scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     scroller.add(&grid);
     list.pack_start(&scroller, false, false, 0);
+    list.show_all();
     status.set_text(&report.summary());
 }
 
@@ -1454,11 +1462,6 @@ pub fn open() {
     class(&sidebar, "eb-settings-sidebar");
     let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     brand.pack_start(&text("Settings", "eb-settings-title"), false, false, 0);
-    let close = gtk::Button::with_label("×");
-    class(&close, "eb-skill-detail-close");
-    let window_for_close = window.clone();
-    close.connect_clicked(move |_| window_for_close.close());
-    brand.pack_end(&close, false, false, 0);
     sidebar.pack_start(&brand, false, false, 0);
     let search = gtk::Entry::new();
     search.set_placeholder_text(Some("Search settings"));

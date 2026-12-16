@@ -20,6 +20,13 @@ cargo run
 # Grok Build
 EVOBUDDY_ACP_AGENT=grok cargo run
 
+# DeepSeek Harness（`dsh --profile acp`，自动探测应用包内 dsh、PATH 上的 dsh 与 ~/.dsh）
+EVOBUDDY_ACP_AGENT=deepseek cargo run
+
+# Google Antigravity（`agy acp`，自动探测 ~/.local/bin/agy 与 PATH；
+# 需要 Antigravity CLI，仅安装 Antigravity App 不够）
+EVOBUDDY_ACP_AGENT=antigravity cargo run
+
 # jcode（原生 ACP：`jcode acp`，自动探测 ~/.local/bin/jcode 与 PATH）
 EVOBUDDY_ACP_AGENT=jcode cargo run
 
@@ -30,14 +37,24 @@ EVOBUDDY_ACP_AGENT=pi cargo run
 # 任意 ACP agent：往 ~/.evobuddy/agents.d/ 放一个条目（见「清单与 agents.d」），
 # 再用它的 id 选中；参数形状随便写，不需要升级宿主
 EVOBUDDY_ACP_AGENT=fake-acp cargo run
+
+# 实验条目（目前仅 Lingma）默认不可选，需显式 opt-in
+EVOBUDDY_ACP_EXPERIMENTAL=1 EVOBUDDY_ACP_AGENT=lingma cargo run
 ```
 
 ## 清单与 `agents.d`
 
 agent 列表是一张数据表，编译进二进制：`crates/eb/data/agents.json`。`agents` 里的
 条目可以选、可以路由；每条声明 `commands`（有序候选，第一个存在的胜出）、`args`、
-可选的 `requires` / `home` / `hint` / `env` / `min_version` 与 `source`（`builtin` /
-`registry:<id>` / `user`）。
+可选的 `requires` / `home` / `hint` / `env` / `min_version` / `experimental` 与
+`source`（`builtin` / `registry:<id>` / `user`）。
+
+标了 `"experimental": true` 的条目受门控：只有 `EVOBUDDY_ACP_EXPERIMENTAL` 为
+`1` 或 `true` 时 `selectable()` 才为真；默认在 Settings 里没有 radio、不参与
+candidate 晋升、不出现在 composer 路由菜单，`agents::selected()`、`router::load()`、
+菜单与 `acp:` 路由查找也会忽略它（`EVOBUDDY_ACP_AGENT=lingma` 会落回默认/已选条目），
+Select 列显示 `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。目前只有 `lingma`
+是实验条目：已登录的 `session/prompt`、工具/权限请求、取消与断开路径都尚未验证。
 
 解析规则：带 `/` 或绝对路径的候选按原样取用（`~` 展开），裸名字**只查 `PATH`**
 ——不查当前目录，任务 workspace 里丢一个同名文件不能顶替真正的 agent。`requires`
@@ -46,10 +63,15 @@ agent 列表是一张数据表，编译进二进制：`crates/eb/data/agents.jso
 **`home`：同名可执行文件不算证据。** 裸名字在 `PATH` 上谁都可能命中，所以条目可以
 声明该 agent 在 `$HOME` 下的状态目录（`~/` 或绝对路径，**精确匹配、任一命中即可**），
 声明了就必须有一个存在才算 `verified()`——`verified()` 决定 Settings 里给不给 radio、
-以及 candidate 会不会晋升进菜单。`installed()` / `launch()` 口径不变：已经选中的路由
-不会因为状态目录被删而失效，探针也仍能对未晋升条目握手。不声明 `home` 的条目不做
-校验（表格写 `home: not declared`），`agents.d` 的用户条目默认不声明；想跳过校验，把
-该 id 在 `agents.d` 里覆盖成不带 `home` 的条目即可。匹配必须精确：本机同时有
+以及 candidate 会不会晋升进菜单。`commands` 含 `{self}` 的条目（当前为 `lingma`
+的 `lingma-bridge`）本身总能解析到当前 EvoBuddy 二进制，不能证明外部 agent 存在；
+只要它声明了非空 `home`，`installed()`、扫描 hit 与 Settings 的 Installed/Select
+列也要求 `home_ok()`（`self_present()`），否则显示未安装/不计入扫描摘要，且不会
+先弹出 `EVOBUDDY_ACP_EXPERIMENTAL=1` 提示。`launch()` 与探针仍可对未晋升条目握手；
+普通外部命令的 `installed()` / `launch()` 口径不变：已经选中的路由不会因为状态目录
+被删而失效。不声明 `home` 的条目不做校验（表格写 `home: not declared`），`agents.d`
+的用户条目默认不声明；想跳过校验，把该 id 在 `agents.d` 里覆盖成不带 `home` 的条目
+即可。匹配必须精确：本机同时有
 `~/.opencodereview`、`~/.qodersec`、`~/.jcode-scratch-crosslink`、
 `~/.minimax-code-install-logs`，前缀匹配会把它们算成 `~/.opencode` / `~/.qoder` /
 `~/.jcode` / `~/.minimax-code`。
@@ -147,9 +169,15 @@ grok 那行是登录状态下测的：未登录时同一个命令以 1 退出并
 宿主这侧尚未接上（见「已知限制」）。
 
 
-dsh 不再是 ACP profile：它是路由里的独立 `Dsh` 路线（`EB_AGENT=dsh`，进程内
-桥），会话持久化在 `~/.dsh`。`DEEPSEEK_API_KEY` 只作为示例：真实值放在本地
-环境，不要写进仓库或截图。
+DeepSeek Harness 走标准 ACP：清单条目 `deepseek` 用 `dsh --profile acp`，会话
+状态在 `~/.dsh`（与 Verre 内置条目一致）。装 Desktop 应用时无需把 `dsh` 加进
+PATH：清单会先检测 macOS 应用包里的
+`/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`。
+`DEEPSEEK_API_KEY` 只作为示例：真实值放在本地环境，不要写进仓库或截图。
+
+此外路由里还保留一条历史的独立 `Dsh` 路线（`EB_AGENT=dsh`，进程内
+`experiments/rutis-live-bridge` 桥，依赖本地 rutis/dsh 工程），它不在 ACP preset
+菜单里，与 `acp:deepseek` 条目互不影响。
 
 Grok Build 的 ACP 入口是 `grok agent stdio`，安装后直接
 `EVOBUDDY_ACP_AGENT=grok cargo run`。

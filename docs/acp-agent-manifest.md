@@ -145,7 +145,7 @@ installed(entry) = resolve(entry).is_some() && all(resolve_name(r).is_some() for
 ```
 
 落地的 `crates/eb/data/agents.json` 与上例的 `agents` 一致（外加 2026-12-14 追加的
-`github-copilot-cli`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
+`github-copilot-cli` 与 2026-12-15 追加的 `codebuddy`、`devin`、`lingma`、`deepseek`、`antigravity`，见 §6.1），`candidates` 是 **10 条只作扫描提示的条目**
 （claude-acp / codex-acp / gemini / cursor / kiro / goose / qwen-code / amp-acp /
 cline / auggie），`min_version` 没有条目使用（见 §2.1 的说明）。其中
 `claude-acp` / `codex-acp` 带 `requires`（宿主 CLI）与 `hint`（"EvoBuddy never
@@ -180,9 +180,13 @@ verified(entry)  = installed(entry) && home_ok(entry)                           
   用户条目默认不声明，所以现有 fake-ACP 验证配方不受影响。
 - **逃生口**：把该 id 在 `~/.evobuddy/agents.d` 里覆盖成不带 `home` 的条目即可跳过校验
   （表格会提示这一句）。
-- **本机实测存在的声明**（7 条可路由 + 3 条候选）：`~/.opencode`(+`~/.config/opencode`、
+- **本机实测存在的声明**（11 条可路由 + 3 条候选；`antigravity` 声明了
+  `~/.gemini/antigravity-cli`，但本机只装了 App 没装 CLI，故不计入，见 §6.1）：
+  `~/.opencode`(+`~/.config/opencode`、
   `~/.local/share/opencode`)、`~/.grok`、`~/.jcode`(+App Support)、`~/.pi`、
-  `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.claude`(+`~/.local/share/claude`)、
+  `~/.minimax-code`、`~/.qoder`(+App Support)、`~/.copilot`、`~/.codebuddy`、
+  `~/.config/devin`、`~/.local/share/devin`、`~/.dsh`、
+  `~/Library/Application Support/Lingma`、`~/.claude`(+`~/.local/share/claude`)、
   `~/.codex`(+App Support)、`~/.gemini`。**cursor / kiro / goose / qwen-code / amp-acp /
   cline / auggie 本机都没装，无证据故不声明**——写错路径会把真 agent 硬屏蔽，宁缺勿滥。
 - 证据：临时 `HOME` + `PATH` 上放同名 `opencode` → 探针打印
@@ -303,6 +307,103 @@ pub fn reload_user_entries();                            // agents.d 重载（§
 - **新增可路由条目 `github-copilot-cli`**：`copilot --acp --no-auto-update`，
   本机 1.0.78 探针 rc=0（`name=Copilot`）。加 `--no-auto-update` 是因为 copilot
   默认会自动下载更新，而"不替用户升级"是硬约束。
+- **2026-12-15 追加可路由条目 `codebuddy`**：`codebuddy --acp`（Tencent CodeBuddy
+  Code CLI，npm 全局包 `@tencent-ai/codebuddy-code`，`codebuddy`/`cbc` 两个 alias
+  同一入口），本机 2.190.0 探针 rc=0（`name=CodeBuddy Code`，`home=~/.codebuddy`）。
+  未登录时 `initialize` 通过、`session/new` 返回 `Authentication required`。
+  `source` 记 `builtin`（不在官方 registry 里）。
+- **2026-12-15 追加可路由条目 `devin`**：`devin acp --process-model in-process`
+  （Cognition Devin CLI，本机 `~/.local/bin/devin` 3000.16.16），探针 rc=0
+  （`name=Devin Agent`；`initialize` + `session/new` 在真实 HOME 与空 HOME 下都通过）。
+  `--process-model in-process` 沿用 Verre 的实测参数：默认 `daemon` 会拉起共享的
+  后台守护进程，`in-process` 让 agent 只活在本进程内。官方 registry 的 devin 条目
+  只写 `args: ["acp"]`，未含该参数。`home` 声明 `~/.config/devin` 与
+  `~/.local/share/devin`（本机两者都存在）；`source` 为 registry `devin`。
+- **2026-12-15 追加可路由条目 `lingma`（老版通义灵码 IDE，无 `lingmacli`）**：老版
+  Linux 通义灵码（`/usr/share/lingma`，Cosy `lingma-agent` 0.11.4 框架）没有
+  `lingmacli`，但 IDE 内 `aicoding-agent` 扩展通过本机 WebSocket
+  （`<ideDataPath>/SharedClientCache/.info.json` 的 `websocketPort`；mac 为
+  `~/Library/Application Support/Lingma`，Linux 为 `$XDG_CONFIG_HOME`/`~/.config` +
+  `/Lingma`）向 `Lingma` 进程发 ACP 风格 JSON-RPC；每个 WS 文本帧内部还要再包一层
+  LSP 的 `Content-Length: N\r\n\r\n{json}`。EvoBuddy 因此不新增 bin、不加依赖：
+  主程序加无界面模式 `evobuddy lingma-bridge`
+  （`crates/eb/src/lingma_bridge.rs`），manifest 用 `commands: ["{self}"]`
+  （`agents.rs::resolve` 解析为当前可执行文件）+ `args: ["lingma-bridge"]`。
+  桥接细节：
+  - ACP `initialize` 由桥接本地合成（后端共享 WS 的 `initialize` 是语言客户端
+    LSP initialize），其余 `session/*` 原样转发；
+  - 首次 `session/new` 前用其 `cwd` 向后端发 LSP initialize
+    （`workspaceFolders`）并等待响应，否则后端 `RefreshSlashCommand` 会因缺
+    `WorkspaceInfo` panic；
+  - `session/prompt` 缺 `_meta["ai-coding/request-id"]` 时补一个，并补
+    `ai-coding/shell-type`；`session/cancel` 带入该会话最近一次 request-id；
+  - 后端发给 IDE 的 `chat/*`、`snapshot/*`、`extension/register` 请求由桥接本地回
+    `null`，其余服务端请求转发时改用高段代理 id（`9_000_000+`），避免与 EvoBuddy
+    自己的请求 id 冲突；
+  - WebSocket 握手按 RFC 6455 完整校验（状态行必须为 `HTTP/1.1 101`，
+    `Upgrade: websocket`、`Connection: Upgrade` token、以及由请求 key 派生的
+    `Sec-WebSocket-Accept`），分片消息按重组后的总字节数限制上限，单帧与累计
+    超限都会中止桥接；分片未结束就收到新的 `0x1`/`0x2` 数据帧按 RFC 6455 §5.4
+    直接报错；`Content-Length` 头累计（包括一次性到达的整块）超过 64 KiB 也会拒绝；
+  - 只附着于本地已运行的 Lingma IDE，不启动 Lingma、不安装/升级；`home` 声明
+    `~/.config/Lingma`、`~/.config/lingma`、`~/.lingma`、
+    `~/Library/Application Support/Lingma`；mac 上的候选数据目录现在也扫描
+    `~/.config/{Lingma,lingma}`、`~/.lingma` 与
+    `~/Library/Application Support/{Lingma,lingma}`，与 manifest 的 `home` 对齐；
+    可用 `--work-dir <dir>` 或 `--port <port>` 覆盖发现。
+  - `commands: ["{self}"]` 在每台机器都解析到 EvoBuddy 自身二进制，因此不能用来
+    证明 Lingma IDE 已安装：`home` 非空时 `installed()`、扫描 hit 与 Settings 的
+    Installed/Select 列都额外要求 `home_ok()`（`self_present()`），否则显示
+    `not installed`、不计入扫描摘要，也不会显示 `EVOBUDDY_ACP_EXPERIMENTAL=1`
+    提示。
+  - 本机实测（mac 0.11.4，IDE 未登录）：`EB_ACP_PROBE=lingma` rc=0，
+    `initialize` + `session/new` 通过；`session/prompt` 在未登录时后端返回
+    `user not login`，已登录的完整对话、工具/权限请求、取消与断开路径均未验证。
+    因此 manifest 将 `lingma` 标为 `"experimental": true`：默认不出现 radio、
+    不参与 candidate 晋升、不出现在 composer 路由菜单，`agents::selected()`、
+    `router::load()`、`set_acp()`/`agents::save()` 与 `acp:` 路由查找都要求
+    `selectable()`；Settings 的 Select 列显示
+    `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。只有显式设置
+    `EVOBUDDY_ACP_EXPERIMENTAL=1`（或 `true`）后才可选中，`EB_ACP_PROBE=lingma`
+    仍可直接握手取证。
+- **2026-12-15 追加可路由条目 `deepseek`（DeepSeek Harness）**：`dsh --profile acp`，
+  与 Verre 内置条目同形（`args: ["--profile", "acp"]`；Verre 的 `acp_defaults`
+  也是在缺省时补 `--profile acp`）。npm 包 `@deepseek-ai/dsh`（npm registry 查到时
+  版本 0.3.0-rc.2，`bin` 为 `dsh`）；`home` 声明 `~/.dsh`（本机存在；Verre 同样以
+  `DSH_HOME`/`~/.dsh` 为状态目录）；`source` 记 `builtin`（官方 ACP registry 当前
+  46 条里没有它）。这是标准 ACP stdio 路径，与 Models 页的历史 `Dsh` 路线
+  （`EB_AGENT=dsh`，依赖 `experiments/rutis-live-bridge` 和本地 rutis/dsh 工程）
+  并存、互不影响。
+  Desktop 应用自带 CLI（不要求 PATH 上有 `dsh`），因此 `commands` 先列
+  `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`
+  和 `~/Applications/...`，最后才回退到 `dsh`。本机（Desktop 0.2.1-rc.3）
+  实测 `EB_ACP_PROBE=deepseek` rc=0：解析到应用包内启动器，
+  `initialize` 报 `name=deepseek-harness-acp`，standard ACP 能力集正常；
+  以后 PATH 上有独立 `dsh` 时仍可被兜底使用。
+- **2026-12-15 追加可路由条目 `antigravity`（Google Antigravity）**：官方 ACP 入口是
+  Antigravity CLI 的 `agy acp`（stdio JSON-RPC，官方文档
+  `https://antigravity.google/docs/cli/acp/`；ACP registry 条目 `antigravity-acp`
+  1.5.29 以 `acp --process-per-session` 拉起分发的 `antigravity` 二进制）。`commands`
+  先列安装脚本默认位置 `~/.local/bin/agy`，再回退到 PATH 上的 `agy`；`args` 用
+  `["acp"]`（EvoBuddy 每个 task 自己拉起一份进程，不依赖 registry 的
+  `--process-per-session`）；`home` 声明 CLI 状态目录 `~/.gemini/antigravity-cli`
+  （`settings.json` 与 `log/acp-*.log` 所在，App/IDE 的 `~/.gemini/antigravity`
+  是另一套目录，且官方说明 ACP 会话列表不包含 App/IDE 保存的会话，不能拿来当
+  CLI 的 `home` 佐证）；`source` 为 registry `antigravity-acp`。
+  **本机现状（2026-12-15）**：`/Applications/Antigravity.app` 2.39.0 已安装
+  （含 `~/.gemini/antigravity` 与包内 `Resources/bin/language_server`），但
+  `agy` CLI 尚未安装（`which agy` 无、`~/.local/bin/agy` 不存在、
+  `~/.gemini/antigravity-cli` 不存在），所以**尚未做 `EB_ACP_PROBE=antigravity`
+  握手实测**；仅装 App 不会让该条目变为 verified。CLI 需由用户自行安装
+  （`curl -fsSL https://antigravity.google/cli/install.sh | bash`），EvoBuddy
+  不代装；装好并至少登录一次后再跑探针补实测记录。
+- **WorkBuddy 进不了清单（2026-12-15 实测）**：`WorkBuddy.app`（5.9.3）与
+  `WorkBuddy AI.app`（5.12.4）只在 `app.asar.unpacked/cli/` 里带内部 CLI
+  （`@genie/agent-cli` 2.165.0 / 2.181.0），并且只发了 `dist/codebuddy-lite-wb.mjs`
+  一个 bundle：`--acp` 直接跑报 `Cannot find module '../dist/codebuddy'`
+  （headless / full bundle 没打包），加 `CODEBUDDY_FORCE_LITE_WB_BUNDLE=1` 后静默
+  退出（rc=0）。它是给 WorkBuddy 宿主用 `CODEBUDDY_CONFIG_DIR` 等 env 拉起的
+  sidecar，不是对外的 ACP stdio 入口——没有可进清单的命令。
 
 ## 7. P2：首次启动触发
 

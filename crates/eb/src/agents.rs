@@ -14,6 +14,11 @@
 //!
 //! `EVOBUDDY_ACP_AGENT` still overrides the selection for ad-hoc runs; the
 //! persisted choice lives in `~/.evobuddy/acp.json`.
+//!
+//! An entry marked `experimental` is hidden from selection — Settings radios,
+//! the composer route menu and route lookup — until `EVOBUDDY_ACP_EXPERIMENTAL=1`
+//! opts in: its end-to-end prompt, permission, cancellation and disconnect
+//! paths are not verified yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 const BUILTIN: &str = include_str!("../data/agents.json");
+const EXPERIMENTAL_ENV: &str = "EVOBUDDY_ACP_EXPERIMENTAL";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentEntry {
@@ -42,6 +48,10 @@ pub struct AgentEntry {
     min_version: Option<String>,
     #[serde(default)]
     hint: Option<String>,
+    /// Opt-in only until a signed-in end-to-end prompt, permission, cancel and
+    /// disconnect run has been verified.
+    #[serde(default)]
+    experimental: bool,
     source: Source,
 }
 
@@ -110,11 +120,22 @@ impl AgentEntry {
         self.home.is_empty() || self.home.iter().any(|path| expand_tilde(path).exists())
     }
 
-    /// Startable *and* confirmed to be this agent. A same-named program on
-    /// `PATH` resolves but does not identify anything, so an entry that
-    /// declares a state directory must also show it.
+    /// Startable *and* confirmed to be this agent, and selectable — an
+    /// experimental entry only becomes verified after explicit opt-in.
     pub fn verified(&self) -> bool {
-        self.installed() && self.home_ok()
+        self.installed() && self.home_ok() && self.selectable()
+    }
+
+    pub fn experimental(&self) -> bool {
+        self.experimental
+    }
+
+    pub fn selectable(&self) -> bool {
+        self.selectable_with(experimental_enabled())
+    }
+
+    pub fn selectable_with(&self, experimental_opt_in: bool) -> bool {
+        !self.experimental || experimental_opt_in
     }
 
     pub fn min_version(&self) -> Option<&str> {
@@ -143,6 +164,18 @@ impl AgentEntry {
     pub fn installed(&self) -> bool {
         self.commands.iter().any(|candidate| resolve(candidate).is_some())
             && self.requires.iter().all(|name| resolve(name).is_some())
+            && self.self_present()
+    }
+
+    pub fn self_backed(&self) -> bool {
+        self.commands.iter().any(|command| command == "{self}")
+    }
+
+    /// `{self}` is this binary on every machine, so it cannot prove that an
+    /// external agent is present. A self-backed entry with a declared state
+    /// directory counts as present only when one of those directories exists.
+    pub fn self_present(&self) -> bool {
+        !self.self_backed() || self.home.is_empty() || self.home_ok()
     }
 
     /// The command line as the settings page shows it.
@@ -154,13 +187,18 @@ impl AgentEntry {
     }
 }
 
-/// One candidate: an absolute or separator-bearing path is taken as written, a
-/// bare name is looked up on `PATH`. A bare name is never resolved against the
-/// working directory — that is the task workspace, and a file dropped there
-/// must not shadow the real agent.
+/// One candidate: `{self}` is the running EvoBuddy binary (for entries whose
+/// command is an internal mode such as `lingma-bridge`); an absolute or
+/// separator-bearing path is taken as written; a bare name is looked up on
+/// `PATH`. A bare name is never resolved against the working directory — that
+/// is the task workspace, and a file dropped there must not shadow the real
+/// agent.
 fn resolve(candidate: &str) -> Option<PathBuf> {
     if candidate.is_empty() {
         return None;
+    }
+    if candidate == "{self}" {
+        return resolve_self();
     }
     let path = expand_tilde(candidate);
     if path.is_absolute() || path.components().count() > 1 {
@@ -172,6 +210,12 @@ fn resolve(candidate: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(name))
             .find(|candidate| candidate.is_file())
     })
+}
+
+pub(crate) fn resolve_self() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_file())
 }
 
 pub(crate) fn expand_tilde(candidate: &str) -> PathBuf {
@@ -357,6 +401,14 @@ pub fn default_entry() -> &'static AgentEntry {
         .expect("the manifest declares at least one agent")
 }
 
+fn experimental_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+pub fn experimental_enabled() -> bool {
+    experimental_opt_in(std::env::var(EXPERIMENTAL_ENV).ok().as_deref())
+}
+
 fn config_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -366,13 +418,17 @@ fn config_path() -> PathBuf {
 
 pub fn selected() -> &'static AgentEntry {
     if let Ok(value) = std::env::var("EVOBUDDY_ACP_AGENT") {
-        if let Some(entry) = find(&value) {
+        if let Some(entry) = find(&value).filter(|entry| entry.selectable()) {
             return entry;
         }
     }
     if let Ok(text) = std::fs::read_to_string(config_path()) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(entry) = value["agent"].as_str().and_then(find) {
+            if let Some(entry) = value["agent"]
+                .as_str()
+                .and_then(find)
+                .filter(|entry| entry.selectable())
+            {
                 return entry;
             }
         }
@@ -381,6 +437,12 @@ pub fn selected() -> &'static AgentEntry {
 }
 
 pub fn save(entry: &AgentEntry) -> Result<(), String> {
+    if !entry.selectable() {
+        return Err(format!(
+            "{} is experimental; set EVOBUDDY_ACP_EXPERIMENTAL=1 to select it",
+            entry.label()
+        ));
+    }
     let root = config_path()
         .parent()
         .map(Path::to_path_buf)
@@ -439,6 +501,7 @@ mod tests {
             home: home.iter().map(|path| path.to_string()).collect(),
             min_version: None,
             hint: None,
+            experimental: false,
             source: Source {
                 kind: "user".into(),
                 id: None,
@@ -490,6 +553,50 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_harness_is_routable_with_its_acp_profile() {
+        let entry = find("deepseek").expect("deepseek should be a routable entry");
+        assert_eq!(entry.label(), "DeepSeek Harness");
+        // The Desktop app bundles a `dsh` launcher; prefer it, then fall back to PATH.
+        assert_eq!(
+            entry.commands(),
+            [
+                "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+                "~/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+                "dsh",
+            ]
+        );
+        assert_eq!(entry.args(), ["--profile", "acp"]);
+        assert_eq!(entry.home(), ["~/.dsh"]);
+        assert_eq!(entry.source_label(), "builtin");
+    }
+
+    #[test]
+    fn antigravity_cli_is_routable_with_its_acp_subcommand() {
+        let entry = find("antigravity").expect("antigravity should be a routable entry");
+        assert_eq!(entry.label(), "Google Antigravity");
+        assert_eq!(entry.commands(), ["~/.local/bin/agy", "agy"]);
+        assert_eq!(entry.args(), ["acp"]);
+        assert_eq!(entry.home(), ["~/.gemini/antigravity-cli"]);
+        assert_eq!(entry.source_label(), "registry:antigravity-acp");
+    }
+
+    #[test]
+    fn lingma_is_experimental_until_explicitly_opted_in() {
+        let lingma = find("lingma").expect("lingma should be a routable entry");
+        assert!(lingma.experimental());
+        assert!(!lingma.selectable_with(false));
+        assert!(lingma.selectable_with(true));
+        assert!(!find("opencode").unwrap().experimental());
+
+        assert!(experimental_opt_in(Some("1")));
+        assert!(experimental_opt_in(Some("true")));
+        assert!(experimental_opt_in(Some("TRUE")));
+        assert!(!experimental_opt_in(None));
+        assert!(!experimental_opt_in(Some("0")));
+        assert!(!experimental_opt_in(Some("yes")));
+    }
+
+    #[test]
     fn the_candidates_are_well_formed_and_never_shadow_an_agent() {
         let table = builtin();
         for entry in &table.candidates {
@@ -531,6 +638,35 @@ mod tests {
         assert!(!missing.installed());
         // An uninstalled entry still shows what it looked for.
         assert_eq!(missing.command(), "definitely-not-on-path acp");
+    }
+
+    #[test]
+    fn self_resolves_to_the_running_binary() {
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(resolve("{self}"), Some(current));
+        let bridged = entry("bridged", &["{self}"], &[]);
+        assert!(bridged.self_backed());
+        assert_eq!(bridged.launch().map(|(path, _)| path), resolve("{self}"));
+        assert!(bridged.installed());
+    }
+
+    #[test]
+    fn a_self_backed_entry_needs_its_state_directory_to_count_as_installed() {
+        let root = scratch("self-home");
+        let state = root.join("state");
+        let bridged = entry_with_home("bridged", &["{self}"], &[], &[state.to_str().unwrap()]);
+        assert!(bridged.self_backed());
+        assert!(bridged.launch().is_some());
+        assert!(!bridged.home_ok());
+        assert!(!bridged.self_present());
+        assert!(!bridged.installed());
+        assert!(!bridged.verified());
+
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(bridged.home_ok());
+        assert!(bridged.self_present());
+        assert!(bridged.installed());
+        assert!(bridged.verified());
     }
 
     #[test]

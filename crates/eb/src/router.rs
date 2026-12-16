@@ -68,6 +68,7 @@ impl Default for RouterConfig {
         let acp = env_agent
             .as_deref()
             .and_then(agents::find)
+            .filter(|entry| entry.selectable())
             .unwrap_or_else(agents::default_entry)
             .id()
             .to_string();
@@ -115,7 +116,11 @@ pub fn load() -> RouterConfig {
             if let Some(default) = value["default"].as_str() {
                 config.default = DefaultRoute::parse(default);
             }
-            if let Some(acp) = value["acp"].as_str().and_then(agents::find) {
+            if let Some(acp) = value["acp"]
+                .as_str()
+                .and_then(agents::find)
+                .filter(|entry| entry.selectable())
+            {
                 config.acp = acp.id().to_string();
             }
             set_permission_mode(value["permission_mode"].as_u64().unwrap_or(0) as usize);
@@ -140,7 +145,7 @@ pub fn load() -> RouterConfig {
     // verification recipe sets EVOBUDDY_ACP_AGENT precisely to *not* get Demo.
     if let Ok(agent) = std::env::var("EVOBUDDY_ACP_AGENT") {
         config.default = DefaultRoute::Acp;
-        if let Some(entry) = agents::find(&agent) {
+        if let Some(entry) = agents::find(&agent).filter(|entry| entry.selectable()) {
             config.acp = entry.id().to_string();
         }
     } else if crate::selftest::requested()
@@ -289,6 +294,12 @@ impl AgentRouter {
     }
 
     pub fn set_acp(&self, entry: &AgentEntry) -> Result<(), String> {
+        if !entry.selectable() {
+            return Err(format!(
+                "{} is experimental; set EVOBUDDY_ACP_EXPERIMENTAL=1 to select it",
+                entry.label()
+            ));
+        }
         let mut config = self.config.write().unwrap();
         config.acp = entry.id().to_string();
         config.default = DefaultRoute::Acp;
@@ -323,7 +334,9 @@ impl AgentRouter {
     fn source(&self, config: &RouterConfig) -> Arc<dyn AnswerSource> {
         match config.default {
             DefaultRoute::Acp => self.acp_source(
-                agents::find(&config.acp).unwrap_or_else(agents::default_entry),
+                agents::find(&config.acp)
+                    .filter(|entry| entry.selectable())
+                    .unwrap_or_else(agents::default_entry),
             ),
             DefaultRoute::Dsh => self.dsh.clone(),
             DefaultRoute::Custom => Arc::new(CustomModel::new(config.custom.clone())),
@@ -361,7 +374,7 @@ impl AnswerSource for AgentRouter {
     ) -> Box<dyn AnswerHandle> {
         let config = self.config();
         let source: Arc<dyn AnswerSource> = match route {
-            Some(route) => match route.strip_prefix("acp:").and_then(agents::find) {
+            Some(route) => match acp_route_entry(route) {
                 Some(entry) => self.acp_source(entry),
                 None => self.fallback(route, &config),
             },
@@ -381,7 +394,7 @@ impl AnswerSource for AgentRouter {
     ) -> Box<dyn AnswerHandle> {
         let config = self.config();
         let source: Arc<dyn AnswerSource> = match route {
-            Some(route) => match route.strip_prefix("acp:").and_then(agents::find) {
+            Some(route) => match acp_route_entry(route) {
                 Some(entry) => self.acp_source(entry),
                 None => self.fallback(route, &config),
             },
@@ -526,16 +539,26 @@ mod tests {
         }
     }
 
-    /// The route menu is built from the manifest, so a new entry has to show up
-    /// in it — and the labels must be the ones the entry reports.
+    /// The route menu is built from the manifest, so every selectable entry has
+    /// to show up in it — and the labels must be the ones the entry reports.
     #[test]
-    fn the_route_menu_lists_every_manifest_entry() {
+    fn the_route_menu_lists_every_selectable_manifest_entry() {
         let rows = menu_rows();
-        assert_eq!(rows.len(), agents::all().len());
-        for (position, agent) in agents::all().iter().enumerate() {
+        let selectable: Vec<&AgentEntry> = agents::all()
+            .iter()
+            .filter(|entry| entry.selectable())
+            .collect();
+        assert_eq!(rows.len(), selectable.len());
+        for (position, agent) in selectable.iter().enumerate() {
             assert_eq!(rows[position].route, format!("acp:{}", agent.id()));
             assert_eq!(rows[position].label, format!("ACP · {}", agent.label()));
         }
+        if let Some(lingma) = agents::find("lingma").filter(|entry| !entry.selectable()) {
+            assert_eq!(lingma.id(), "lingma");
+            assert!(rows.iter().all(|row| row.route != "acp:lingma"));
+            assert!(acp_route_entry("acp:lingma").is_none());
+        }
+        assert!(acp_route_entry("acp:jcode").is_some());
         assert_eq!(menu_labels().len(), rows.len() + 3);
         for index in 0..menu_labels().len() {
             let route = route_for_menu(index).map(str::to_string);
@@ -545,6 +568,13 @@ mod tests {
         assert_eq!(route_label(Some("acp:pi")), "ACP · pi");
         assert_eq!(menu_index(Some("acp:gone")), 0);
     }
+}
+
+fn acp_route_entry(route: &str) -> Option<&'static AgentEntry> {
+    route
+        .strip_prefix("acp:")
+        .and_then(agents::find)
+        .filter(|entry| entry.selectable())
 }
 
 
@@ -562,6 +592,7 @@ fn menu_rows() -> &'static [MenuRow] {
     ROWS.get_or_init(|| {
         agents::all()
             .iter()
+            .filter(|entry| entry.selectable())
             .map(|entry| MenuRow {
                 route: leak(&format!("acp:{}", entry.id())),
                 label: leak(&format!("ACP · {}", entry.label())),

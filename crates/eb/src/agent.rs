@@ -660,39 +660,46 @@ impl Runner {
         self.refresh_now();
         // Bind a stable dsh session to this task before the first event, unless
         // an external ACP agent owns the conversation.
-        let session_id = format!(
-            "task-{task}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|time| time.as_millis())
-                .unwrap_or(0)
-        );
-        crate::bridge::ensure();
-        if let Err(error) = crate::bridge::create_session(&session_id) {
-            eprintln!("phase1: create_session failed: {error}");
-        } else {
-            let item_id = {
-                let mut app = self.store.borrow_mut();
-                let Some(task_ref) = app.tasks.get_mut(task) else {
-                    return;
+        let acp_owned = {
+            let app = self.store.borrow();
+            let route = app.tasks.get(task).and_then(|task| task.agent_route.clone());
+            crate::router::effective_route(route.as_deref()).starts_with("acp")
+        };
+        if !acp_owned {
+            let session_id = format!(
+                "task-{task}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|time| time.as_millis())
+                    .unwrap_or(0)
+            );
+            crate::bridge::ensure();
+            if let Err(error) = crate::bridge::create_session(&session_id) {
+                eprintln!("phase1: create_session failed: {error}");
+            } else {
+                let item_id = {
+                    let mut app = self.store.borrow_mut();
+                    let Some(task_ref) = app.tasks.get_mut(task) else {
+                        return;
+                    };
+                    task_ref.session_id = Some(session_id.clone());
+                    task_ref.plan_item_id.clone()
                 };
-                task_ref.session_id = Some(session_id.clone());
-                task_ref.plan_item_id.clone()
-            };
-            if let Some(item_id) = item_id {
-                crate::schedule::note_session(&item_id, &session_id);
+                if let Some(item_id) = item_id {
+                    crate::schedule::note_session(&item_id, &session_id);
+                }
+                crate::state::save(&self.store);
             }
-            crate::state::save(&self.store);
-        }
-        let prompt = self.store.borrow().tasks.get(task).and_then(|task| {
-            task.turns.iter().rev().find_map(|turn| match turn {
-                crate::model::Turn::User { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-        });
-        if !crate::dsh_agent::enabled() {
-            if let Some(prompt) = prompt {
-                let _ = crate::bridge::begin_turn(&prompt);
+            let prompt = self.store.borrow().tasks.get(task).and_then(|task| {
+                task.turns.iter().rev().find_map(|turn| match turn {
+                    crate::model::Turn::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            if !crate::dsh_agent::enabled() {
+                if let Some(prompt) = prompt {
+                    let _ = crate::bridge::begin_turn(&prompt);
+                }
             }
         }
         // Paint the user's turn before waiting for any agent handshake.
