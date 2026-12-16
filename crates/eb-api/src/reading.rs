@@ -1979,9 +1979,12 @@ mod tests {
 
         // Deleted after the read: refuse.
         std::fs::remove_file(root.join("ok.txt")).unwrap();
+        app.refresh_artifact_files(task);
         assert!(app.external_open_target(task).is_err());
         std::fs::write(root.join("ok.txt"), "fine").unwrap();
-        // Recreated = a different object: refuse as replaced.
+        // Recreated after an observed missing period = a different
+        // object: refuse as replaced.
+        app.refresh_artifact_files(task);
         assert!(app.external_open_target(task).is_err());
 
         // Unauthorized external file: the reading itself refuses to load,
@@ -2170,10 +2173,13 @@ mod tests {
         let status = app.open_reading(task, &file, ReadIntent::Explicit, &FsBackend);
         assert_eq!(status, Some(ReadStatus::Ready));
 
-        // The granted object is swapped behind the app's back: the live
-        // probe no longer matches the grant, which is revoked on the spot.
+        // The granted object is swapped behind the app's back. The Files
+        // page refresh observes the deletion first; the later appearance
+        // after a missing period reads Replaced and revokes the grant.
         std::fs::remove_file(&file).unwrap();
+        app.refresh_artifact_files(task);
         std::fs::write(&file, "v2-replaced").unwrap();
+        app.refresh_artifact_files(task);
         let status = app.view_reading_latest(task, &FsBackend);
         assert_eq!(status, Some(ReadStatus::Unauthorized));
         let entry = &app.tasks[task].files.entries()[0];
