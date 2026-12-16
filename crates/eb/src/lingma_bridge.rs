@@ -39,6 +39,7 @@ const SHELL_TYPE_KEY: &str = "ai-coding/shell-type";
 const PROXY_ID_BASE: u64 = 9_000_000;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 #[derive(Default, Debug)]
@@ -117,15 +118,12 @@ fn candidate_data_dirs(work_dir: &Option<PathBuf>) -> Vec<PathBuf> {
     if let Some(dir) = work_dir {
         dirs.push(dir.clone());
     }
-    #[cfg(target_os = "linux")]
-    {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".config"));
-        dirs.push(base.join("Lingma"));
-        dirs.push(base.join("lingma"));
-        dirs.push(home().join(".lingma"));
-    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"));
+    dirs.push(base.join("Lingma"));
+    dirs.push(base.join("lingma"));
+    dirs.push(home().join(".lingma"));
     #[cfg(target_os = "macos")]
     {
         dirs.push(home().join("Library/Application Support/Lingma"));
@@ -654,6 +652,9 @@ impl Fragments {
                 }
             }
             0x1 | 0x2 => {
+                if self.opcode.is_some() {
+                    return Err("interleaved data frame during fragmented message".to_string());
+                }
                 if frame.fin {
                     if frame.payload.len() > self.limit {
                         return Err("WebSocket message too large".to_string());
@@ -813,11 +814,14 @@ impl LspDecoder {
 
     fn next_message(&mut self) -> Result<Option<Value>, String> {
         let Some(position) = find_subslice(&self.buf, b"\r\n\r\n") else {
-            if self.buf.len() > 64 * 1024 {
+            if self.buf.len() > MAX_HEADER_BYTES {
                 return Err("Content-Length header too large".to_string());
             }
             return Ok(None);
         };
+        if position > MAX_HEADER_BYTES {
+            return Err("Content-Length header too large".to_string());
+        }
         let header = String::from_utf8_lossy(&self.buf[..position]).to_string();
         let mut length = None;
         for line in header.split("\r\n") {
@@ -1162,6 +1166,47 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("Sec-WebSocket-Accept"), "{error}");
+    }
+
+    #[test]
+    fn lsp_decoder_rejects_an_oversized_header_in_one_chunk() {
+        let mut header = vec![b'x'; MAX_HEADER_BYTES + 1];
+        header.extend_from_slice(b"\r\n\r\n");
+        let mut decoder = LspDecoder::new();
+        decoder.push(&header);
+        let error = decoder.next_message().unwrap_err();
+        assert!(error.contains("header too large"), "{error}");
+    }
+
+    #[test]
+    fn interleaved_data_frames_during_fragmentation_are_rejected() {
+        for fin in [false, true] {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&server_frame(false, 0x1, b"part"));
+            raw.extend_from_slice(&server_frame(fin, 0x2, b"other"));
+            let mut fragments = Fragments::new();
+            let first = parse_ws_frame(&mut raw).unwrap().unwrap();
+            assert!(fragments.accept(first).unwrap().is_none());
+            let second = parse_ws_frame(&mut raw).unwrap().unwrap();
+            let error = fragments.accept(second).unwrap_err();
+            assert!(error.contains("interleaved"), "{error}");
+        }
+    }
+
+    #[test]
+    fn candidate_data_dirs_include_the_declared_config_and_legacy_dirs() {
+        let dirs = candidate_data_dirs(&None);
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".config"));
+        assert!(dirs.contains(&base.join("Lingma")));
+        assert!(dirs.contains(&base.join("lingma")));
+        assert!(dirs.contains(&home().join(".lingma")));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(dirs.contains(&home().join("Library/Application Support/Lingma")));
+            assert!(dirs.contains(&home().join("Library/Application Support/lingma")));
+        }
     }
 
     #[test]

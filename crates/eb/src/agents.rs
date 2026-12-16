@@ -15,9 +15,10 @@
 //! `EVOBUDDY_ACP_AGENT` still overrides the selection for ad-hoc runs; the
 //! persisted choice lives in `~/.evobuddy/acp.json`.
 //!
-//! An entry marked `experimental` is hidden from selection until
-//! `EVOBUDDY_ACP_EXPERIMENTAL=1` opts in: its end-to-end prompt, permission,
-//! cancellation and disconnect paths are not verified yet.
+//! An entry marked `experimental` is hidden from selection — Settings radios,
+//! the composer route menu and route lookup — until `EVOBUDDY_ACP_EXPERIMENTAL=1`
+//! opts in: its end-to-end prompt, permission, cancellation and disconnect
+//! paths are not verified yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -122,13 +123,15 @@ impl AgentEntry {
     /// Startable *and* confirmed to be this agent, and selectable — an
     /// experimental entry only becomes verified after explicit opt-in.
     pub fn verified(&self) -> bool {
-        self.installed()
-            && self.home_ok()
-            && self.selectable_with(experimental_enabled())
+        self.installed() && self.home_ok() && self.selectable()
     }
 
     pub fn experimental(&self) -> bool {
         self.experimental
+    }
+
+    pub fn selectable(&self) -> bool {
+        self.selectable_with(experimental_enabled())
     }
 
     pub fn selectable_with(&self, experimental_opt_in: bool) -> bool {
@@ -161,6 +164,18 @@ impl AgentEntry {
     pub fn installed(&self) -> bool {
         self.commands.iter().any(|candidate| resolve(candidate).is_some())
             && self.requires.iter().all(|name| resolve(name).is_some())
+            && self.self_present()
+    }
+
+    pub fn self_backed(&self) -> bool {
+        self.commands.iter().any(|command| command == "{self}")
+    }
+
+    /// `{self}` is this binary on every machine, so it cannot prove that an
+    /// external agent is present. A self-backed entry with a declared state
+    /// directory counts as present only when one of those directories exists.
+    pub fn self_present(&self) -> bool {
+        !self.self_backed() || self.home.is_empty() || self.home_ok()
     }
 
     /// The command line as the settings page shows it.
@@ -403,13 +418,17 @@ fn config_path() -> PathBuf {
 
 pub fn selected() -> &'static AgentEntry {
     if let Ok(value) = std::env::var("EVOBUDDY_ACP_AGENT") {
-        if let Some(entry) = find(&value) {
+        if let Some(entry) = find(&value).filter(|entry| entry.selectable()) {
             return entry;
         }
     }
     if let Ok(text) = std::fs::read_to_string(config_path()) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(entry) = value["agent"].as_str().and_then(find) {
+            if let Some(entry) = value["agent"]
+                .as_str()
+                .and_then(find)
+                .filter(|entry| entry.selectable())
+            {
                 return entry;
             }
         }
@@ -418,6 +437,12 @@ pub fn selected() -> &'static AgentEntry {
 }
 
 pub fn save(entry: &AgentEntry) -> Result<(), String> {
+    if !entry.selectable() {
+        return Err(format!(
+            "{} is experimental; set EVOBUDDY_ACP_EXPERIMENTAL=1 to select it",
+            entry.label()
+        ));
+    }
     let root = config_path()
         .parent()
         .map(Path::to_path_buf)
@@ -620,8 +645,28 @@ mod tests {
         let current = std::env::current_exe().unwrap();
         assert_eq!(resolve("{self}"), Some(current));
         let bridged = entry("bridged", &["{self}"], &[]);
+        assert!(bridged.self_backed());
         assert_eq!(bridged.launch().map(|(path, _)| path), resolve("{self}"));
         assert!(bridged.installed());
+    }
+
+    #[test]
+    fn a_self_backed_entry_needs_its_state_directory_to_count_as_installed() {
+        let root = scratch("self-home");
+        let state = root.join("state");
+        let bridged = entry_with_home("bridged", &["{self}"], &[], &[state.to_str().unwrap()]);
+        assert!(bridged.self_backed());
+        assert!(bridged.launch().is_some());
+        assert!(!bridged.home_ok());
+        assert!(!bridged.self_present());
+        assert!(!bridged.installed());
+        assert!(!bridged.verified());
+
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(bridged.home_ok());
+        assert!(bridged.self_present());
+        assert!(bridged.installed());
+        assert!(bridged.verified());
     }
 
     #[test]

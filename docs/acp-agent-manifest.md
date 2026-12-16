@@ -343,17 +343,27 @@ pub fn reload_user_entries();                            // agents.d 重载（§
   - WebSocket 握手按 RFC 6455 完整校验（状态行必须为 `HTTP/1.1 101`，
     `Upgrade: websocket`、`Connection: Upgrade` token、以及由请求 key 派生的
     `Sec-WebSocket-Accept`），分片消息按重组后的总字节数限制上限，单帧与累计
-    超限都会中止桥接；
+    超限都会中止桥接；分片未结束就收到新的 `0x1`/`0x2` 数据帧按 RFC 6455 §5.4
+    直接报错；`Content-Length` 头累计（包括一次性到达的整块）超过 64 KiB 也会拒绝；
   - 只附着于本地已运行的 Lingma IDE，不启动 Lingma、不安装/升级；`home` 声明
     `~/.config/Lingma`、`~/.config/lingma`、`~/.lingma`、
-    `~/Library/Application Support/Lingma`；可用 `--work-dir <dir>` 或
-    `--port <port>` 覆盖发现。
+    `~/Library/Application Support/Lingma`；mac 上的候选数据目录现在也扫描
+    `~/.config/{Lingma,lingma}`、`~/.lingma` 与
+    `~/Library/Application Support/{Lingma,lingma}`，与 manifest 的 `home` 对齐；
+    可用 `--work-dir <dir>` 或 `--port <port>` 覆盖发现。
+  - `commands: ["{self}"]` 在每台机器都解析到 EvoBuddy 自身二进制，因此不能用来
+    证明 Lingma IDE 已安装：`home` 非空时 `installed()`、扫描 hit 与 Settings 的
+    Installed/Select 列都额外要求 `home_ok()`（`self_present()`），否则显示
+    `not installed`、不计入扫描摘要，也不会显示 `EVOBUDDY_ACP_EXPERIMENTAL=1`
+    提示。
   - 本机实测（mac 0.11.4，IDE 未登录）：`EB_ACP_PROBE=lingma` rc=0，
     `initialize` + `session/new` 通过；`session/prompt` 在未登录时后端返回
     `user not login`，已登录的完整对话、工具/权限请求、取消与断开路径均未验证。
     因此 manifest 将 `lingma` 标为 `"experimental": true`：默认不出现 radio、
-    不参与 candidate 晋升，Settings 的 Select 列显示
-    `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`；只有显式设置
+    不参与 candidate 晋升、不出现在 composer 路由菜单，`agents::selected()`、
+    `router::load()`、`set_acp()`/`agents::save()` 与 `acp:` 路由查找都要求
+    `selectable()`；Settings 的 Select 列显示
+    `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。只有显式设置
     `EVOBUDDY_ACP_EXPERIMENTAL=1`（或 `true`）后才可选中，`EB_ACP_PROBE=lingma`
     仍可直接握手取证。
 - **2026-12-15 追加可路由条目 `deepseek`（DeepSeek Harness）**：`dsh --profile acp`，

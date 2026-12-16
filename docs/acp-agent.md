@@ -50,10 +50,11 @@ agent 列表是一张数据表，编译进二进制：`crates/eb/data/agents.jso
 `source`（`builtin` / `registry:<id>` / `user`）。
 
 标了 `"experimental": true` 的条目受门控：只有 `EVOBUDDY_ACP_EXPERIMENTAL` 为
-`1` 或 `true` 时 `verified()` 才可能为真；默认在 Settings 里没有 radio、也不参与
-candidate 晋升，Select 列显示 `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。
-目前只有 `lingma` 是实验条目：已登录的 `session/prompt`、工具/权限请求、取消与
-断开路径都尚未验证。
+`1` 或 `true` 时 `selectable()` 才为真；默认在 Settings 里没有 radio、不参与
+candidate 晋升、不出现在 composer 路由菜单，`agents::selected()`、`router::load()`、
+菜单与 `acp:` 路由查找也会忽略它（`EVOBUDDY_ACP_AGENT=lingma` 会落回默认/已选条目），
+Select 列显示 `experimental — set EVOBUDDY_ACP_EXPERIMENTAL=1`。目前只有 `lingma`
+是实验条目：已登录的 `session/prompt`、工具/权限请求、取消与断开路径都尚未验证。
 
 解析规则：带 `/` 或绝对路径的候选按原样取用（`~` 展开），裸名字**只查 `PATH`**
 ——不查当前目录，任务 workspace 里丢一个同名文件不能顶替真正的 agent。`requires`
@@ -62,10 +63,15 @@ candidate 晋升，Select 列显示 `experimental — set EVOBUDDY_ACP_EXPERIMEN
 **`home`：同名可执行文件不算证据。** 裸名字在 `PATH` 上谁都可能命中，所以条目可以
 声明该 agent 在 `$HOME` 下的状态目录（`~/` 或绝对路径，**精确匹配、任一命中即可**），
 声明了就必须有一个存在才算 `verified()`——`verified()` 决定 Settings 里给不给 radio、
-以及 candidate 会不会晋升进菜单。`installed()` / `launch()` 口径不变：已经选中的路由
-不会因为状态目录被删而失效，探针也仍能对未晋升条目握手。不声明 `home` 的条目不做
-校验（表格写 `home: not declared`），`agents.d` 的用户条目默认不声明；想跳过校验，把
-该 id 在 `agents.d` 里覆盖成不带 `home` 的条目即可。匹配必须精确：本机同时有
+以及 candidate 会不会晋升进菜单。`commands` 含 `{self}` 的条目（当前为 `lingma`
+的 `lingma-bridge`）本身总能解析到当前 EvoBuddy 二进制，不能证明外部 agent 存在；
+只要它声明了非空 `home`，`installed()`、扫描 hit 与 Settings 的 Installed/Select
+列也要求 `home_ok()`（`self_present()`），否则显示未安装/不计入扫描摘要，且不会
+先弹出 `EVOBUDDY_ACP_EXPERIMENTAL=1` 提示。`launch()` 与探针仍可对未晋升条目握手；
+普通外部命令的 `installed()` / `launch()` 口径不变：已经选中的路由不会因为状态目录
+被删而失效。不声明 `home` 的条目不做校验（表格写 `home: not declared`），`agents.d`
+的用户条目默认不声明；想跳过校验，把该 id 在 `agents.d` 里覆盖成不带 `home` 的条目
+即可。匹配必须精确：本机同时有
 `~/.opencodereview`、`~/.qodersec`、`~/.jcode-scratch-crosslink`、
 `~/.minimax-code-install-logs`，前缀匹配会把它们算成 `~/.opencode` / `~/.qoder` /
 `~/.jcode` / `~/.minimax-code`。

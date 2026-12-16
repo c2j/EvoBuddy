@@ -34,6 +34,9 @@ impl Report {
     /// A candidate is reported when its own ACP entry point is on disk, or when
     /// the CLI it adapts is — the settings page then says which one is missing.
     pub fn candidate_present(&self, entry: &crate::agents::AgentEntry) -> bool {
+        if !entry.self_present() {
+            return false;
+        }
         self.hit(entry.id()).is_some()
             || entry
                 .requires()
@@ -68,11 +71,7 @@ pub fn scan() -> Report {
     let mut hits = Vec::new();
     for entries in [crate::agents::all(), crate::agents::candidates()] {
         for entry in entries {
-            let Some(path) = entry
-                .commands()
-                .iter()
-                .find_map(|command| locate_in(&dirs, command))
-            else {
+            let Some(path) = entry_hit(&dirs, entry) else {
                 continue;
             };
             hits.push(Hit {
@@ -82,6 +81,16 @@ pub fn scan() -> Report {
         }
     }
     Report { dirs, hits }
+}
+
+fn entry_hit(dirs: &[PathBuf], entry: &crate::agents::AgentEntry) -> Option<PathBuf> {
+    if !entry.self_present() {
+        return None;
+    }
+    entry
+        .commands()
+        .iter()
+        .find_map(|command| locate_in(dirs, command))
 }
 
 /// An absolute or separator-bearing command is taken as written; a bare name is
@@ -269,6 +278,43 @@ mod tests {
     fn self_command_resolves_to_the_running_binary() {
         assert_eq!(locate_in(&[], "{self}"), crate::agents::resolve_self());
         assert!(locate_in(&[], "{self}").is_some());
+    }
+
+    #[test]
+    fn a_self_backed_entry_without_its_home_is_not_a_hit() {
+        let missing = std::env::temp_dir().join(format!(
+            "eb-agent-scan-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let missing_entry: crate::agents::AgentEntry = serde_json::from_value(serde_json::json!({
+            "id": "self-test",
+            "label": "self",
+            "description": "d",
+            "commands": ["{self}"],
+            "args": [],
+            "home": [missing.display().to_string()],
+            "source": {"kind": "user"}
+        }))
+        .unwrap();
+        assert!(!missing_entry.self_present());
+        assert!(!missing_entry.installed());
+        assert_eq!(entry_hit(&[], &missing_entry), None);
+        assert!(!Report::default().candidate_present(&missing_entry));
+
+        let present = scratch("self-present");
+        let present_entry: crate::agents::AgentEntry = serde_json::from_value(serde_json::json!({
+            "id": "self-test",
+            "label": "self",
+            "description": "d",
+            "commands": ["{self}"],
+            "args": [],
+            "home": [present.display().to_string()],
+            "source": {"kind": "user"}
+        }))
+        .unwrap();
+        assert!(present_entry.self_present());
+        assert_eq!(entry_hit(&[], &present_entry), crate::agents::resolve_self());
     }
 
     #[test]

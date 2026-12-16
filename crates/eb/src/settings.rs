@@ -921,6 +921,7 @@ fn fill_acp_rows(list: &gtk::Box, status: &gtk::Label) {
             cell.pack_start(&row_status, false, false, 0);
         } else {
             let reason = if installed
+                && entry.home_ok()
                 && entry.experimental()
                 && !crate::agents::experimental_enabled()
             {
