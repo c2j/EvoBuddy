@@ -647,6 +647,11 @@ impl App {
     /// Drop the least-recently-viewed snapshot belonging to a task other
     /// than `protected`, until `needed_bytes`/`needed_count` fit or nothing
     /// evictable remains. Returns whether the budget now fits.
+    ///
+    /// Eviction only starts after proving the load CAN fit: if even
+    /// releasing every non-protected snapshot would not make room, the
+    /// answer is `false` with nothing evicted — a doomed load must not
+    /// destroy readings it can never replace (review fix 5).
     fn make_room(
         &mut self,
         protected: Option<usize>,
@@ -654,6 +659,27 @@ impl App {
         needed_count: usize,
     ) -> bool {
         let budget = self.read_budget;
+        // Phase 1: the best case is every evictable snapshot gone.
+        let (count, bytes) = self.budget_used();
+        let (evictable_count, evictable_bytes) = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != protected)
+            .filter_map(|(_, task)| {
+                let reading = task.reading.as_ref()?;
+                let snapshot = reading.snapshot.as_ref()?;
+                Some((1usize, snapshot.charge().saturating_add(reading.aux_bytes)))
+            })
+            .fold((0usize, 0usize), |(c, b), (dc, db)| {
+                (c + dc, b.saturating_add(db))
+            });
+        let fits_if_all_evicted = count - evictable_count + needed_count <= budget.max_snapshots
+            && bytes.saturating_sub(evictable_bytes) + needed_bytes <= budget.max_bytes;
+        if !fits_if_all_evicted {
+            return false;
+        }
+        // Phase 2: evict least-recently-viewed first, as before.
         loop {
             let (count, bytes) = self.budget_used();
             if count + needed_count <= budget.max_snapshots
@@ -832,35 +858,28 @@ impl App {
                 ObjectState::Present => {}
             }
         }
-        // Identity is (object id, size+mtime stamp): a delete + recreate
-        // can reuse the inode, but rarely reproduces the stamp, so a
-        // mismatch on either refuses the open.
+        // Identity is the object id plus observation history — NOT the
+        // content stamp (issue #54: object identity ≠ content version).
+        // A same-object content change is a new version the grant still
+        // covers; only a different object refuses the open.
         let expected_object = reading
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.object)
             .or_else(|| entry.and_then(|entry| entry.object));
-        let expected_stamp = reading
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.stamp)
-            .or_else(|| entry.and_then(|entry| entry.stamp()));
         match files::probe(&path) {
             files::Probe::Missing => Err("the file no longer exists".into()),
             files::Probe::Present { is_dir: true, .. } => {
                 Err("the path is now a directory".into())
             }
             files::Probe::Present {
-                object: now_object,
-                stamp: now_stamp,
-                ..
+                object: now_object, ..
             } => {
                 let object_ok = match (expected_object, now_object) {
                     (Some(expected), Some(now)) => expected == now,
                     _ => true,
                 };
-                let stamp_ok = expected_stamp.is_none_or(|expected| expected == now_stamp);
-                if object_ok && stamp_ok {
+                if object_ok {
                     Ok(path)
                 } else {
                     Err("the file was replaced since it was read".into())
@@ -968,28 +987,27 @@ impl App {
         // A dangling symlink cannot be judged — same refusal
         // `markdown_image_target` gives embedded images.
         if canon.is_symlink() && canon.canonicalize().is_err() {
-            reading.status = ReadStatus::Unreadable;
-            reading.detail = Some("link target cannot be resolved".into());
-            if same_path {
-                reading.snapshot = old.and_then(|r| r.snapshot);
-            }
-            self.store_reading(task_index, reading);
-            return Some(ReadStatus::Unreadable);
+            return self.store_failure(
+                task_index,
+                old,
+                same_path,
+                reading,
+                ReadStatus::Unreadable,
+                Some("link target cannot be resolved".into()),
+            );
         }
 
         if access == Access::External {
-            reading.status = ReadStatus::Unauthorized;
-            reading.detail =
-                Some("outside the workspace; the user must grant this file explicitly".into());
             // A reload that lost authorization keeps the last bytes on
             // screen — they were read while authorized — with the notice.
-            if same_path && !replace_slot {
-                if let Some(old) = old {
-                    reading.snapshot = old.snapshot;
-                }
-            }
-            self.store_reading(task_index, reading);
-            return Some(ReadStatus::Unauthorized);
+            return self.store_failure(
+                task_index,
+                old,
+                same_path && !replace_slot,
+                reading,
+                ReadStatus::Unauthorized,
+                Some("outside the workspace; the user must grant this file explicitly".into()),
+            );
         }
 
         // Live re-check before any bytes are read: a granted external file
@@ -999,33 +1017,26 @@ impl App {
         // authorized or shown.
         let found = files::probe(&canon);
         if access == Access::Granted {
-            let (granted, granted_stamp) = entry_pos
-                .map(|index| {
-                    let entry = &self.tasks[task_index].files.entries()[index];
-                    (entry.granted_object(), entry.stamp())
-                })
-                .unwrap_or((None, None));
-            if let files::Probe::Present {
-                object: Some(now),
-                stamp: now_stamp,
-                ..
-            } = &found
+            let granted = entry_pos.and_then(|index| {
+                self.tasks[task_index].files.entries()[index].granted_object()
+            });
+            if let (Some(granted), files::Probe::Present {
+                object: Some(now), ..
+            }) = (granted, &found)
             {
-                // The grant binds the object; the stamp guards the same
-                // inode-reuse case the registry's Replaced check covers.
-                let object_bad = granted.is_some_and(|granted| granted != *now);
-                let stamp_bad = granted_stamp.is_some_and(|stamp| stamp != *now_stamp);
-                if object_bad || stamp_bad {
+                // Object identity only: a stamp change on the same object
+                // is a new content version, not a replacement — the grant
+                // stands and 「查看新版」 may read it.
+                if granted != *now {
                     self.tasks[task_index].files.clear_grant_for(&canon);
-                    reading.status = ReadStatus::Unauthorized;
-                    reading.detail = Some(
-                        "the granted file was replaced; authorize it again".into(),
+                    return self.store_failure(
+                        task_index,
+                        old,
+                        same_path && !replace_slot,
+                        reading,
+                        ReadStatus::Unauthorized,
+                        Some("the granted file was replaced; authorize it again".into()),
                     );
-                    if same_path && !replace_slot {
-                        reading.snapshot = old.and_then(|r| r.snapshot);
-                    }
-                    self.store_reading(task_index, reading);
-                    return Some(ReadStatus::Unauthorized);
                 }
             }
         }
@@ -1066,16 +1077,10 @@ impl App {
                     ),
                     ReadFailure::Io(reason) => (ReadStatus::Unreadable, Some(reason)),
                 };
-                reading.status = status;
-                reading.detail = detail;
-                if same_path {
-                    // Reload of the same path keeps the last snapshot under
-                    // the failure notice; a fresh open of a missing file
-                    // simply has nothing to show.
-                    reading.snapshot = old.and_then(|r| r.snapshot);
-                }
-                self.store_reading(task_index, reading);
-                return Some(status);
+                // Reload of the same path keeps the last snapshot under
+                // the failure notice; a fresh open of a missing file
+                // simply has nothing to show.
+                return self.store_failure(task_index, old, same_path, reading, status, detail);
             }
         };
 
@@ -1088,13 +1093,14 @@ impl App {
             // text, oversized/corrupt/truncated image). A same-path reload
             // keeps the last good bytes under the reason; a fresh open just
             // shows the status.
-            reading.status = payload_status;
-            reading.detail = payload_detail;
-            if same_path {
-                reading.snapshot = old.and_then(|r| r.snapshot);
-            }
-            self.store_reading(task_index, reading);
-            return Some(payload_status);
+            return self.store_failure(
+                task_index,
+                old,
+                same_path,
+                reading,
+                payload_status,
+                payload_detail,
+            );
         };
 
         // The slot being replaced frees its old bytes first; the budget
@@ -1144,6 +1150,34 @@ impl App {
         reading.status = status;
         reading.snapshot = Some(snapshot);
         reading.object_replaced = object_replaced;
+        self.store_reading(task_index, reading);
+        Some(status)
+    }
+
+    /// Store a failed load. When the failure keeps the previous snapshot
+    /// (`keep_old`), the WHOLE old reading is cloned — `aux_bytes`,
+    /// `last_viewed` and `pinned` survive — and only status/detail
+    /// change; rebuilding a fresh `Reading` here would silently drop the
+    /// decoded-image bytes from the budget (review fix 4).
+    fn store_failure(
+        &mut self,
+        task_index: usize,
+        old: Option<Reading>,
+        keep_old: bool,
+        mut reading: Reading,
+        status: ReadStatus,
+        detail: Option<String>,
+    ) -> Option<ReadStatus> {
+        if keep_old {
+            if let Some(mut kept) = old {
+                kept.status = status;
+                kept.detail = detail;
+                self.store_reading(task_index, kept);
+                return Some(status);
+            }
+        }
+        reading.status = status;
+        reading.detail = detail;
         self.store_reading(task_index, reading);
         Some(status)
     }
@@ -2293,6 +2327,145 @@ mod tests {
         app.open_task(b);
         app.open_task(a);
         assert!(app.reading(a).unwrap().last_viewed > viewed_at_open);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review fix 3: an Artifact event is a file report, not a preview
+    /// replacement — writing ANOTHER file keeps the Read preview, the
+    /// panel state and the snapshot exactly as they were. Only a write
+    /// to the file being read earns a `pending_update` hint.
+    #[test]
+    fn an_artifact_for_another_file_keeps_preview_panel_and_snapshot() {
+        let root = tempdir("artifact-keep");
+        std::fs::write(root.join("notes.md"), "# notes\n").unwrap();
+        std::fs::write(root.join("out.rs"), "fn main() {}\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "notes.md");
+        app.tasks[task].files.report(
+            &root,
+            &FileTouch {
+                path: "out.rs".into(),
+                action: FileAction::Write,
+            },
+        );
+        app.open_reading(task, &root.join("notes.md"), ReadIntent::Explicit, &FsBackend);
+        let bytes = app
+            .reading(task)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .bytes
+            .clone();
+
+        app.tool_preview = Some(crate::model::Artifact {
+            name: "notes.md".into(),
+            code: "preview".into(),
+        });
+        app.tool_preview_task = Some(task);
+        app.detail_visible = false;
+
+        app.apply_agent_event(
+            task,
+            crate::AgentEvent::Artifact {
+                artifact: crate::model::Artifact {
+                    name: "out.rs".into(),
+                    code: "fn main() {}".into(),
+                },
+            },
+        );
+        assert!(app.tool_preview.is_some());
+        assert_eq!(app.tool_preview_task, Some(task));
+        assert!(!app.detail_visible, "artifact must not pop the panel");
+        let reading = app.reading(task).unwrap();
+        assert_eq!(reading.status, ReadStatus::Ready);
+        assert_eq!(reading.snapshot.as_ref().unwrap().bytes, bytes);
+        assert!(!reading.pending_update);
+
+        // A write to the file being read surfaces ONLY as pending_update —
+        // the stored snapshot is untouched until 「查看新版」.
+        std::fs::write(root.join("notes.md"), "# notes v2\n").unwrap();
+        app.apply_agent_event(
+            task,
+            crate::AgentEvent::FileReport {
+                touches: vec![FileTouch {
+                    path: "notes.md".into(),
+                    action: FileAction::Write,
+                }],
+            },
+        );
+        let reading = app.reading(task).unwrap();
+        assert!(reading.pending_update);
+        assert_eq!(reading.snapshot.as_ref().unwrap().bytes, bytes);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review fix 4: a failed reload that keeps the old snapshot clones
+    /// the whole Reading — `aux_bytes` (the decoded-image cache) stays
+    /// counted instead of silently dropping out of the budget.
+    #[test]
+    fn a_failed_reload_keeps_aux_bytes_counted() {
+        let root = tempdir("aux-keep");
+        std::fs::write(root.join("doc.txt"), "body").unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.txt");
+        app.open_reading(task, &root.join("doc.txt"), ReadIntent::Explicit, &FsBackend);
+        let path = app.reading(task).unwrap().path.clone();
+        app.set_reading_aux(&path, 20 * 1024 * 1024).unwrap();
+
+        std::fs::remove_file(root.join("doc.txt")).unwrap();
+        let status = app.view_reading_latest(task, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::Missing));
+        let reading = app.reading(task).unwrap();
+        assert!(reading.snapshot.is_some(), "old bytes stay on screen");
+        assert_eq!(
+            reading.aux_bytes, 20 * 1024 * 1024,
+            "the decoded cache must stay counted through the failure"
+        );
+        let (_, used) = app.budget_used();
+        assert!(used >= 20 * 1024 * 1024);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review fix 5: a load that cannot fit even after evicting every
+    /// other snapshot is refused WITHOUT evicting — doomed loads must
+    /// not destroy readings they can never replace.
+    #[test]
+    fn an_impossible_load_evicts_nothing() {
+        let root = tempdir("doomed");
+        std::fs::write(root.join("a.txt"), "a".repeat(1024)).unwrap();
+        std::fs::write(root.join("b.txt"), "b".repeat(1024)).unwrap();
+        std::fs::write(root.join("big.txt"), "x".repeat(4096)).unwrap();
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let task = app.begin_task("t").unwrap();
+            app.tasks[task].workspace_id = Some("w".into());
+            tasks.push(task);
+        }
+        app.read_budget = SnapshotBudget {
+            max_snapshots: 8,
+            max_bytes: 2048,
+        };
+        app.open_reading(tasks[0], &root.join("a.txt"), ReadIntent::Explicit, &FsBackend);
+        app.open_reading(tasks[1], &root.join("b.txt"), ReadIntent::Explicit, &FsBackend);
+
+        // 4 KiB can never fit a 2048-byte budget: refused, and BOTH held
+        // snapshots survive untouched.
+        let status =
+            app.open_reading(tasks[2], &root.join("big.txt"), ReadIntent::Explicit, &FsBackend);
+        assert_eq!(status, Some(ReadStatus::OverBudget));
+        for task in [tasks[0], tasks[1]] {
+            let reading = app.reading(task).unwrap();
+            assert_eq!(reading.status, ReadStatus::Ready);
+            assert!(reading.snapshot.is_some(), "evicted by a doomed load");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

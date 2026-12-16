@@ -61,8 +61,10 @@ pub struct FilesWiring {
     pub open_external: Rc<dyn Fn() -> Result<(), String>>,
     /// Report decoded bytes held by rendered embedded images, keyed by
     /// reading path — they are a decoded-image cache and count toward the
-    /// snapshot budget. Deferred to idle time by the caller.
-    pub report_aux: Rc<dyn Fn(String, usize)>,
+    /// snapshot budget. Deferred to idle time by the caller. `Err` means
+    /// the budget refused the charge: the caller must release the decoded
+    /// widgets it just built (a rebuild re-renders with images refused).
+    pub report_aux: Rc<dyn Fn(String, usize) -> Result<(), String>>,
     /// Would `bytes` more decoded image bytes still fit the snapshot
     /// budget for the reading at `path`? Asked BEFORE decoding so an
     /// over-budget embedded image is refused up front.
@@ -947,7 +949,7 @@ fn reading_page(
     if reading.is_markdown && reading.text.is_some() && !markdown_rendered {
         // Source mode holds no embedded-image cache: release whatever the
         // rendered view reported.
-        report_files_aux(wiring, &reading.path, 0);
+        report_files_aux(wiring, view, &reading.path, 0);
     }
 
     if let Some(image) = &reading.image {
@@ -961,7 +963,7 @@ fn reading_page(
         if reading.is_markdown && markdown_rendered {
             view.borrow_mut().code_view = None;
             column.pack_start(
-                &markdown_file_view(text, wiring, &reading.path),
+                &markdown_file_view(text, wiring, view, &reading.path),
                 true,
                 true,
                 0,
@@ -990,11 +992,25 @@ fn reading_page(
 /// Report embedded-image decoded bytes to the snapshot budget on an idle
 /// tick — `fill_files` runs while the store is borrowed, so a synchronous
 /// callback would double-borrow it. Path-keyed so a task switch in between
-/// cannot misattribute the charge.
-fn report_files_aux(wiring: &FilesWiring, path: &str, bytes: usize) {
+/// cannot misattribute the charge. A refused report means decoded widgets
+/// are on screen but uncounted: rebuild the page so the images are
+/// refused up front (`aux_fits`) and their pixbufs released.
+fn report_files_aux(
+    wiring: &FilesWiring,
+    view: &Rc<RefCell<ArtifactView>>,
+    path: &str,
+    bytes: usize,
+) {
     let report = wiring.report_aux.clone();
     let path = path.to_string();
-    gtk::glib::idle_add_local_once(move || report(path, bytes));
+    let view = Rc::downgrade(view);
+    gtk::glib::idle_add_local_once(move || {
+        if report(path, bytes).is_err() {
+            if let Some(view) = view.upgrade() {
+                gtk::glib::idle_add_local_once(move || rebuild_files(&view));
+            }
+        }
+    });
 }
 
 /// The 成品 view: rendered markdown in a scroller. Embedded images resolve
@@ -1002,7 +1018,12 @@ fn report_files_aux(wiring: &FilesWiring, path: &str, bytes: usize) {
 /// come back as reason labels, never reads. Decoded bytes are summed and
 /// reported to the snapshot budget; a source-mode or non-markdown rebuild
 /// reports zero so the aux charge cannot linger.
-fn markdown_file_view(source: &Rc<str>, wiring: &FilesWiring, path: &str) -> gtk::ScrolledWindow {
+fn markdown_file_view(
+    source: &Rc<str>,
+    wiring: &FilesWiring,
+    view: &Rc<RefCell<ArtifactView>>,
+    path: &str,
+) -> gtk::ScrolledWindow {
     let decoded = Rc::new(Cell::new(0usize));
     let resolve = {
         let resolve_image = wiring.resolve_image.clone();
@@ -1038,7 +1059,7 @@ fn markdown_file_view(source: &Rc<str>, wiring: &FilesWiring, path: &str) -> gtk
         }
     };
     let rendered = crate::markdown::render_file(source, &resolve);
-    report_files_aux(wiring, path, decoded.get());
+    report_files_aux(wiring, view, path, decoded.get());
     let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroll.add(&rendered);

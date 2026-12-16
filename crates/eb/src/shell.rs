@@ -1675,11 +1675,11 @@ pub fn build(
             let store = store.clone();
             Rc::new(move |path: String, bytes: usize| {
                 let mut app = store.borrow_mut();
-                if let Err(reason) =
-                    app.set_reading_aux(std::path::Path::new(&path), bytes)
-                {
-                    eprintln!("[evobuddy] reading aux refused for {path}: {reason}");
-                }
+                app.set_reading_aux(std::path::Path::new(&path), bytes)
+                    .map_err(|reason| {
+                        eprintln!("[evobuddy] reading aux refused for {path}: {reason}");
+                        reason
+                    })
             })
         },
         aux_fits: {

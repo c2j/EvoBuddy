@@ -154,11 +154,6 @@ impl FileEntry {
     pub(crate) fn granted_object(&self) -> Option<ObjectId> {
         self.grant
     }
-
-    /// Last accepted (size, mtime) fingerprint of the live object.
-    pub(crate) fn stamp(&self) -> Option<(u64, i64, i64)> {
-        self.stamp
-    }
 }
 
 /// What one filesystem probe found.
@@ -375,10 +370,7 @@ impl FileRegistry {
                 FileAction::Delete => unreachable!("handled above"),
             });
         }
-        // A Write report is itself proof the agent changed this object, so
-        // its new stamp becomes the accepted baseline instead of evidence
-        // of an unobserved swap.
-        self.observe(index, touch.action == FileAction::Write);
+        self.observe(index);
     }
 
     /// Register a batch of reports from one event; each path is its own
@@ -393,7 +385,7 @@ impl FileRegistry {
     /// recreations and link retargets that happened since the last report.
     pub fn refresh(&mut self) {
         for index in 0..self.entries.len() {
-            self.observe(index, false);
+            self.observe(index);
         }
     }
 
@@ -413,9 +405,21 @@ impl FileRegistry {
         match probe(&self.entries[index].path) {
             Probe::Present {
                 object: Some(object),
+                stamp,
                 ..
             } => {
-                self.entries[index].grant = Some(object);
+                // Re-authorizing IS re-acknowledging the object now on
+                // disk: anchor origin AND object to it — otherwise the
+                // next probe would see `origin != object` and flip the
+                // entry straight back to Replaced, revoking the fresh
+                // grant (the re-grant dead loop).
+                let entry = &mut self.entries[index];
+                entry.grant = Some(object);
+                entry.origin = Some(object);
+                entry.object = Some(object);
+                entry.stamp = Some(stamp);
+                entry.state = ObjectState::Present;
+                entry.seen_missing = false;
                 true
             }
             _ => false,
@@ -441,19 +445,25 @@ impl FileRegistry {
     }
 
     /// Probe the entry's path and fold the result into its object state.
-    /// `trust_content` marks reports that themselves changed the file (a
-    /// Write): the new stamp is then the accepted baseline rather than
-    /// evidence of an unobserved swap.
-    fn observe(&mut self, index: usize, trust_content: bool) {
+    fn observe(&mut self, index: usize) {
         let path = self.entries[index].path.clone();
         let found = probe(&path);
-        self.apply_probe(index, found, trust_content);
+        self.apply_probe(index, found);
     }
 
     /// Fold one probe result into the entry's object state. Kept separate
     /// from [`Self::observe`] so tests can inject object ids instead of
     /// relying on the filesystem to hand out fresh inodes.
-    fn apply_probe(&mut self, index: usize, found: Probe, trust_content: bool) {
+    ///
+    /// Identity is (object id, observation history) ONLY — issue #54:
+    /// object identity is not a content version. The stamp is recorded as
+    /// a content-version hint but never decides identity: the same object
+    /// id with no observed missing period IS the same object, however its
+    /// bytes changed. Known limitation: an unobserved delete+recreate
+    /// that reuses the inode is indistinguishable and reads as the same
+    /// object; the mitigation is that refresh/report probes do observe
+    /// the Missing→Present window whenever the swap is seen.
+    fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {
             Probe::Missing => {
                 let entry = &mut self.entries[index];
@@ -489,16 +499,17 @@ impl FileRegistry {
                     entry.origin = Some(object);
                 }
                 entry.object = Some(object);
+                // The stamp tracks the latest observed content version in
+                // BOTH branches — a stale pre-replacement stamp must not
+                // linger and veto a later re-grant.
+                entry.stamp = Some(stamp);
                 let same_object = entry.origin == Some(object);
-                let content_ok =
-                    trust_content || entry.stamp.is_none() || entry.stamp == Some(stamp);
                 // A missing period between the origin object and this one
                 // breaks continuity: even a reused inode cannot prove this
                 // is the same file, so it reads as `Replaced` (issue #54).
                 let continuous = !entry.seen_missing || !had_origin;
-                if same_object && content_ok && continuous {
+                if same_object && continuous {
                     entry.state = ObjectState::Present;
-                    entry.stamp = Some(stamp);
                     entry.seen_missing = false;
                 } else {
                     // Not provably the same object: no grant carries over.
@@ -667,7 +678,6 @@ mod tests {
                 object: Some(object),
                 stamp,
             },
-            false,
         );
     }
 
@@ -715,30 +725,85 @@ mod tests {
     }
 
     #[test]
-    fn an_unobserved_same_object_swap_is_replaced_by_stamp() {
+    fn same_object_new_stamp_is_a_content_version_not_a_replacement() {
         let root = tempdir("stamp");
-        let file = root.join("f.txt");
+        let outside = tempdir("stamp-out");
+        let file = outside.join("f.txt");
         std::fs::write(&file, "aaaa").unwrap();
 
         let mut registry = FileRegistry::default();
-        registry.report(&root, &touch("f.txt", FileAction::Read));
+        registry.report(
+            &root,
+            &touch(&file.display().to_string(), FileAction::Write),
+        );
         let object = registry.entries()[0].object.unwrap();
-        let stamp = registry.entries()[0].stamp().unwrap();
-        assert_eq!(registry.entries()[0].state, ObjectState::Present);
+        assert!(registry.grant(&file));
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::Granted
+        );
 
-        // Same inode, different (size, mtime): deleted+recreated while no
-        // probe ran. Not provably the same object → Replaced.
-        inject(&mut registry, 0, object, (stamp.0 + 1, stamp.1 + 1, stamp.2 + 1));
-        assert_eq!(registry.entries()[0].state, ObjectState::Replaced);
-
-        // A Write report is trusted to have changed the file itself: the
-        // new stamp becomes the baseline and the entry is Present again…
-        // only if the object still matches the origin.
-        registry.report(&root, &touch("f.txt", FileAction::Write));
-        // The real file still has the original stamp, so the trusted probe
-        // re-accepts it.
-        assert_eq!(registry.entries()[0].state, ObjectState::Present);
+        // Same object id, different (size, mtime): the file was modified
+        // in place. Object identity ≠ content version — this is the SAME
+        // object with new content: Present, grant kept, stamp re-based.
+        inject(&mut registry, 0, object, (999, 999, 999));
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Present);
+        assert_eq!(entry.stamp, Some((999, 999, 999)));
+        assert_eq!(entry.access(registry.root().unwrap()), Access::Granted);
         std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn regrant_after_replacement_anchors_the_new_object() {
+        let root = tempdir("regrant");
+        let outside = tempdir("regrant-out");
+        let file = outside.join("f.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let mut registry = FileRegistry::default();
+        registry.report(
+            &root,
+            &touch(&file.display().to_string(), FileAction::Write),
+        );
+        let old_object = registry.entries()[0].object.unwrap();
+        assert!(registry.grant(&file));
+
+        // Delete observed, then a NEW object appears: Replaced, grant gone.
+        registry.report(
+            &root,
+            &touch(&file.display().to_string(), FileAction::Delete),
+        );
+        let new_object = ObjectId {
+            dev: old_object.dev,
+            ino: old_object.ino + 1,
+        };
+        inject(&mut registry, 0, new_object, (5, 5, 5));
+        assert_eq!(registry.entries()[0].state, ObjectState::Replaced);
+        assert_eq!(
+            registry.entries()[0].access(registry.root().unwrap()),
+            Access::External
+        );
+
+        // Re-granting must anchor the entry to the object now on disk —
+        // a stale pre-replacement stamp cannot veto it (review fix 1).
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "v2").unwrap();
+        assert!(registry.grant(&file));
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Present);
+        assert_eq!(entry.access(registry.root().unwrap()), Access::Granted);
+
+        // The re-anchored grant survives further probes: origin was
+        // re-baselined, so the next observation is the same object —
+        // no dead loop back to Replaced.
+        registry.refresh();
+        let entry = &registry.entries()[0];
+        assert_eq!(entry.state, ObjectState::Present);
+        assert_eq!(entry.access(registry.root().unwrap()), Access::Granted);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]

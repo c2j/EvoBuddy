@@ -1188,22 +1188,12 @@ impl Runner {
         !self.active.borrow().is_empty()
     }
 
-    /// Apply one agent event. A written file drops the Read-preview session
-    /// so the panel shows that file instead of the web view.
+    /// Apply one agent event. An `Artifact` is a file report only: it must
+    /// not clear the Read/tool preview or the shared WebView stack — the
+    /// Files list and the reading's `pending_update` hint are the V1
+    /// surface for written files.
     fn apply_event(&self, task: usize, event: AgentEvent) -> bool {
-        let drop_read = matches!(event, AgentEvent::Artifact { .. });
-        // Only the task on screen may reset the shared preview stack — a
-        // background task's artifact leaves the foreground preview (and
-        // the current reading) alone.
-        let is_current = {
-            let app = self.store.borrow();
-            matches!(app.route, crate::model::Route::Task(index) if index == task)
-        };
-        let applied = self.store.borrow_mut().apply_agent_event(task, event);
-        if drop_read && is_current {
-            crate::preview_web_server::clear_stack();
-        }
-        applied
+        self.store.borrow_mut().apply_agent_event(task, event)
     }
 
     fn supersede_task(&self, task: usize) {
@@ -1288,9 +1278,10 @@ impl Runner {
                             }
                             let done =
                                 matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. });
-                            // WorkBuddy surfaces every file the agent writes in
-                            // the artifact panel. Do the same: when a block
-                            // names a written file, read it and pop the panel.
+                            // WorkBuddy surfaces every file the agent writes
+                            // in the artifact panel. V1 keeps that record but
+                            // treats it as a file report only: the Files list
+                            // is the surface, never a preview/panel takeover.
                             self.apply_event(task, event.clone());
                             if let Some(artifact) = self.written_file_artifact(task, &event) {
                                 self.apply_event(task, AgentEvent::Artifact { artifact });

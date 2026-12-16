@@ -124,10 +124,11 @@ fn symlink_retarget_reload_never_shows_outside_content() {
     assert!(!shown.contains("OUTSIDE SECRET"));
 }
 
-/// Review bypass (b): an authorized OUTSIDE-workspace file is swapped
-/// for new content; the grant must not carry to the new object. (Inode
-/// reuse on Linux can keep the object id, so the swap detection leans on
-/// the stamp recorded with the grant.)
+/// Review bypass (b): an authorized OUTSIDE-workspace file is deleted
+/// and recreated; the grant must not carry to the new object. The swap
+/// is made observable first (a refresh probe sees Missing, then the new
+/// object) — object identity ≠ content version, so an UNOBSERVED
+/// same-inode rewrite is a new version the grant still covers by design.
 #[test]
 fn swapped_external_file_requires_fresh_grant() {
     let temp = TempDir::new("swap");
@@ -147,19 +148,61 @@ fn swapped_external_file_requires_fresh_grant() {
     assert_eq!(status, ReadStatus::Ready);
     assert_eq!(snapshot_text(&app, task), "GRANTED ORIGINAL");
 
-    // Swap the file behind the app's back.
+    // Swap the file behind the app's back — observed: the refresh probe
+    // sees the missing period, then the recreated object → Replaced and
+    // the grant is revoked.
     fs::remove_file(&file).unwrap();
+    app.refresh_artifact_files(task);
     fs::write(&file, "UNGRANTED REPLACEMENT").unwrap();
+    app.refresh_artifact_files(task);
 
     let status = app.view_reading_latest(task, &FsBackend);
-    if let Some(ReadStatus::Ready) = status {
-        let shown = snapshot_text(&app, task);
-        assert!(
-            !shown.contains("UNGRANTED REPLACEMENT"),
-            "bypass: stale grant showed swapped content: {shown:?}"
-        );
-    }
+    assert_eq!(
+        status,
+        Some(ReadStatus::Unauthorized),
+        "a replaced granted file must refuse the reload"
+    );
     assert!(!snapshot_text(&app, task).contains("UNGRANTED REPLACEMENT"));
+}
+
+/// Review fix 1 regression: after an observed replacement revokes the
+/// grant, re-authorizing must anchor the NEW object — a stale pre-swap
+/// stamp or state must not veto it — and the next open reads the new
+/// content as Ready.
+#[test]
+fn regrant_after_observed_replacement_reads_the_new_object() {
+    let temp = TempDir::new("regrant");
+    let outside = TempDir::new("regrant-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "V1 CONTENT").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+    assert_eq!(snapshot_text(&app, task), "V1 CONTENT");
+
+    // Observed delete + recreate: Replaced, grant revoked.
+    fs::remove_file(&file).unwrap();
+    app.refresh_artifact_files(task);
+    fs::write(&file, "V2 CONTENT").unwrap();
+    app.refresh_artifact_files(task);
+
+    // Re-grant anchors the object now on disk; an explicit open reads
+    // the new content (「查看新版」 keeps the old snapshot by design).
+    assert!(app.grant_artifact_file(task, &canonical));
+    // The re-anchored grant survives further probes — no dead loop back
+    // to Replaced on the next refresh.
+    app.refresh_artifact_files(task);
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+    assert_eq!(snapshot_text(&app, task), "V2 CONTENT");
 }
 
 /// A dangling symlink at the reading path must not pass the lenient

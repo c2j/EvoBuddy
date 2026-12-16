@@ -621,20 +621,11 @@ impl App {
             let overflow = task.artifacts.len().saturating_sub(MAX_TABS);
             task.artifacts.drain(..overflow);
             task.artifact = Some(artifact);
-            // A written file supersedes a `Read` preview — but only for
-            // the task on screen: a background task's artifact must not
-            // clear the foreground task's preview.
-            if matches!(self.route, Route::Task(i) if i == index) {
-                self.tool_preview = None;
-                self.tool_preview_task = None;
-            }
-            // A manual close wins: the panel stays hidden for this task even
-            // when further files arrive (WorkBuddy behaves the same). Only the
-            // open task pops the panel; a background task's files surface when
-            // the user switches to it (`open_task` re-shows from `artifact`).
-            if !self.artifact_dismissed && matches!(self.route, Route::Task(i) if i == index) {
-                self.detail_visible = true;
-            }
+            // V1: an artifact is just another file report — it surfaces in
+            // the Files list and, when it is the file being read, as a
+            // `pending_update` hint via the touch channel. It must NOT
+            // clear the Read/tool preview, reset the WebView stack, or pop
+            // the panel, for the current task or any other (issue #54).
             return true;
         }
 
@@ -1022,7 +1013,9 @@ mod tests {
                     && matches!(&blocks[1], Block::Tool { .. })
         ));
         assert!(task.artifact.is_some());
-        assert!(app.detail_visible);
+        // V1: an artifact is a file report — it never pops the panel; the
+        // Files list is the surface for new products.
+        assert!(!app.detail_visible);
     }
 
     /// A background task (not the open route) writing a file must not pop the
@@ -1251,8 +1244,11 @@ mod tests {
                 },
             },
         );
-        assert!(app.tool_preview.is_none());
-        assert!(app.tool_preview_task.is_none());
+        // V1: a written file is a file report, not a preview replacement —
+        // the Read preview and the open panel stay exactly as they were.
+        assert!(app.tool_preview.is_some());
+        assert_eq!(app.tool_preview_task, Some(first));
+        assert!(app.detail_visible);
         assert_eq!(app.tasks[first].artifacts.len(), 1);
         assert_eq!(app.tasks[first].artifacts[0].name, "out.rs");
 
@@ -1311,7 +1307,9 @@ mod tests {
         assert_eq!(app.tool_preview_task, Some(open));
         assert_eq!(app.tasks[background].artifacts.len(), 1);
 
-        // The same event on the open task still supersedes the preview.
+        // Even on the open task, writing a DIFFERENT file keeps the Read
+        // preview: artifacts surface in the Files list, and only a write
+        // to the file being read earns a `pending_update` hint.
         app.apply_agent_event(
             open,
             AgentEvent::Artifact {
@@ -1321,8 +1319,8 @@ mod tests {
                 },
             },
         );
-        assert!(app.tool_preview.is_none());
-        assert_eq!(app.tool_preview_task, None);
+        assert!(app.tool_preview.is_some());
+        assert_eq!(app.tool_preview_task, Some(open));
     }
 
     #[test]
