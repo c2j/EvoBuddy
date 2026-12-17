@@ -604,6 +604,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eb-kernel"
+version = "0.7.42"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "eb-plugin-acp-agent"
 version = "0.7.42"
 dependencies = [
