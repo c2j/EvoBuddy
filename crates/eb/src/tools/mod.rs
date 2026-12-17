@@ -88,7 +88,11 @@ pub struct ToolContext<'a> {
     pub jobs: &'a mut JobTable,
 }
 
-type AskFn<'a> = &'a mut dyn FnMut(&str, &str) -> PermissionDecision;
+/// The permission gate: tool class, the path the call touches when the
+/// arguments name one, and the human-readable title. The path is what lets a
+/// host that mediates authorization bound the grant — an ask without one can
+/// never be covered by a path-limited grant.
+type AskFn<'a> = &'a mut dyn FnMut(&str, Option<&Path>, &str) -> PermissionDecision;
 
 /// One built-in tool: schema plus behavior. Implementations emit their own
 /// `Block::Tool` rows and return the tool-result text fed back to the model.
@@ -229,7 +233,7 @@ pub fn execute_tool_gated(
         let gated = match router::permission_mode() {
             1 => true,
             2 => false,
-            _ => match ask(class.label(), &gate_title(&args)) {
+            _ => match ask(class.label(), gate_path(&args), &gate_title(&args)) {
                 PermissionDecision::Selected(id) if id == "allow_always" => {
                     class.remember(consent);
                     true
@@ -270,6 +274,32 @@ fn gate_title(args: &serde_json::Value) -> String {
             .join(", ");
     }
     "(unspecified target)".to_string()
+}
+
+/// The path a gated call touches, when its arguments name one. A batch delete
+/// reports its first path: the grant is bounded by that path, and a wider
+/// batch simply asks again for the paths it does not cover.
+fn gate_path(args: &serde_json::Value) -> Option<&Path> {
+    if let Some(path) = args["path"].as_str() {
+        return Some(Path::new(path));
+    }
+    args["paths"]
+        .as_array()?
+        .iter()
+        .find_map(|path| path.as_str())
+        .map(Path::new)
+}
+
+/// A [`PermClass`] label in the vocabulary the execution kernel uses for
+/// approval scopes (`fs.write`, `terminal.exec`, …). An unknown label is
+/// passed through: it is still a real class, just not one the kernel names.
+pub fn kernel_tool_class(label: &str) -> &str {
+    match label {
+        "write" => "fs.write",
+        "delete" => "fs.delete",
+        "command" => "terminal.exec",
+        other => other,
+    }
 }
 
 fn rejected_title(args: &serde_json::Value) -> String {
@@ -446,7 +476,7 @@ mod tests {
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
-        let mut ask = |_class: &str, _title: &str| PermissionDecision::Cancelled;
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| PermissionDecision::Cancelled;
         let root = std::env::temp_dir();
         let call = ToolCall {
             id: "t".into(),
@@ -478,7 +508,7 @@ mod tests {
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
-        let mut ask = |_class: &str, _title: &str| {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| {
             PermissionDecision::Selected("allow_once".into())
         };
         let call = ToolCall {
@@ -519,7 +549,7 @@ mod tests {
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
         let mut ask =
-            |_class: &str, _title: &str| PermissionDecision::Selected("allow_once".into());
+            |_class: &str, _path: Option<&std::path::Path>, _title: &str| PermissionDecision::Selected("allow_once".into());
         let call = ToolCall { id: "t".into(), name: name.into(), arguments: args.into() };
         let text =
             crate::tools::execute_tool(&call, root, &mut consent, &mut ask, &sink, &mut jobs);
@@ -624,7 +654,9 @@ mod tests {
         let (sink, stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
-        let mut ask = |_c: &str, _t: &str| PermissionDecision::Selected("allow_once".into());
+        let mut ask = |_c: &str, _p: Option<&std::path::Path>, _t: &str| {
+            PermissionDecision::Selected("allow_once".into())
+        };
         let root = std::env::temp_dir();
         let call = ToolCall {
             id: "t".into(),
@@ -657,7 +689,9 @@ mod tests {
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
-        let mut ask = |_c: &str, _t: &str| PermissionDecision::Selected("allow_once".into());
+        let mut ask = |_c: &str, _p: Option<&std::path::Path>, _t: &str| {
+            PermissionDecision::Selected("allow_once".into())
+        };
         let root = std::env::temp_dir().join(format!("eb-tools-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();

@@ -540,7 +540,7 @@ impl CustomModel {
                     .as_ref()
                     .map(|names| names.iter().map(String::as_str).collect());
                 let tool_defs = crate::tools::tool_definitions_for(allowed_ref.as_deref());
-                let mut ask = |_class: &str, title: &str| -> PermissionDecision {
+                let mut ask = |class: &str, path: Option<&std::path::Path>, title: &str| -> PermissionDecision {
                     // The headless verification path answers before the card:
                     // EB_PERMISSION_AUTO=allow|reject short-circuits it.
                     match std::env::var("EB_PERMISSION_AUTO").as_deref() {
@@ -569,9 +569,24 @@ impl CustomModel {
                             },
                         ],
                     };
+                    // What this ask actually touches, so a host that mediates
+                    // authorization can bound the grant instead of guessing.
+                    // An ask with no path stays unbounded: it can never be
+                    // covered by a path-limited grant.
+                    let scope = eb_api::PermissionScope {
+                        tool_class: Some(crate::tools::kernel_tool_class(class).to_string()),
+                        path: path.map(|path| {
+                            if path.is_absolute() {
+                                path.to_path_buf()
+                            } else {
+                                root.join(path)
+                            }
+                        }),
+                    };
                     let _ = sink.send(AgentEvent::PermissionRequested {
                         request,
                         responder: PermissionResponder::new(reply),
+                        scope,
                     });
                     loop {
                         if cancelled_for_worker.load(Ordering::SeqCst) {
@@ -1013,7 +1028,7 @@ mod tests {
         call: &ToolCall,
         root: &std::path::Path,
         consent: &mut ToolConsent,
-        ask: &mut dyn FnMut(&str, &str) -> eb_api::PermissionDecision,
+        ask: &mut dyn FnMut(&str, Option<&std::path::Path>, &str) -> eb_api::PermissionDecision,
         sink: &AgentSink,
     ) -> String {
         let mut jobs = JobTable::default();
@@ -1307,7 +1322,7 @@ mod tests {
         let (sink, _stream) = eb_api::AgentSink::channel();
         let prompts = std::cell::Cell::new(0usize);
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             prompts.set(prompts.get() + 1);
             PermissionDecision::Cancelled
         };
@@ -1349,7 +1364,7 @@ hi");
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut denials = 0usize;
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, title: &str| -> PermissionDecision {
             denials += 1;
             let _ = title;
             PermissionDecision::Cancelled
@@ -1375,7 +1390,7 @@ hi");
         let (sink, _stream) = eb_api::AgentSink::channel();
         // Reads never prompt.
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             panic!("reads must not ask")
         };
         let dir = std::env::temp_dir().join(format!("eb-custom-read-{}", std::process::id()));
@@ -1432,7 +1447,7 @@ hi");
         let prompts_for_ask = prompts.clone();
         // Always answers "Always allow"; consent remembering is the code
         // under test, so the ask itself is class-blind.
-        let mut ask = move |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = move |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             prompts_for_ask.fetch_add(1, AtomicOrdering::SeqCst);
             PermissionDecision::Selected("allow_always".into())
         };

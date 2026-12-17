@@ -10,7 +10,8 @@
 //! `EB_FAKE_AGENT=1` swaps in a deliberately slow streaming agent. It exists to
 //! exercise the event contract and the GTK-side drain loop without waiting for
 //! a model: `EB_FAKE_AGENT_DELAY_MS` (default 120) and `EB_FAKE_AGENT_CHUNKS`
-//! (default 8) control the stream.
+//! (default 8) control the stream. `EB_FAKE_PERMISSION_ASK=1` makes it ask for
+//! one tool permission through the host prompter it was handed.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,7 +19,8 @@ use std::time::Duration;
 
 use eb_api::model::{Artifact, Block, DiffLine};
 use eb_api::{
-    AgentEvent, AgentSink, AnswerHandle, AnswerSource, EbPlugin, NoopHandle, Ui,
+    AgentEvent, AgentSink, AnswerHandle, AnswerSource, EbPlugin, NoopHandle, PermissionOption,
+    PermissionPrompter, PermissionRequest, PermissionScope, TurnContext, Ui,
 };
 
 pub struct DemoAgent {
@@ -128,6 +130,28 @@ impl FakeAgent {
 
 impl AnswerSource for FakeAgent {
     fn start(&self, _prompt: &str, sink: AgentSink) -> Box<dyn AnswerHandle> {
+        self.run(sink, None)
+    }
+
+    fn start_in_context(
+        &self,
+        _prompt: &str,
+        sink: AgentSink,
+        permissions: Arc<dyn PermissionPrompter>,
+        workspace: Option<std::path::PathBuf>,
+        _route: Option<&str>,
+        _context: TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        self.run(sink, Some((permissions, workspace)))
+    }
+}
+
+impl FakeAgent {
+    fn run(
+        &self,
+        sink: AgentSink,
+        prompter: Option<(Arc<dyn PermissionPrompter>, Option<std::path::PathBuf>)>,
+    ) -> Box<dyn AnswerHandle> {
         // Test hook: prove the host turns a panicking `start` into a Failed
         // event instead of taking the window down.
         if std::env::var_os("EB_FAKE_PANIC_START").is_some() {
@@ -150,6 +174,41 @@ impl AnswerSource for FakeAgent {
             let _ = sink.send(AgentEvent::Status {
                 text: "Streaming".to_string(),
             });
+
+            if let Some((prompter, workspace)) = prompter {
+                if std::env::var_os("EB_FAKE_PERMISSION_ASK").is_some() {
+                    let decision = prompter.ask_scoped(
+                        PermissionRequest {
+                            title: "Fake agent wants to write notes.txt".to_string(),
+                            options: vec![
+                                PermissionOption {
+                                    id: "allow-once".to_string(),
+                                    label: "Allow once".to_string(),
+                                    kind: "allow_once".to_string(),
+                                },
+                                PermissionOption {
+                                    id: "reject-once".to_string(),
+                                    label: "Reject".to_string(),
+                                    kind: "reject_once".to_string(),
+                                },
+                            ],
+                        },
+                        PermissionScope {
+                            tool_class: Some("fs.write".to_string()),
+                            path: workspace.map(|dir| dir.join("notes.txt")),
+                        },
+                    );
+                    eprintln!("[fake-agent] permission answered {decision:?}");
+                    if sink
+                        .send(AgentEvent::Status {
+                            text: format!("Permission answered: {decision:?}"),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
 
             for index in 0..chunks {
                 if flag.load(Ordering::SeqCst) {

@@ -103,6 +103,11 @@ pub enum AgentEvent {
     PermissionRequested {
         request: PermissionRequest,
         responder: PermissionResponder,
+        /// What the backend could prove about the ask (tool class and path),
+        /// so a host that mediates authorization can bound it. Both fields
+        /// `None` means the backend reported nothing: the ask must then be
+        /// answered explicitly, never narrowed by guesswork.
+        scope: PermissionScope,
     },
     Finished,
     Failed {
@@ -124,6 +129,18 @@ pub struct PermissionOption {
 pub struct PermissionRequest {
     pub title: String,
     pub options: Vec<PermissionOption>,
+}
+
+/// What a backend could prove about a permission ask. This is evidence, not a
+/// decision: a host that mediates authorization turns it into a bounded grant
+/// or shows the user exactly what is unknown. `None` on either side means the
+/// backend did not report it — never "assume the narrow reading".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionScope {
+    /// Tool class as the backend names it (`fs.write`, `terminal.exec`, …).
+    pub tool_class: Option<String>,
+    /// The path the tool call touches, when the backend reported one.
+    pub path: Option<std::path::PathBuf>,
 }
 
 /// The user's answer to [`PermissionRequest`].
@@ -166,6 +183,19 @@ impl std::fmt::Debug for PermissionResponder {
 /// must marshal to the UI thread and block until the user answers.
 pub trait PermissionPrompter: Send + Sync {
     fn ask(&self, request: PermissionRequest) -> PermissionDecision;
+
+    /// The same ask, with the scope the backend could prove. A backend that
+    /// knows its tool class and path calls this so a mediating host can bound
+    /// the grant; the default drops the scope and behaves exactly like
+    /// [`PermissionPrompter::ask`].
+    fn ask_scoped(
+        &self,
+        request: PermissionRequest,
+        scope: PermissionScope,
+    ) -> PermissionDecision {
+        let _ = scope;
+        self.ask(request)
+    }
 }
 
 /// A safe default for sources/tests that never ask for permission.

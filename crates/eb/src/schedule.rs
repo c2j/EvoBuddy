@@ -511,6 +511,11 @@ pub struct PlanItem {
     pub workspace_scope: String,
     pub selected: bool,
     pub approved: bool,
+    /// When the user approved this item under the old always-allow model.
+    /// Audit only: the kernel migrates it into a re-confirmation question and
+    /// never lets it authorize anything by itself.
+    #[serde(default)]
+    pub approved_at: Option<u64>,
     pub skipped: bool,
     pub started: bool,
     pub session_id: Option<String>,
@@ -1149,6 +1154,21 @@ pub fn set_item_target(
 
 /// The workspace scope recorded on a plan item: `Some("cross")` dispatches
 /// without a workspace so the session can search across all of them.
+/// When the legacy `AllowPlan` approval for `item_id` happened, in seconds.
+/// Items approved before the timestamp was recorded fall back to the plan's
+/// creation time — an approximation the migration log states explicitly.
+pub fn item_approved_at(item_id: &str) -> Option<(u64, bool)> {
+    load_plans().into_iter().find_map(|plan| {
+        plan.items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| match item.approved_at {
+                Some(at) => (at, false),
+                None => (plan.created_at, true),
+            })
+    })
+}
+
 pub fn item_workspace_scope(item_id: &str) -> Option<String> {
     load_plans()
         .into_iter()
@@ -1228,6 +1248,9 @@ pub fn decide(plan_id: &str, kind: DecisionKind) -> usize {
                 let take = choose_all || item.selected;
                 if take {
                     item.approved = true;
+                    // Recorded from now on; items approved before this field
+                    // existed report the plan's creation time instead.
+                    item.approved_at = Some(unix_now());
                     item.skipped = false;
                     item.selected = true;
                     if !item.started {
@@ -1668,6 +1691,7 @@ fn draft_item(
         workspace_name: workspace_name.to_string(),
         selected: true,
         approved: false,
+        approved_at: None,
         skipped: false,
         started: false,
         session_id: None,
