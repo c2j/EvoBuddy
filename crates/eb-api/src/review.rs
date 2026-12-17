@@ -541,6 +541,9 @@ struct VerifiedContent {
     text: Option<String>,
     object: Option<ObjectId>,
     stamp: Option<(u64, i64, i64)>,
+    /// The verified content is a document the panel rasterizes: it has no
+    /// lines to anchor a change in.
+    pdf: bool,
 }
 
 impl VerifiedContent {
@@ -663,6 +666,7 @@ impl App {
                         text: snapshot.text().map(|text| text.to_string()),
                         object: snapshot.object,
                         stamp: snapshot.stamp,
+                        pdf: snapshot.pdf.is_some(),
                     })
                 }
                 Some(_) => Err(Unverified::Truncated),
@@ -693,6 +697,7 @@ impl App {
             text: reading::read_text(&raw),
             object: raw.object,
             stamp: raw.stamp,
+            pdf: reading::is_pdf_document(&raw),
         })
     }
 
@@ -1133,6 +1138,11 @@ impl App {
         };
         if recorded.version != current.version {
             return JumpDecision::Unlocatable("目标版本已变化，行号不再可信".to_string());
+        }
+        if current.pdf {
+            // A rasterized page has no lines: the reason says so instead of
+            // leaving a disabled 「跳转」 with nothing under it.
+            return JumpDecision::Unlocatable("PDF 不支持行级跳转".to_string());
         }
         let Some(text) = &current.text else {
             return JumpDecision::Unlocatable("目标内容不是可定位的文本".to_string());
@@ -2160,5 +2170,30 @@ mod tests {
             end_line: 0,
             end_col: 0,
         }
+    }
+
+    /// A change to a document the panel rasterizes has no lines to anchor in,
+    /// so 「跳转」 is disabled — and says why instead of showing nothing.
+    #[test]
+    fn a_change_to_a_pdf_is_not_jumpable_and_says_why() {
+        let root = tempdir("pdf-jump");
+        std::fs::write(
+            root.join("doc.pdf"),
+            b"%PDF-1.4\n3 0 obj\n<< /Type /Page /MediaBox [0 0 200 100] >>\nendobj\n",
+        )
+        .unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        report(&mut app, task, "doc.pdf", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff("doc.pdf", vec![DiffLine::Add("3 0 obj".into())]),
+            },
+        );
+
+        let event = one_event(&app, task);
+        assert!(!event.jump.is_allowed());
+        assert_eq!(event.jump.reason(), Some("PDF 不支持行级跳转"));
     }
 }

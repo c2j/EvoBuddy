@@ -760,7 +760,20 @@ impl Scanner<'_> {
         let end = self.pos + 4;
         let digits = self.bytes.get(self.pos..end)?;
         self.pos = end;
-        std::str::from_utf8(digits).ok()?.parse().ok()
+        // Hexadecimal, either case: JSON allows `\u00E9` as much as
+        // `\u00e9`, and a key that scans as neither would silently lose its
+        // place in the document order.
+        let mut value = 0u32;
+        for digit in digits {
+            let digit = match digit {
+                b'0'..=b'9' => digit - b'0',
+                b'a'..=b'f' => digit - b'a' + 10,
+                b'A'..=b'F' => digit - b'A' + 10,
+                _ => return None,
+            };
+            value = value * 16 + u32::from(digit);
+        }
+        Some(value)
     }
 }
 
@@ -1259,6 +1272,29 @@ mod tests {
             .filter(|path| path.starts_with("$.m."))
             .collect();
         assert_eq!(nested, vec!["$.m.y", "$.m.b"]);
+    }
+
+    #[test]
+    fn escaped_keys_keep_their_place_in_either_hex_case() {
+        // `\u004D` and `\u004d` are the same key. A scanner that read only one
+        // case would drop the other from the document order.
+        let tree = JsonTree::parse(
+            r#"{"\u007A":1,"\u0061":2,"\u004D":3}"#,
+            false,
+            &Limits::default(),
+        );
+        assert_eq!(tree.status(), &StructuredStatus::Ready);
+        let paths: Vec<String> = tree
+            .rows(&Folds::default())
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        let top: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.matches('.').count() == 1)
+            .collect();
+        assert_eq!(top, vec!["$.z", "$.a", "$.M"]);
     }
 
     #[test]

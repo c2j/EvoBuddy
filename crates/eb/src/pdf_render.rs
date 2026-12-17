@@ -225,34 +225,116 @@ mod engine {
     }
 }
 
+/// A private directory one render works in.
+///
+/// The poppler path used to write `temp/evobuddy-pdf-in.pdf-<pid>-<n>`: a
+/// name anyone can predict, opened without `O_EXCL`, so a symlink planted
+/// ahead of time turned one render into an arbitrary write under the user's
+/// own permissions. Every render now gets a directory of its own, created
+/// with `DirBuilder` in mode 0700 under a random name — creating a directory
+/// fails on anything that already exists, symlink included, so nothing is
+/// ever written through a path someone else chose — and the whole directory
+/// goes away when the render ends.
+#[allow(dead_code)]
+mod scratch {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        pub(super) fn new() -> Result<Scratch, String> {
+            let base = std::env::temp_dir();
+            for _ in 0..16 {
+                let path = base.join(format!("evobuddy-pdf-{}", random_name()));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&path) {
+                    Ok(()) => return Ok(Scratch { path }),
+                    // Someone else holds that name — a collision, or a
+                    // pre-planted symlink. Never write through it; take
+                    // another name.
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err("无法创建 PDF 渲染的临时目录".to_string())
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// 128 bits from the system CSPRNG, hex-encoded. The name has to be
+    /// unguessable: a predictable one is exactly what made the old path
+    /// plantable.
+    fn random_name() -> String {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
+            if source.read_exact(&mut bytes).is_ok() {
+                return hex(&bytes);
+            }
+        }
+        // No CSPRNG to read: mix what still differs between two renders and
+        // let the existence check reject a collision.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default() as u64;
+        let mut state = nanos
+            ^ (u64::from(std::process::id()) << 32)
+            ^ COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for chunk in bytes.chunks_mut(8) {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        hex(&bytes)
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
 /// Everywhere but macOS: poppler, when it is installed. The refusal says
 /// what is missing rather than leaving the panel blank.
 #[cfg(not(target_os = "macos"))]
 mod engine {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+    use super::scratch::Scratch;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let unique = SCRATCH.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "evobuddy-pdf-{tag}-{}-{unique}",
-            std::process::id()
-        ))
-    }
-
-    fn write_input(bytes: &[u8]) -> Result<PathBuf, String> {
-        let path = scratch("in.pdf");
+    fn write_input(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = dir.join("in.pdf");
         std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
         Ok(path)
     }
 
     pub fn page_count(bytes: &[u8]) -> Result<usize, String> {
-        let input = write_input(bytes)?;
+        let scratch = Scratch::new()?;
+        let input = write_input(scratch.path(), bytes)?;
         let output = Command::new("pdfinfo").arg(&input).output();
-        let _ = std::fs::remove_file(&input);
         let output = output.map_err(|_| "未找到 pdfinfo（poppler），无法解析页数".to_string())?;
         let text = String::from_utf8_lossy(&output.stdout);
         text.lines()
@@ -270,8 +352,9 @@ mod engine {
         if width == 0 || height == 0 {
             return Err("渲染尺寸无效".to_string());
         }
-        let input = write_input(bytes)?;
-        let prefix = scratch("page");
+        let scratch = Scratch::new()?;
+        let input = write_input(scratch.path(), bytes)?;
+        let prefix = scratch.path().join("page");
         let output = Command::new("pdftoppm")
             .arg("-f")
             .arg(page.to_string())
@@ -286,19 +369,14 @@ mod engine {
             .arg(&input)
             .arg(&prefix)
             .output();
-        let _ = std::fs::remove_file(&input);
         let output = output.map_err(|_| "未找到 pdftoppm（poppler），无法渲染 PDF 页面".to_string())?;
         if !output.status.success() {
-            let _ = std::fs::remove_file(prefix.with_extension("png"));
             return Err(format!(
                 "第 {page} 页渲染失败：{}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        let png_path = prefix.with_extension("png");
-        let png = std::fs::read(&png_path).map_err(|error| error.to_string());
-        let _ = std::fs::remove_file(&png_path);
-        png
+        std::fs::read(prefix.with_extension("png")).map_err(|error| error.to_string())
     }
 }
 
@@ -364,5 +442,78 @@ mod tests {
     fn bytes_that_are_not_a_pdf_are_refused() {
         assert!(page_count(b"not a pdf at all").is_err());
         assert!(render_page(b"not a pdf at all", 1, 10, 10).is_err());
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::scratch::Scratch;
+
+    #[test]
+    fn a_scratch_directory_is_private_and_disappears() {
+        let scratch = Scratch::new().expect("a scratch directory");
+        let path = scratch.path().to_path_buf();
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "nobody else may enter the directory");
+        }
+        std::fs::write(path.join("in.pdf"), b"bytes").expect("write");
+        drop(scratch);
+        assert!(!path.exists(), "the whole directory goes away");
+    }
+
+    #[test]
+    fn two_renders_in_parallel_never_share_a_directory() {
+        let renders: Vec<_> = (0u8..2)
+            .map(|index| {
+                std::thread::spawn(move || {
+                    let scratch = Scratch::new().expect("a scratch directory");
+                    let path = scratch.path().to_path_buf();
+                    let input = path.join("in.pdf");
+                    std::fs::write(&input, vec![index; 64]).expect("write");
+                    // The other render cannot have touched this one.
+                    let read = std::fs::read(&input).expect("read");
+                    assert!(read.iter().all(|byte| *byte == index));
+                    path
+                })
+            })
+            .collect();
+        let paths: Vec<_> = renders
+            .into_iter()
+            .map(|render| render.join().expect("render finished"))
+            .collect();
+        assert_ne!(paths[0], paths[1], "two renders, two directories");
+        assert!(paths.iter().all(|path| !path.exists()), "both cleaned up");
+    }
+
+    #[test]
+    fn scratch_names_are_not_predictable() {
+        let names: Vec<String> = (0..8)
+            .map(|_| {
+                let scratch = Scratch::new().expect("a scratch directory");
+                scratch
+                    .path()
+                    .file_name()
+                    .expect("a name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "every name differs");
+        let pid = std::process::id().to_string();
+        assert!(
+            names.iter().all(|name| !name.contains(&pid)),
+            "the name must not be derivable from the process id"
+        );
+        assert!(
+            names.iter().all(|name| name.len() >= "evobuddy-pdf-".len() + 32),
+            "128 bits of entropy in the name"
+        );
     }
 }

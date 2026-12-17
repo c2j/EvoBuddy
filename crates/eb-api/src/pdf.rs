@@ -20,15 +20,30 @@
 /// The header every PDF starts with (the version follows it).
 const PDF_MAGIC: &[u8] = b"%PDF-";
 
-/// Whether the bytes claim to be a PDF. Only the header is needed, so a
-/// truncated read still classifies.
-pub fn is_pdf(bytes: &[u8]) -> bool {
-    // Some writers put a few junk bytes before the header; the spec allows
-    // it within the first 1024 bytes.
-    let window = &bytes[..bytes.len().min(1024)];
-    window
-        .windows(PDF_MAGIC.len())
-        .any(|window| window == PDF_MAGIC)
+/// Whether the bytes open with the PDF header at offset 0.
+///
+/// A header anywhere else in the file is not enough: text legitimately
+/// contains the literal `%PDF-` — a log line, a quoted mail body, a document
+/// about PDFs — and routing those into the renderer would hide the text for
+/// good behind a page that never renders.
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(PDF_MAGIC)
+}
+
+/// Whether `path` claims to be a PDF by extension.
+pub fn is_pdf_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+/// Whether a read of `path` holding `bytes` is previewed as a PDF.
+///
+/// Both halves are required, because either alone hides content: an
+/// extension alone turns a renamed text file into a blank page, a header
+/// alone turns every file that merely mentions `%PDF-` into one.
+pub fn routes_to_pdf(path: &std::path::Path, bytes: &[u8]) -> bool {
+    is_pdf_path(path) && has_pdf_magic(bytes)
 }
 
 /// Hard limits for one preview. They bound the work a single document can
@@ -104,7 +119,7 @@ impl PdfDocument {
                 boxes: Vec::new(),
             };
         }
-        if !is_pdf(bytes) {
+        if !has_pdf_magic(bytes) {
             return PdfDocument {
                 status: PdfStatus::Invalid("不是 PDF 文档".to_string()),
                 pages: 0,
@@ -388,11 +403,39 @@ mod tests {
     }
 
     #[test]
-    fn a_pdf_header_is_recognised_and_other_bytes_are_not() {
-        assert!(is_pdf(b"%PDF-1.7\n..."));
-        assert!(is_pdf(b"junk\n%PDF-1.4\n"));
-        assert!(!is_pdf(b"not a pdf at all"));
-        assert!(!is_pdf(&[]));
+    fn the_header_must_open_the_bytes() {
+        assert!(has_pdf_magic(b"%PDF-1.7\n..."));
+        assert!(
+            !has_pdf_magic(b"junk\n%PDF-1.4\n"),
+            "a header somewhere inside the file is not a header"
+        );
+        assert!(!has_pdf_magic(b"not a pdf at all"));
+        assert!(!has_pdf_magic(&[]));
+    }
+
+    #[test]
+    fn routing_needs_both_the_extension_and_the_header() {
+        let pdf = b"%PDF-1.7\n".to_vec();
+        assert!(routes_to_pdf(std::path::Path::new("a/b.pdf"), &pdf));
+        assert!(routes_to_pdf(std::path::Path::new("a/b.PDF"), &pdf));
+        assert!(
+            !routes_to_pdf(std::path::Path::new("notes.txt"), &pdf),
+            "an extension is not a document"
+        );
+        assert!(
+            !routes_to_pdf(
+                std::path::Path::new("notes.txt"),
+                b"see %PDF-1.4 for details"
+            ),
+            "text that mentions the header stays text"
+        );
+        assert!(!routes_to_pdf(std::path::Path::new("a.pdf"), b"plain text"));
+    }
+
+    #[test]
+    fn a_document_that_does_not_open_with_the_header_is_invalid() {
+        let parsed = PdfDocument::parse(b"junk\n%PDF-1.4\n", false, &limits());
+        assert!(matches!(parsed.status(), PdfStatus::Invalid(reason) if reason.contains("PDF")));
     }
 
     #[test]
