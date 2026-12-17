@@ -162,6 +162,15 @@ struct FilesImage {
     bytes: Vec<u8>,
 }
 
+/// Owned display data for a PDF snapshot: the document itself plus the
+/// policy that says which page may be shown, at what size, and when a
+/// request is refused. Cloned only when the reading's signature changes.
+#[derive(Clone)]
+struct FilesPdf {
+    bytes: Rc<Vec<u8>>,
+    document: eb_api::pdf::PdfDocument,
+}
+
 /// Owned display data for the current [`Reading`]. The snapshot text is
 /// cloned only when the reading's signature changes — a refresh must not
 /// copy megabytes to discover nothing moved. `text` is `Rc` so toolbar
@@ -180,6 +189,7 @@ struct FilesReading {
     pinned: bool,
     text: Option<Rc<str>>,
     image: Option<FilesImage>,
+    pdf: Option<FilesPdf>,
     /// `.md`/`.markdown`/`.mdown`/`.mkd` — earns the 成品/源码 toggle.
     is_markdown: bool,
 }
@@ -220,6 +230,12 @@ fn files_reading_of(reading: &Reading) -> FilesReading {
                 bytes: s.bytes.clone(),
             })
         }),
+        pdf: snapshot.and_then(|s| {
+            s.pdf.clone().map(|document| FilesPdf {
+                bytes: Rc::new(s.bytes.clone()),
+                document,
+            })
+        }),
         is_markdown: is_markdown_path(&reading.path),
     }
 }
@@ -237,7 +253,7 @@ fn files_signature(rows: &[FileRow], reading: Option<&Reading>) -> String {
     if let Some(reading) = reading {
         let snap = reading.snapshot.as_ref();
         key.push_str(&format!(
-            "R|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}",
+            "R|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}",
             reading.path.display(),
             reading.label,
             reading.status,
@@ -249,6 +265,7 @@ fn files_signature(rows: &[FileRow], reading: Option<&Reading>) -> String {
             reading.pinned,
             snap.map(|s| s.bytes.len()).unwrap_or(0),
             snap.is_some_and(|s| s.image.is_some()),
+            snap.is_some_and(|s| s.pdf.is_some()),
         ));
     }
     key
@@ -636,7 +653,10 @@ pub fn fill_files(detail: &Detail, rows: &[FileRow], reading: Option<&Reading>) 
     let key = files_signature(rows, reading);
     {
         let mut view = detail.view.borrow_mut();
-        if view.files_key.as_deref() == Some(key.as_str()) {
+        // A jump has to paint its range even when the reading it opened is
+        // already the one on screen — the signature alone would not rebuild.
+        let pending = view.review_wiring.pending_range.borrow().is_some();
+        if view.files_key.as_deref() == Some(key.as_str()) && !pending {
             return;
         }
         view.files_rows = rows.to_vec();
@@ -710,6 +730,32 @@ fn rebuild_review(view: &Rc<RefCell<ArtifactView>>) {
             view.review_rows.clone(),
             view.review_wiring.clone(),
         )
+    };
+    // A jump leaves the review page before it runs: the file it verifies
+    // becomes the panel's reading, and the refresh the jump requests paints
+    // it. A refused jump comes back to this page with its reason.
+    let jump = {
+        let inner = wiring.jump.clone();
+        let view = Rc::downgrade(view);
+        Rc::new(move |event_id: u64| -> Result<(), String> {
+            if let Some(view) = view.upgrade() {
+                view.borrow_mut().page = PanelPage::Files;
+            }
+            let result = inner(event_id);
+            if result.is_err() {
+                if let Some(view) = view.upgrade() {
+                    view.borrow_mut().page = PanelPage::Review;
+                    rebuild_review(&view);
+                }
+            }
+            result
+        })
+    };
+    let wiring = ReviewWiring {
+        jump,
+        quote: wiring.quote.clone(),
+        mark: wiring.mark.clone(),
+        pending_range: wiring.pending_range.clone(),
     };
     clear(&body);
     body.pack_start(&review_view::build(&rows, &wiring), true, true, 0);
@@ -899,14 +945,31 @@ fn reading_page(
     let column = vbox(0);
     class(&column, "eb-files-reading");
 
+    // A jump's range belongs to the reading it was verified for: every page
+    // build consumes it, and it is applied only when path and version match,
+    // so a range can never land on a file opened later.
+    let pending = review_view::take_pending(
+        &view.borrow().review_wiring.pending_range,
+        std::path::Path::new(&reading.path),
+        reading.version,
+    );
+
     // 成品/源码 only exists for markdown with displayable text, and the
     // mode survives refreshes via `files_md_mode` keyed on the path.
-    let markdown_rendered = reading.is_markdown
+    let mut markdown_rendered = reading.is_markdown
         && reading.text.is_some()
         && match &view.borrow().files_md_mode {
             Some((path, rendered)) if *path == reading.path => *rendered,
             _ => true,
         };
+    // A jump verified line numbers against the source text, and neither the
+    // rendered nor the structured view maps back to lines. So a pending range
+    // switches the page to 源码 before it paints, and the selection lands on
+    // the bytes the range was verified against.
+    if pending.is_some() && markdown_rendered {
+        markdown_rendered = false;
+        view.borrow_mut().files_md_mode = Some((reading.path.clone(), false));
+    }
     // Quoting maps a guttered source selection back to snapshot lines —
     // the rendered view has no such mapping, so it cannot quote.
     let quotable = reading.text.is_some() && !(reading.is_markdown && markdown_rendered);
@@ -935,16 +998,22 @@ fn reading_page(
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     bar.pack_start(&status, true, true, 0);
 
-    // TODO(V3): a PDF preview would need a heavy renderer dependency, so a
-    // `.pdf` keeps the plain-text/status path for now (issue #54 V2 「明确不做」).
+    // A `.pdf` is rasterized by the platform engine (`crate::pdf_view`) and
+    // carries no selectable text, so it keeps the plain toolbar; the
+    // switches below exist only for readings that do carry text.
     let structured_kind = kind_for_path(std::path::Path::new(&reading.path));
-    let structured_state = view
+    let mut structured_state = view
         .borrow()
         .structured_mode
         .clone()
         .filter(|(path, _)| *path == reading.path)
         .map(|(_, state)| state)
         .unwrap_or_default();
+    if pending.is_some() && structured_kind.is_some() && !structured_state.raw {
+        // Same reason as 源码 above: a jump needs the guttered source view.
+        structured_state.raw = true;
+        view.borrow_mut().structured_mode = Some((reading.path.clone(), structured_state.clone()));
+    }
     if structured_kind.is_some() && reading.text.is_some() {
         // The panel's own bar owns the 结构化/原文 switch so both directions
         // stay reachable from the same control.
@@ -1093,7 +1162,19 @@ fn reading_page(
         report_files_aux(wiring, view, &reading.path, 0);
     }
 
-    if let Some(image) = &reading.image {
+    if let Some(pdf) = &reading.pdf {
+        view.borrow_mut().code_view = None;
+        column.pack_start(
+            &crate::pdf_view::build(
+                pdf.bytes.clone(),
+                pdf.document.clone(),
+                crate::pdf_render::limits(),
+            ),
+            true,
+            true,
+            0,
+        );
+    } else if let Some(image) = &reading.image {
         view.borrow_mut().code_view = None;
         let widget = crate::images::widget_for_bytes(&image.bytes);
         let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -1101,15 +1182,6 @@ fn reading_page(
         scroll.add(&widget);
         column.pack_start(&scroll, true, true, 0);
     } else if let Some(text) = &reading.text {
-        // A jump asked for a verified line range: consume it here, whatever
-        // this page ends up painting, so a stale range can never apply to a
-        // later file.
-        let pending = view
-            .borrow()
-            .review_wiring
-            .pending_range
-            .borrow_mut()
-            .take();
         if let Some(kind) = structured_kind.filter(|_| !structured_state.raw) {
             view.borrow_mut().code_view = None;
             let on_change = {

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use crate::files::{self, Access, FileAction, FileTouch, ObjectId, ObjectState};
 use crate::model::{App, Block, DiffLine, Turn};
-use crate::reading::{self, QuoteRange, ReadBackend, ReadFailure};
+use crate::reading::{self, QuoteRange, ReadBackend, ReadFailure, ReadIntent};
 
 /// The text shown above agent-reported changes whose baseline could not be
 /// verified. Wording is fixed by issue #54.
@@ -81,6 +81,10 @@ pub enum Unverified {
     /// A granted (outside-workspace) file is only ever verified through the
     /// reading path, which enforces the grant's baseline.
     NeedsOpen,
+    /// The reading snapshot on screen was taken before this change landed,
+    /// so it still holds the bytes the change started from. Only a snapshot
+    /// loaded after the report can vouch for the new version.
+    Stale,
     /// The bytes could not be read or are not displayable.
     Unreadable(String),
 }
@@ -93,6 +97,7 @@ impl Unverified {
             Unverified::Replaced => "文件已被替换，目标版本无法确认".to_string(),
             Unverified::Truncated => "读取被上限截断，无法验证完整的目标版本".to_string(),
             Unverified::NeedsOpen => "需要先打开该文件，才能验证目标版本".to_string(),
+            Unverified::Stale => "文件已更新，请先查看新版，才能验证目标版本".to_string(),
             Unverified::Unreadable(reason) => format!("无法读取目标内容：{reason}"),
         }
     }
@@ -273,6 +278,13 @@ struct Report {
     turn: usize,
     baseline: Baseline,
     target: VersionState,
+    /// Set for a granted (outside-workspace) file: the read clock when this
+    /// report landed. Review never reads such a file, so the only evidence
+    /// of the new version is a reading snapshot loaded *after* this report —
+    /// the snapshot that was on screen at report time still holds the bytes
+    /// the change started from. `None` for workspace files, whose target is
+    /// read from disk and therefore fixed at report time.
+    granted_clock: Option<u64>,
 }
 
 /// A diff block found in the transcript.
@@ -294,11 +306,64 @@ impl DiffSource {
     }
 }
 
+/// A diff block one transcript event contributes, identified the way
+/// [`diff_sources`] identifies it once the block sits in the turn.
+#[derive(Clone, Debug)]
+pub struct BlockDiff {
+    /// The id [`DiffSource::id`] will give this block.
+    pub id: u64,
+    /// The path the block reports, used to pair it with the touch it caused.
+    pub path: String,
+}
+
+/// How many diff blocks a block list holds, at any nesting depth.
+pub fn count_diff_blocks(blocks: &[Block]) -> u64 {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Diff { .. } => 1,
+            Block::Group { blocks, .. } => count_diff_blocks(blocks),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The ids the diff blocks inside `block` will carry once it is appended to
+/// the agent turn at index `turn`, whose blocks already hold `existing` diff
+/// blocks. Recorded before the block is pushed, so review can pair a diff
+/// with the report the same event produced instead of guessing afterwards.
+pub fn diff_blocks_in(block: &Block, turn: usize, existing: u64) -> Vec<BlockDiff> {
+    fn walk(block: &Block, turn: usize, ordinal: &mut u64, out: &mut Vec<BlockDiff>) {
+        match block {
+            Block::Diff { path, .. } => {
+                out.push(BlockDiff {
+                    id: BLOCK_ID_BASE + turn as u64 * BLOCK_ID_STRIDE + *ordinal,
+                    path: path.clone(),
+                });
+                *ordinal += 1;
+            }
+            Block::Group { blocks, .. } => {
+                for inner in blocks {
+                    walk(inner, turn, ordinal, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut ordinal = existing;
+    walk(block, turn, &mut ordinal, &mut out);
+    out
+}
+
 /// A task's change-review state. Runtime-only, like the file registry: a
 /// restart starts empty (issue #54, V2 「首版不承诺跨重启保留」).
 #[derive(Clone, Debug, Default)]
 pub struct ReviewLog {
     reports: Vec<Report>,
+    /// (report id, diff block id) pairs recorded when a diff block's own
+    /// touch landed on a report — the block belongs to exactly that change.
+    diff_links: Vec<(u64, u64)>,
     reviewed: BTreeMap<PathBuf, ReviewedMark>,
     next_id: u64,
 }
@@ -314,6 +379,19 @@ impl ReviewLog {
         }
         self.reports.push(report);
         id
+    }
+
+    /// Bind a diff block to the report its own touch landed on.
+    fn link_diff(&mut self, report_id: u64, diff_id: u64) {
+        self.diff_links.push((report_id, diff_id));
+    }
+
+    /// The report that owns diff block `diff_id`, if one was recorded.
+    fn report_of(&self, diff_id: u64) -> Option<u64> {
+        self.diff_links
+            .iter()
+            .find(|(_, diff)| *diff == diff_id)
+            .map(|(report, _)| *report)
     }
 
     /// Recorded reports, oldest first.
@@ -374,14 +452,28 @@ fn hunk_header_start(text: &str) -> Option<usize> {
 /// Credibility comes from the match itself: the block's context and added
 /// lines must appear **verbatim and unambiguously** in the verified target
 /// content, or the block has no line coordinates and the jump stays disabled.
-/// An explicit hunk header is only ever a tie-breaker between otherwise
-/// identical matches — it is verified against the content, never trusted.
+/// A position the tool reported for its own edit (`@@ -a,b +c,d @@`) is a
+/// tie-breaker between otherwise identical matches and the only thing that
+/// can name the gap a pure deletion left — it is checked against the content,
+/// never trusted on its own.
 fn anchor(lines: &[DiffLine], content: &str) -> Result<(usize, usize), String> {
     let (side, hint) = new_side(lines);
-    if side.is_empty() {
-        return Err("变更块没有可定位的新增或上下文行".to_string());
-    }
     let target: Vec<&str> = content.lines().collect();
+    if side.is_empty() {
+        // Nothing was added and no context was reported: the change is a
+        // pure deletion, so the content cannot be matched at all. The
+        // reported position names the gap it left — the line that now sits
+        // where the removed lines began, or the last line when the removal
+        // reached the end of the file.
+        let Some(start) = hint else {
+            return Err("变更块没有可定位的新增或上下文行".to_string());
+        };
+        if start == 0 || start > target.len() + 1 {
+            return Err("变更块在目标版本中找不到对应位置".to_string());
+        }
+        let line = start.min(target.len()).max(1);
+        return Ok((line, line));
+    }
     if side.len() > target.len() {
         return Err("变更块在目标版本中找不到对应位置".to_string());
     }
@@ -475,13 +567,49 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// How `path` is authorized for this task right now.
+    fn access_of(&self, task: usize, path: &Path) -> Access {
+        let Some(task_ref) = self.tasks.get(task) else {
+            return Access::External;
+        };
+        let root = crate::model::task_file_root(&self.workspaces, task_ref);
+        let canon_root = files::canonical_root(&root);
+        task_ref
+            .files
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.access(&canon_root))
+            .unwrap_or_else(|| {
+                if path.starts_with(&canon_root) {
+                    Access::Workspace
+                } else {
+                    Access::External
+                }
+            })
+    }
+
     /// Read `path` now and establish its content version.
     ///
     /// Workspace files are read at the agent-preview cap — the same cap V1
     /// gives agent-triggered probes. A granted (outside-workspace) file is
     /// never read here: the grant's baseline is enforced on the reading path,
-    /// so review only trusts a snapshot the reading path produced.
+    /// so review only trusts a snapshot the reading path produced — and, for
+    /// a change reported at clock `after`, only a snapshot loaded *after*
+    /// that report.
     fn verify_content(&self, task: usize, path: &Path) -> Result<VerifiedContent, Unverified> {
+        self.verify_content_after(task, path, None)
+    }
+
+    /// [`Self::verify_content`] for a change reported at read clock
+    /// `after`: a granted file's snapshot only vouches for the new version
+    /// when the reading path loaded it after the report landed.
+    fn verify_content_after(
+        &self,
+        task: usize,
+        path: &Path,
+        after: Option<u64>,
+    ) -> Result<VerifiedContent, Unverified> {
         let Some(task_ref) = self.tasks.get(task) else {
             return Err(Unverified::Missing);
         };
@@ -492,20 +620,21 @@ impl App {
             .entries()
             .iter()
             .find(|entry| entry.path == path);
-        let access = entry
-            .map(|entry| entry.access(&canon_root))
-            .unwrap_or_else(|| {
-                if path.starts_with(&canon_root) {
-                    Access::Workspace
-                } else {
-                    Access::External
-                }
-            });
+        let access = self.access_of(task, path);
         if let Some(entry) = entry {
             match entry.state {
                 ObjectState::Missing => return Err(Unverified::Missing),
-                ObjectState::Replaced => return Err(Unverified::Replaced),
-                ObjectState::Present => {}
+                // A replaced object outside the workspace loses its grant and
+                // stays unverifiable until the user authorizes it again. A
+                // replaced object *inside* the workspace is different: the
+                // workspace default authorization covers whatever now lives at
+                // the path, so review reads the bytes on disk — V1 lets the
+                // user reopen such a file, and V2 must not be stricter than
+                // the reading path it mirrors.
+                ObjectState::Replaced if access != Access::Workspace => {
+                    return Err(Unverified::Replaced)
+                }
+                _ => {}
             }
         }
         if access == Access::External {
@@ -513,24 +642,41 @@ impl App {
         }
         if access == Access::Granted {
             // Only the reading path may vouch for a granted object's bytes.
-            let snapshot = task_ref
+            let reading = task_ref
                 .reading
                 .as_ref()
-                .filter(|reading| reading.path == path && !reading.object_replaced)
-                .and_then(|reading| reading.snapshot.as_ref());
+                .filter(|reading| reading.path == path && !reading.object_replaced);
+            let snapshot = reading.and_then(|reading| reading.snapshot.as_ref());
             return match snapshot {
-                Some(snapshot) if !snapshot.truncated => Ok(VerifiedContent {
-                    version: snapshot.version,
-                    text: snapshot.text().map(|text| text.to_string()),
-                    object: snapshot.object,
-                    stamp: snapshot.stamp,
-                }),
+                Some(snapshot) if !snapshot.truncated => {
+                    // A snapshot loaded before the report still holds the
+                    // bytes the change started from: it cannot be the target
+                    // version, so it refuses instead of vouching for the old
+                    // version under the new change's name.
+                    if after.is_some_and(|after| {
+                        reading.is_some_and(|reading| reading.snapshot_clock <= after)
+                    }) {
+                        return Err(Unverified::Stale);
+                    }
+                    Ok(VerifiedContent {
+                        version: snapshot.version,
+                        text: snapshot.text().map(|text| text.to_string()),
+                        object: snapshot.object,
+                        stamp: snapshot.stamp,
+                    })
+                }
                 Some(_) => Err(Unverified::Truncated),
                 None => Err(Unverified::NeedsOpen),
             };
         }
+        // The path must still resolve inside the workspace: an entry that was
+        // replaced by a link pointing outside must never be read here.
+        let live = files::canonicalize_lenient(path);
+        if !live.starts_with(&canon_root) {
+            return Err(Unverified::Replaced);
+        }
         let raw = reading::FsBackend
-            .read_capped(path, reading::AGENT_PREVIEW_CAP)
+            .read_capped(&live, reading::AGENT_PREVIEW_CAP)
             .map_err(|failure| match failure {
                 ReadFailure::Missing => Unverified::Missing,
                 ReadFailure::NotUtf8 => Unverified::Unreadable("不是 UTF-8 文本".to_string()),
@@ -592,13 +738,22 @@ impl App {
 
     /// Record the change reports one event batch carries. Called from the
     /// touch channel, so every reliable report — agent `FileReport` or a
-    /// transcript block — lands here exactly once.
-    pub(crate) fn record_review_reports(&mut self, task: usize, touches: &[FileTouch]) {
+    /// transcript block — lands here exactly once. `diffs` names the diff
+    /// blocks the same event contributed: the block belongs to the report
+    /// its own touch lands on, which is what pairs them.
+    pub(crate) fn record_review_reports(
+        &mut self,
+        task: usize,
+        touches: &[FileTouch],
+        diffs: &[BlockDiff],
+    ) {
         if self.tasks.get(task).is_none() {
             return;
         }
         let root = crate::model::task_file_root(&self.workspaces, &self.tasks[task]);
         let turn = self.review_turn(task);
+        let clock = self.read_clock;
+        let mut pending: Vec<BlockDiff> = diffs.to_vec();
         for touch in touches {
             if touch.action == FileAction::Read {
                 continue;
@@ -609,14 +764,22 @@ impl App {
                 FileAction::Delete => ChangeKind::Delete,
                 FileAction::Read => continue,
             };
+            // A granted file is never read here, so its target version can
+            // only be established by a snapshot loaded after this report —
+            // review re-resolves it on every rebuild.
+            let granted = path
+                .as_deref()
+                .is_some_and(|path| self.access_of(task, path) == Access::Granted);
             // The target version is what the change left behind; the baseline
             // is the content that was on screen before it.
             let target = match (kind, path.as_deref()) {
                 (ChangeKind::Delete, _) => VersionState::Unverified(Unverified::Missing),
-                (_, Some(path)) => match self.verify_content(task, path) {
-                    Ok(content) => VersionState::Verified(content.target()),
-                    Err(reason) => VersionState::Unverified(reason),
-                },
+                (_, Some(path)) => {
+                    match self.verify_content_after(task, path, granted.then_some(clock)) {
+                        Ok(content) => VersionState::Verified(content.target()),
+                        Err(reason) => VersionState::Unverified(reason),
+                    }
+                }
                 (_, None) => VersionState::Unverified(Unverified::Missing),
             };
             let baseline = path
@@ -632,14 +795,28 @@ impl App {
                 turn,
                 baseline,
                 target,
+                granted_clock: granted.then_some(clock),
             };
-            self.tasks[task].files.review_mut().push(report);
+            let id = self.tasks[task].files.review_mut().push(report);
+            // A diff block and the touch it caused arrive together: bind the
+            // block to the report that touch landed on.
+            if touch.action == FileAction::Write {
+                if let Some(index) = pending.iter().position(|diff| diff.path == touch.path) {
+                    let diff = pending.remove(index);
+                    self.tasks[task].files.review_mut().link_diff(id, diff.id);
+                }
+            }
         }
     }
 
     /// Record an explicitly reported rename. Both ends must resolve to files
     /// this task already knows; nothing is ever inferred from a similar file
     /// name. Returns whether the event was recorded.
+    ///
+    /// No production caller reports a rename yet: the built-in tools write,
+    /// edit and delete, and no agent event names both ends. The API stays
+    /// for an agent that reports both ends explicitly — until then a rename
+    /// is never recorded and no review row claims one.
     pub fn record_rename(&mut self, task: usize, from: &Path, to: &Path) -> bool {
         let Some(task_ref) = self.tasks.get(task) else {
             return false;
@@ -661,7 +838,9 @@ impl App {
             return false;
         }
         let turn = self.review_turn(task);
-        let target = match self.verify_content(task, &to_path) {
+        let clock = self.read_clock;
+        let granted = self.access_of(task, &to_path) == Access::Granted;
+        let target = match self.verify_content_after(task, &to_path, granted.then_some(clock)) {
             Ok(content) => VersionState::Verified(content.target()),
             Err(reason) => VersionState::Unverified(reason),
         };
@@ -674,6 +853,7 @@ impl App {
             turn,
             baseline: Baseline::Unknown,
             target,
+            granted_clock: granted.then_some(clock),
         };
         self.tasks[task].files.review_mut().push(report);
         true
@@ -737,7 +917,16 @@ impl App {
         let mut out = Vec::new();
         for key in order {
             let (path, label, group_reports, group_sources) = groups.remove(&key).expect("group");
-            let events = self.build_events(task, &path, group_reports, group_sources);
+            // One verification per file per rebuild: the jump, the stale
+            // check and 「标记已阅」 all ask the same question about the same
+            // bytes, and a file with many events would otherwise be read
+            // once per event. (Caching across rebuilds would need interior
+            // mutability in the log; the panel refresh is the only caller,
+            // so one read per file per rebuild is the bound that matters.)
+            let current = path
+                .as_deref()
+                .map(|path| self.verify_content(task, path));
+            let events = self.build_events(task, &path, group_reports, group_sources, current.as_ref());
             let mark = path.as_deref().and_then(|path| reviewed.get(path).cloned());
             let covered: Vec<u64> = mark
                 .as_ref()
@@ -745,15 +934,13 @@ impl App {
                 .unwrap_or_default();
             // A reviewed file whose current version moved on is pending
             // again, even when no new report arrived.
-            let stale = mark.as_ref().is_some_and(|mark| match path.as_deref() {
-                Some(path) => match self.verify_content(task, path) {
-                    Ok(current) => current.version != mark.version,
-                    Err(_) => true,
-                },
+            let stale = mark.as_ref().is_some_and(|mark| match &current {
+                Some(Ok(current)) => current.version != mark.version,
+                Some(Err(_)) => true,
                 None => false,
             });
             let pending = stale || events.iter().any(|event| !covered.contains(&event.id));
-            let mark_blocked = self.mark_blocked_reason(task, &path, &events);
+            let mark_blocked = self.mark_blocked_reason(&path, &events, current.as_ref());
             out.push(FileReview {
                 key,
                 path,
@@ -768,37 +955,68 @@ impl App {
     }
 
     /// Merge duplicate reports and attach the transcript's diff text.
+    ///
+    /// Pairing is by recorded link, never by position: a diff block belongs
+    /// to the report its own touch landed on, so a turn that writes a file
+    /// and then edits it hands the diff to the edit and leaves the write
+    /// with its own empty state.
     fn build_events(
         &self,
         task: usize,
         path: &Option<PathBuf>,
         reports: Vec<Report>,
         sources: Vec<DiffSource>,
+        current: Option<&Result<VerifiedContent, Unverified>>,
     ) -> Vec<ChangeEvent> {
+        // A granted file's target is only known once a snapshot loaded after
+        // the report exists, so it is resolved here rather than frozen at
+        // report time. Workspace targets are fixed when the change lands.
+        let mut resolved: Vec<(Report, VersionState, Baseline)> = Vec::new();
+        for report in reports {
+            let (target, baseline) = match (report.granted_clock, path.as_deref()) {
+                (Some(clock), Some(path)) => {
+                    let target = match self.verify_content_after(task, path, Some(clock)) {
+                        Ok(content) => VersionState::Verified(content.target()),
+                        Err(reason) => VersionState::Unverified(reason),
+                    };
+                    let baseline =
+                        self.baseline_for(task, path, target.verified().map(|v| v.version));
+                    (target, baseline)
+                }
+                _ => (report.target.clone(), report.baseline),
+            };
+            resolved.push((report, target, baseline));
+        }
+
         // Two reports of the same turn that left the same verified version
         // behind describe the same change — a tool that reports a touch and
         // then its diff card must not become two events. Without a verified
         // version nothing is merged: the reports stay separate rather than
         // guessed together.
-        let mut merged: Vec<Report> = Vec::new();
-        for report in reports {
-            let duplicate = merged.last().is_some_and(|last| {
+        let mut merged: Vec<(Report, VersionState, Baseline)> = Vec::new();
+        let mut owner: BTreeMap<u64, usize> = BTreeMap::new();
+        for (report, target, baseline) in resolved {
+            let duplicate = merged.last().is_some_and(|(last, last_target, _)| {
                 last.kind == report.kind
                     && last.turn == report.turn
                     && matches!(
-                        (&last.target, &report.target),
+                        (last_target, &target),
                         (VersionState::Verified(a), VersionState::Verified(b))
                             if a.version == b.version
                     )
             });
-            if !duplicate {
-                merged.push(report);
+            if duplicate {
+                owner.insert(report.id, merged.len() - 1);
+            } else {
+                let id = report.id;
+                merged.push((report, target, baseline));
+                owner.insert(id, merged.len() - 1);
             }
         }
 
         let mut events: Vec<ChangeEvent> = merged
             .iter()
-            .map(|report| ChangeEvent {
+            .map(|(report, target, baseline)| ChangeEvent {
                 id: report.id,
                 reported_path: report.reported.clone(),
                 path: report.path.clone(),
@@ -807,23 +1025,25 @@ impl App {
                 added: 0,
                 removed: 0,
                 lines: Vec::new(),
-                baseline: report.baseline,
-                target: report.target.clone(),
+                baseline: *baseline,
+                target: target.clone(),
                 turn: report.turn,
                 jump: JumpDecision::Unlocatable(String::new()),
             })
             .collect();
 
-        // Pair the conversation's diff blocks with the events of the same
-        // turn, in order; a block whose turn has no text-less event left takes
-        // the next one. A block with no event at all becomes its own event —
-        // the conversation reported a change the touch channel did not.
+        // A diff block belongs to the report its own touch landed on. A block
+        // nothing recorded a link for — a transcript restored without its
+        // review log, say — becomes its own event: the conversation reported
+        // a change the touch channel did not.
         let mut leftover: Vec<DiffSource> = Vec::new();
         for source in sources {
-            let index = events
-                .iter()
-                .position(|event| event.turn == source.turn && !event.has_text())
-                .or_else(|| events.iter().position(|event| !event.has_text()));
+            let index = self
+                .tasks
+                .get(task)
+                .and_then(|task| task.files.review().report_of(source.id()))
+                .and_then(|report_id| owner.get(&report_id).copied())
+                .filter(|index| !events[*index].has_text());
             match index {
                 Some(index) => {
                     let event = &mut events[index];
@@ -836,12 +1056,10 @@ impl App {
             }
         }
         for source in leftover {
-            let target = match path.as_deref() {
-                Some(path) => match self.verify_content(task, path) {
-                    Ok(content) => VersionState::Verified(content.target()),
-                    Err(reason) => VersionState::Unverified(reason),
-                },
-                None => VersionState::Unverified(Unverified::Missing),
+            let target = match (path.as_deref(), current) {
+                (Some(_), Some(Ok(content))) => VersionState::Verified(content.target()),
+                (Some(_), Some(Err(reason))) => VersionState::Unverified(reason.clone()),
+                _ => VersionState::Unverified(Unverified::Missing),
             };
             events.push(ChangeEvent {
                 id: source.id(),
@@ -860,14 +1078,19 @@ impl App {
         }
 
         for event in events.iter_mut() {
-            event.jump = self.jump_decision(task, event);
+            event.jump = self.jump_decision(task, event, current);
         }
         events
     }
 
     /// The jump decision for one event, verified against the content that
     /// would actually be opened.
-    fn jump_decision(&self, task: usize, event: &ChangeEvent) -> JumpDecision {
+    fn jump_decision(
+        &self,
+        task: usize,
+        event: &ChangeEvent,
+        current: Option<&Result<VerifiedContent, Unverified>>,
+    ) -> JumpDecision {
         if event.kind == ChangeKind::Delete {
             return JumpDecision::Unlocatable("文件已删除，不跳到当前路径".to_string());
         }
@@ -889,14 +1112,15 @@ impl App {
         if !event.has_text() {
             return JumpDecision::Unlocatable("没有可定位的变更文本".to_string());
         }
-        let current = match self.verify_content(task, &path) {
-            Ok(content) => content,
-            Err(reason) => {
+        let current = match current {
+            Some(Ok(content)) => content,
+            Some(Err(reason)) => {
                 return JumpDecision::Unlocatable(format!(
                     "目标版本无法打开：{}",
                     reason.reason()
                 ))
             }
+            None => return JumpDecision::Unlocatable("无法确认文件身份".to_string()),
         };
         let Some(recorded) = event.target.verified() else {
             return JumpDecision::Unlocatable(format!(
@@ -910,10 +1134,10 @@ impl App {
         if recorded.version != current.version {
             return JumpDecision::Unlocatable("目标版本已变化，行号不再可信".to_string());
         }
-        let Some(text) = current.text else {
+        let Some(text) = &current.text else {
             return JumpDecision::Unlocatable("目标内容不是可定位的文本".to_string());
         };
-        match anchor(&event.lines, &text) {
+        match anchor(&event.lines, text) {
             Ok((start_line, end_line)) => JumpDecision::Locate(JumpTarget {
                 path,
                 start_line,
@@ -927,13 +1151,13 @@ impl App {
     /// Why 「标记已阅」 is unavailable for a file, when it is.
     fn mark_blocked_reason(
         &self,
-        task: usize,
         path: &Option<PathBuf>,
         events: &[ChangeEvent],
+        current: Option<&Result<VerifiedContent, Unverified>>,
     ) -> Option<String> {
-        let Some(path) = path.as_deref() else {
+        if path.is_none() {
             return Some(format!("{MARK_REFUSED}：无法确认文件身份"));
-        };
+        }
         let Some(latest) = events.last() else {
             return Some(format!("{MARK_REFUSED}：没有可审阅的变更"));
         };
@@ -946,10 +1170,11 @@ impl App {
                     .unwrap_or_else(|| "版本未知".to_string())
             ));
         };
-        match self.verify_content(task, path) {
-            Ok(current) if current.version == recorded.version => None,
-            Ok(_) => Some(format!("{MARK_REFUSED}：目标版本已变化")),
-            Err(reason) => Some(format!("{MARK_REFUSED}：{}", reason.reason())),
+        match current {
+            Some(Ok(current)) if current.version == recorded.version => None,
+            Some(Ok(_)) => Some(format!("{MARK_REFUSED}：目标版本已变化")),
+            Some(Err(reason)) => Some(format!("{MARK_REFUSED}：{}", reason.reason())),
+            None => Some(format!("{MARK_REFUSED}：无法确认文件身份")),
         }
     }
 
@@ -961,6 +1186,37 @@ impl App {
             .find(|event| event.id == event_id)
             .map(|event| event.jump)
             .unwrap_or_else(|| JumpDecision::Unlocatable("找不到该变更事件".to_string()))
+    }
+
+    /// 「跳转」 as one action: verify, open, and re-check.
+    ///
+    /// [`Self::review_jump`] proves the range against one read; the panel
+    /// then opens the file at the user cap, which is a *second* read. A file
+    /// rewritten in between would otherwise have the verified line numbers
+    /// painted onto different content, so the version the range was anchored
+    /// in must still be the version that was actually opened — otherwise the
+    /// jump is refused with a reason and no range is handed out.
+    pub fn review_open(
+        &mut self,
+        task: usize,
+        event_id: u64,
+        backend: &dyn ReadBackend,
+    ) -> Result<JumpTarget, String> {
+        let target = match self.review_jump(task, event_id) {
+            JumpDecision::Locate(target) => target,
+            JumpDecision::Unlocatable(reason) => return Err(format!("{UNLOCATABLE}：{reason}")),
+        };
+        self.open_reading(task, &target.path, ReadIntent::Explicit, backend);
+        let opened = self
+            .tasks
+            .get(task)
+            .and_then(|task| task.reading.as_ref())
+            .filter(|reading| reading.path == target.path);
+        let version = opened.and_then(|reading| reading.snapshot.as_ref().map(|s| s.version));
+        if version != Some(target.version) {
+            return Err(format!("{UNLOCATABLE}：目标版本已变化，行号不再可信"));
+        }
+        Ok(target)
     }
 
     /// Quote a selection of one event's diff text into the composer. Pure:
@@ -1460,11 +1716,20 @@ mod tests {
         assert!(app.mark_reviewed(task, &canonical).is_err());
     }
 
+    /// Ids are assigned once and never renumbered: a report takes the next
+    /// counter value when it is recorded, and a diff block that owns no
+    /// report is identified by its turn and its position among that turn's
+    /// diff blocks. A rebuild re-reads the same log and the same transcript,
+    /// so it yields the same ids; appending a report, a diff block or a turn
+    /// only ever adds ids, and a reviewed mark is keyed on the ids the panel
+    /// already showed rather than on row order.
     #[test]
     fn event_ids_are_stable_across_rebuilds() {
         let root = tempdir("ids");
         std::fs::write(root.join("l.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("m.txt"), "beta\n").unwrap();
         let (mut app, task) = app_with_root(&root);
+
         report(&mut app, task, "l.txt", FileAction::Write);
         app.apply_agent_event(
             task,
@@ -1474,8 +1739,182 @@ mod tests {
         );
 
         let first = one_event(&app, task).id;
-        let second = one_event(&app, task).id;
-        assert_eq!(first, second);
+        assert_eq!(one_event(&app, task).id, first, "a rebuild renumbers nothing");
+
+        // The mark records the ids it covers, so rebuilding after a mark
+        // keeps both the id and the coverage.
+        let canonical = files::resolve_reported(&root, "l.txt").unwrap();
+        app.mark_reviewed(task, &canonical).expect("markable");
+        let marked = app.review_files(task);
+        assert_eq!(marked[0].events[0].id, first);
+        assert!(marked[0].reviewed.is_some());
+        assert!(!marked[0].pending, "the mark covers the only event");
+
+        // Another file's diff block in the SAME turn: it takes its own id
+        // and leaves the first one alone.
+        report(&mut app, task, "m.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff("m.txt", vec![DiffLine::Add("beta".into())]),
+            },
+        );
+        let two = app.review_files(task);
+        let row_of = |rows: &[FileReview], path: &Path| {
+            rows.iter()
+                .find(|row| row.path.as_deref() == Some(path))
+                .expect("the file has a row")
+                .clone()
+        };
+        let l_row = row_of(&two, &canonical);
+        let m_row = row_of(&two, &files::resolve_reported(&root, "m.txt").unwrap());
+        assert_eq!(l_row.events[0].id, first);
+        assert_eq!(l_row.events.len(), 1, "the other file added no event here");
+        assert_ne!(m_row.events[0].id, first);
+
+        // A new turn appends a change to the same file: the ids already on
+        // screen stay put, the new event gets a new one, and the mark no
+        // longer covers the file.
+        app.tasks[task].turns.push(crate::model::Turn::Agent {
+            name: "EvoBuddy".into(),
+            status: None,
+            blocks: Vec::new(),
+            streaming: true,
+            time: None,
+        });
+        std::fs::write(root.join("l.txt"), "alpha\ngamma\n").unwrap();
+        report(&mut app, task, "l.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "l.txt",
+                    vec![
+                        DiffLine::Context("alpha".into()),
+                        DiffLine::Add("gamma".into()),
+                    ],
+                ),
+            },
+        );
+        let three = row_of(&app.review_files(task), &canonical);
+        assert_eq!(three.events[0].id, first, "the first event kept its id");
+        assert_eq!(three.events.len(), 2, "the new turn is its own event");
+        assert_ne!(three.events[1].id, first);
+        assert!(three.reviewed.is_none(), "a new change clears the mark");
+        assert!(three.pending);
+        // Rebuilding again still says the same thing.
+        let again = row_of(&app.review_files(task), &canonical);
+        assert_eq!(
+            again.events.iter().map(|event| event.id).collect::<Vec<_>>(),
+            three.events.iter().map(|event| event.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// A backend whose bytes differ from what the verifying read saw — the
+    /// file rewritten between the two reads one jump makes.
+    struct MovedBackend;
+
+    impl ReadBackend for MovedBackend {
+        fn read_capped(&self, path: &Path, cap: usize) -> Result<reading::RawRead, ReadFailure> {
+            let mut raw = FsBackend.read_capped(path, cap)?;
+            raw.bytes = b"alpha\nbeta\ngamma\n".to_vec();
+            raw.truncated = false;
+            raw.size = raw.bytes.len() as u64;
+            Ok(raw)
+        }
+    }
+
+    #[test]
+    fn a_jump_opens_the_verified_version_and_hands_out_its_range() {
+        let root = tempdir("open");
+        std::fs::write(root.join("j.txt"), "alpha\nbeta\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        report(&mut app, task, "j.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "j.txt",
+                    vec![
+                        DiffLine::Context("alpha".into()),
+                        DiffLine::Add("beta".into()),
+                    ],
+                ),
+            },
+        );
+        let event = one_event(&app, task);
+
+        let target = app
+            .review_open(task, event.id, &FsBackend)
+            .expect("the opened version is the verified one");
+        assert_eq!((target.start_line, target.end_line), (1, 2));
+        // The range is anchored in exactly the bytes the panel now shows.
+        let reading = app.reading(task).expect("the jump opened the file");
+        assert_eq!(
+            reading.snapshot.as_ref().map(|snapshot| snapshot.version),
+            Some(target.version)
+        );
+    }
+
+    #[test]
+    fn a_jump_refuses_when_the_opened_bytes_are_not_the_verified_version() {
+        let root = tempdir("open-moved");
+        std::fs::write(root.join("j.txt"), "alpha\nbeta\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        report(&mut app, task, "j.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "j.txt",
+                    vec![
+                        DiffLine::Context("alpha".into()),
+                        DiffLine::Add("beta".into()),
+                    ],
+                ),
+            },
+        );
+        let event = one_event(&app, task);
+        assert!(event.jump.is_allowed(), "verification itself succeeded");
+
+        // The second read — the one that actually opens the file — returns
+        // different bytes: no range may be handed out for it.
+        let refusal = app
+            .review_open(task, event.id, &MovedBackend)
+            .expect_err("the opened version moved on");
+        assert!(refusal.contains(UNLOCATABLE), "{refusal}");
+        assert!(refusal.contains("目标版本已变化"), "{refusal}");
+    }
+
+    #[test]
+    fn a_jump_that_cannot_open_the_file_refuses_without_a_range() {
+        let root = tempdir("open-missing");
+        std::fs::write(root.join("j.txt"), "alpha\nbeta\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        report(&mut app, task, "j.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "j.txt",
+                    vec![
+                        DiffLine::Context("alpha".into()),
+                        DiffLine::Add("beta".into()),
+                    ],
+                ),
+            },
+        );
+        let event = one_event(&app, task);
+
+        // Deleted after the verifying read: the open finds nothing to show.
+        std::fs::remove_file(root.join("j.txt")).unwrap();
+        let refusal = app
+            .review_open(task, event.id, &FsBackend)
+            .expect_err("there is nothing to open");
+        assert!(refusal.contains(UNLOCATABLE), "{refusal}");
     }
 
     fn full_range() -> QuoteRange {

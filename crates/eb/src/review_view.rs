@@ -16,20 +16,48 @@ use eb_api::review::{
     UNLOCATABLE,
 };
 
+/// A jump the panel is waiting to paint: the file and version it was
+/// verified against, plus the line range. Carrying the identity is what
+/// keeps a range that outlives its page from landing on another file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJump {
+    pub path: PathBuf,
+    pub version: u64,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 /// What the review page needs from the shell. Every callback is an explicit
 /// user action; the model re-verifies at action time.
 #[derive(Clone)]
 pub struct ReviewWiring {
     /// 「跳转」: re-verify the event, open the target file and select its
-    /// verified line range.
-    pub jump: Rc<dyn Fn(u64)>,
+    /// verified line range. `Err` is the refusal reason to show.
+    pub jump: Rc<dyn Fn(u64) -> Result<(), String>>,
     /// 「引用」: quote the selected diff text into the composer.
     pub quote: Rc<dyn Fn(u64, QuoteRange)>,
     /// 「标记已阅」 for one file; `Err` is the refusal reason to show.
     pub mark: Rc<dyn Fn(PathBuf) -> Result<(), String>>,
-    /// The line range a jump asked for, applied when the reading page builds
-    /// its code view. Shared with the panel so a jump needs no round trip.
-    pub pending_range: Rc<std::cell::RefCell<Option<(usize, usize)>>>,
+    /// The jump a reading page is about to paint, applied when that page
+    /// builds its code view. Shared with the panel so a jump needs no round
+    /// trip; consumed by the page it belongs to and by nothing else.
+    pub pending_range: Rc<std::cell::RefCell<Option<PendingJump>>>,
+}
+
+/// Take the pending jump for the reading about to be painted.
+///
+/// The range is consumed whatever the page ends up painting — a status or
+/// image page has no lines to select — and it is only handed back for the
+/// exact path and version it was verified against, so a range can never be
+/// applied to a file opened later.
+pub fn take_pending(
+    pending: &Rc<std::cell::RefCell<Option<PendingJump>>>,
+    path: &std::path::Path,
+    version: Option<u64>,
+) -> Option<(usize, usize)> {
+    let jump = pending.borrow_mut().take()?;
+    (jump.path == path && Some(jump.version) == version)
+        .then_some((jump.start_line, jump.end_line))
 }
 
 fn kind_label(kind: ChangeKind) -> &'static str {
@@ -182,7 +210,11 @@ fn event_card(
             )));
             let callback = wiring.jump.clone();
             let id = event.id;
-            jump.connect_clicked(move |_| callback(id));
+            jump.connect_clicked(move |button| {
+                if let Err(reason) = callback(id) {
+                    flash(button, "!", &reason);
+                }
+            });
         }
         JumpDecision::Unlocatable(reason) => {
             jump.set_sensitive(false);
@@ -300,4 +332,58 @@ pub fn build(reviews: &[FileReview], wiring: &ReviewWiring) -> gtk::Widget {
     scroll.set_min_content_width(120);
     scroll.add(&column);
     scroll.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(jump: PendingJump) -> Rc<std::cell::RefCell<Option<PendingJump>>> {
+        Rc::new(std::cell::RefCell::new(Some(jump)))
+    }
+
+    fn jump(path: &str, version: u64) -> PendingJump {
+        PendingJump {
+            path: PathBuf::from(path),
+            version,
+            start_line: 2,
+            end_line: 4,
+        }
+    }
+
+    #[test]
+    fn a_range_is_handed_back_only_for_the_reading_it_was_verified_for() {
+        let cell = pending(jump("/ws/a.rs", 7));
+        assert_eq!(
+            take_pending(&cell, std::path::Path::new("/ws/a.rs"), Some(7)),
+            Some((2, 4))
+        );
+        assert!(cell.borrow().is_none(), "consumed exactly once");
+    }
+
+    #[test]
+    fn a_range_for_another_file_or_version_is_dropped_not_applied() {
+        let other_file = pending(jump("/ws/a.rs", 7));
+        assert_eq!(
+            take_pending(&other_file, std::path::Path::new("/ws/b.rs"), Some(7)),
+            None
+        );
+        assert!(other_file.borrow().is_none(), "consumed even when dropped");
+
+        let other_version = pending(jump("/ws/a.rs", 7));
+        assert_eq!(
+            take_pending(&other_version, std::path::Path::new("/ws/a.rs"), Some(9)),
+            None
+        );
+        assert!(other_version.borrow().is_none());
+    }
+
+    #[test]
+    fn a_page_without_a_snapshot_still_consumes_the_range() {
+        // A jump whose open failed leaves a reading with no bytes: the page
+        // paints a status, and the range must not survive for the next file.
+        let cell = pending(jump("/ws/a.rs", 7));
+        assert_eq!(take_pending(&cell, std::path::Path::new("/ws/a.rs"), None), None);
+        assert!(cell.borrow().is_none());
+    }
 }

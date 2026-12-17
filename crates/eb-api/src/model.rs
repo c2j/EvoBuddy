@@ -642,6 +642,11 @@ impl App {
         // field from the `self.tasks` borrow `task` holds.
         let file_root = task_file_root(&self.workspaces, task);
         let mut file_touches: Vec<crate::files::FileTouch> = Vec::new();
+        let mut block_diffs: Vec<crate::review::BlockDiff> = Vec::new();
+        let turn_index = task
+            .turns
+            .iter()
+            .rposition(|turn| matches!(turn, Turn::Agent { .. }));
         let Some((name, status, blocks, streaming)) =
             task.turns.iter_mut().rev().find_map(|turn| match turn {
                 Turn::Agent {
@@ -693,6 +698,15 @@ impl App {
                 // rows) are reliable file reports too — external agents
                 // arrive this way rather than through FileReport.
                 file_touches.extend(crate::files::touches_in_block(&block));
+                // The diff blocks this event contributes, identified the
+                // way review will find them once the block sits in the
+                // turn: pairing a diff with the report it lands on is a
+                // recorded fact, never a guess about event order.
+                block_diffs = crate::review::diff_blocks_in(
+                    &block,
+                    turn_index.unwrap_or(0),
+                    crate::review::count_diff_blocks(blocks),
+                );
                 blocks.push(block);
             }
             AgentEvent::Usage { .. } => unreachable!("handled above"),
@@ -724,7 +738,7 @@ impl App {
             task.failure_unseen = true;
         }
         // `task`'s borrow ends above; the reading hints need `&mut self`.
-        self.note_file_touches(index, &file_touches);
+        self.note_file_touches_with(index, &file_touches, &block_diffs);
         true
     }
 

@@ -121,8 +121,14 @@ permission."
 more surrounding context to make the match unique",
                 )),
                 1 => {
+                    // Where the replacement landed, 1-based, in the file the
+                    // edit started from — the line that begins the block.
+                    let start_line = content
+                        .find(old)
+                        .map(|offset| content[..offset].matches('\n').count() + 1)
+                        .unwrap_or(1);
                     std::fs::write(&path, content.replacen(old, new, 1))?;
-                    Ok(())
+                    Ok(start_line)
                 }
                 n => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -134,7 +140,7 @@ context to make it unique"
             }
         });
         match edit {
-            Ok(()) => {
+            Ok(start_line) => {
                 let _ = ctx.sink.send(eb_api::AgentEvent::FileReport {
                     touches: vec![eb_api::files::FileTouch {
                         path: raw.clone(),
@@ -147,14 +153,23 @@ context to make it unique"
                 // the tool's own report, never a diff the host reconstructed.
                 // V2 review keeps it as reported text and decides on its own
                 // whether a baseline and a target version back it.
-                let lines: Vec<eb_api::model::DiffLine> = old
-                    .lines()
-                    .map(|line| eb_api::model::DiffLine::Remove(line.to_string()))
-                    .chain(
-                        new.lines()
-                            .map(|line| eb_api::model::DiffLine::Add(line.to_string())),
-                    )
-                    .collect();
+                //
+                // The hunk header is part of that report: it says where the
+                // edit landed, which is the only thing that can locate a
+                // pure deletion and the tie-breaker when the new text occurs
+                // more than once in the file.
+                let mut lines: Vec<eb_api::model::DiffLine> = Vec::with_capacity(added + removed + 1);
+                lines.push(eb_api::model::DiffLine::Context(format!(
+                    "@@ -{start_line},{removed} +{start_line},{added} @@"
+                )));
+                lines.extend(
+                    old.lines()
+                        .map(|line| eb_api::model::DiffLine::Remove(line.to_string())),
+                );
+                lines.extend(
+                    new.lines()
+                        .map(|line| eb_api::model::DiffLine::Add(line.to_string())),
+                );
                 let _ = ctx.sink.send(eb_api::AgentEvent::Block {
                     block: eb_api::model::Block::Diff {
                         path: raw.clone(),

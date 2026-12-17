@@ -134,13 +134,18 @@ pub struct Snapshot {
     /// the budget charges [`ImageMeta::decoded_bytes`] instead of
     /// `bytes.len()`.
     pub image: Option<ImageMeta>,
+    /// Set for PDF snapshots. `bytes` then holds the document itself and the
+    /// policy — which page, at what size, and whether the request is allowed
+    /// at all — lives in [`crate::pdf`]. The host rasterizes; nothing here
+    /// decodes a page.
+    pub pdf: Option<crate::pdf::PdfDocument>,
 }
 
 impl Snapshot {
-    /// Display text for text snapshots; `None` for image snapshots, whose
-    /// bytes are not UTF-8 and have no selectable text.
+    /// Display text for text snapshots; `None` for image and PDF snapshots,
+    /// whose bytes are not selectable text.
     pub fn text(&self) -> Option<&str> {
-        if self.image.is_some() {
+        if self.image.is_some() || self.pdf.is_some() {
             return None;
         }
         std::str::from_utf8(&self.bytes).ok()
@@ -189,6 +194,11 @@ pub struct Reading {
     pub pinned: bool,
     /// Logical clock of the last user-visible interaction, for LRU eviction.
     pub last_viewed: u64,
+    /// Read clock of the load that produced `snapshot`. Change review
+    /// compares it with the clock a change was reported at: a snapshot
+    /// loaded before the report still holds the bytes the change started
+    /// from, so it can never vouch for the version the change left behind.
+    pub snapshot_clock: u64,
     /// Decoded bytes the UI reported for this reading's rendered view —
     /// markdown-embedded images live outside the snapshot but are still a
     /// decoded-image cache, so they count toward the same budget. Reset
@@ -332,6 +342,7 @@ fn snapshot_of(raw: RawRead, intent: ReadIntent) -> Snapshot {
         stamp: raw.stamp,
         file_size: raw.size,
         image: None,
+        pdf: None,
     }
 }
 
@@ -349,12 +360,13 @@ fn utf8_text_bytes(bytes: &[u8], truncated: bool) -> Option<Vec<u8>> {
 }
 
 /// The bytes a snapshot of this raw read would hash: UTF-8 text trimmed to
-/// a char boundary, encoded image bytes kept whole. `None` when the read
-/// yields nothing displayable — mirrors [`payload_of`] without the status.
+/// a char boundary, encoded image and PDF bytes kept whole. `None` when the
+/// read yields nothing displayable — mirrors [`payload_of`] without the
+/// status.
 fn version_bytes(raw: &RawRead) -> Option<Vec<u8>> {
-    if media::image_format(&raw.bytes).is_some() {
-        // An image snapshot only exists for a complete read; a truncated
-        // probe can never match it.
+    if media::image_format(&raw.bytes).is_some() || crate::pdf::is_pdf(&raw.bytes) {
+        // An image or a PDF snapshot only exists for a complete read; a
+        // truncated probe can never match it.
         (!raw.truncated).then(|| raw.bytes.clone())
     } else {
         utf8_text_bytes(&raw.bytes, raw.truncated)
@@ -370,9 +382,9 @@ pub(crate) fn read_version(raw: &RawRead) -> Option<u64> {
 }
 
 /// The display text of a raw read: the same bytes a text snapshot would
-/// keep. `None` for image payloads and non-UTF-8 content.
+/// keep. `None` for image and PDF payloads and non-UTF-8 content.
 pub(crate) fn read_text(raw: &RawRead) -> Option<String> {
-    if media::image_format(&raw.bytes).is_some() {
+    if media::image_format(&raw.bytes).is_some() || crate::pdf::is_pdf(&raw.bytes) {
         return None;
     }
     utf8_text_bytes(&raw.bytes, raw.truncated).and_then(|bytes| String::from_utf8(bytes).ok())
@@ -384,6 +396,9 @@ pub(crate) fn read_text(raw: &RawRead) -> Option<String> {
 fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus, Option<String>) {
     if media::image_format(&raw.bytes).is_some() {
         return image_payload(raw, intent);
+    }
+    if crate::pdf::is_pdf(&raw.bytes) {
+        return pdf_payload(raw, intent);
     }
     match utf8_text_bytes(&raw.bytes, raw.truncated) {
         Some(bytes) => {
@@ -457,6 +472,30 @@ fn image_payload(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadSta
     let mut snapshot = snapshot_of(raw, intent);
     snapshot.image = Some(meta);
     (Some(snapshot), ReadStatus::Ready, None)
+}
+
+/// A PDF becomes a snapshot only when the bytes describe a document the
+/// panel may render. A document cut by the read cap, one past a limit, or
+/// one whose bytes say nothing about its pages comes back as a refusal with
+/// the reason the panel shows verbatim — a partial render is never invented.
+fn pdf_payload(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus, Option<String>) {
+    let document =
+        crate::pdf::PdfDocument::parse(&raw.bytes, raw.truncated, &crate::pdf::PdfLimits::default());
+    match document.status() {
+        crate::pdf::PdfStatus::Ready => {
+            let mut snapshot = snapshot_of(raw, intent);
+            snapshot.pdf = Some(document);
+            (Some(snapshot), ReadStatus::Ready, None)
+        }
+        crate::pdf::PdfStatus::Truncated => (
+            None,
+            ReadStatus::Truncated,
+            Some("PDF 未完整读取：文件超过读取上限，无法预览".into()),
+        ),
+        crate::pdf::PdfStatus::OverLimit(reason) | crate::pdf::PdfStatus::Invalid(reason) => {
+            (None, ReadStatus::Unreadable, Some(reason.clone()))
+        }
+    }
 }
 
 /// Pure resolution half of [`App::markdown_image`]: `markdown` is the
@@ -1050,6 +1089,7 @@ impl App {
             object_replaced: false,
             pinned: old.as_ref().is_some_and(|r| r.path == canon && r.pinned),
             last_viewed: 0,
+            snapshot_clock: 0,
             aux_bytes: 0,
         };
 
@@ -1311,6 +1351,15 @@ impl App {
             return Some(ReadStatus::OverBudget);
         }
 
+        // V2: the workspace default authorization covers whatever object now
+        // lives at an in-workspace path, so a user who opens the file again
+        // acknowledges the replacement and the entry is re-anchored to it —
+        // later changes to that path are verifiable again. Outside-workspace
+        // grants are never carried over: `grant()` stays the only way back.
+        if access == Access::Workspace {
+            self.tasks[task_index].files.reanchor_workspace_for(&canon);
+        }
+
         let status = snapshot.status();
         let object_replaced = {
             let task = &self.tasks[task_index];
@@ -1322,6 +1371,9 @@ impl App {
         };
         reading.status = status;
         reading.snapshot = Some(snapshot);
+        // Only a snapshot this load produced carries the current clock: a
+        // kept or refused reading must stay as old as the bytes it shows.
+        reading.snapshot_clock = self.read_clock;
         reading.object_replaced = object_replaced;
         self.store_reading(task_index, reading);
         Some(status)
@@ -1449,10 +1501,21 @@ impl App {
     /// `pending_update` clears; anything else (or a failed probe) keeps the
     /// 「查看新版」 hint. The snapshot itself is never touched here.
     pub(crate) fn note_file_touches(&mut self, task_index: usize, touches: &[FileTouch]) {
+        self.note_file_touches_with(task_index, touches, &[]);
+    }
+
+    /// [`Self::note_file_touches`] for a batch that also carried diff
+    /// blocks: review binds each block to the report its own touch lands on.
+    pub(crate) fn note_file_touches_with(
+        &mut self,
+        task_index: usize,
+        touches: &[FileTouch],
+        diffs: &[crate::review::BlockDiff],
+    ) {
         // V2 change review records every reliable change report, whether or
         // not a reading is open — the review unit is the change event, not
         // the file on screen.
-        self.record_review_reports(task_index, touches);
+        self.record_review_reports(task_index, touches, diffs);
         /// What a matching touch asks the reading to do.
         enum Hit {
             /// Re-probe at the agent cap to learn whether the displayed

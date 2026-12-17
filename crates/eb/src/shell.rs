@@ -1690,37 +1690,34 @@ pub fn build(
             })
         },
     };
-    // The V2 review page's store callbacks. Jump re-verifies at action time
-    // and hands the verified range to the panel through a shared cell, so the
-    // reading page selects it as soon as it builds.
-    let pending_range: Rc<RefCell<Option<(usize, usize)>>> = Rc::new(RefCell::new(None));
+    // The V2 review page's store callbacks. Jump verifies, opens and
+    // re-checks the opened version in one model call, then hands the
+    // verified range to the panel through a shared cell, so the reading
+    // page selects it as soon as it builds.
+    let pending_range: Rc<RefCell<Option<crate::review_view::PendingJump>>> =
+        Rc::new(RefCell::new(None));
     let review_wiring = crate::review_view::ReviewWiring {
         jump: {
             let store = store.clone();
             let refresher = refresher.clone();
             let pending_range = pending_range.clone();
-            Rc::new(move |event_id: u64| {
+            Rc::new(move |event_id: u64| -> Result<(), String> {
                 let mut app = store.borrow_mut();
                 let Route::Task(index) = app.route.clone() else {
-                    return;
+                    return Err("没有打开的任务".to_string());
                 };
-                let decision = app.review_jump(index, event_id);
-                let Some(target) = decision.target() else {
-                    return;
-                };
-                let path = target.path.clone();
-                let range = (target.start_line, target.end_line);
-                app.open_reading(
-                    index,
-                    &path,
-                    eb_api::reading::ReadIntent::Explicit,
-                    &eb_api::reading::FsBackend,
-                );
+                let target = app.review_open(index, event_id, &eb_api::reading::FsBackend)?;
                 app.artifact_dismissed = false;
                 app.detail_visible = true;
-                *pending_range.borrow_mut() = Some(range);
+                *pending_range.borrow_mut() = Some(crate::review_view::PendingJump {
+                    path: target.path.clone(),
+                    version: target.version,
+                    start_line: target.start_line,
+                    end_line: target.end_line,
+                });
                 drop(app);
                 refresher.request();
+                Ok(())
             })
         },
         quote: {

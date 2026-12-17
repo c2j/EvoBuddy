@@ -53,6 +53,8 @@ mod model;
 mod models;
 mod plugin_panel;
 mod plugin_web_server;
+mod pdf_render;
+mod pdf_view;
 mod preview_host;
 mod process_supervisor;
 #[cfg(target_os = "linux")]

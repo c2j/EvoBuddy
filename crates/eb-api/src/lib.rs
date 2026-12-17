@@ -25,6 +25,7 @@ pub mod contrib;
 pub mod files;
 pub mod media;
 pub mod model;
+pub mod pdf;
 pub mod process;
 pub mod reading;
 pub mod review;

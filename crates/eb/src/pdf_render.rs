@@ -1,0 +1,368 @@
+//! Rasterizing one PDF page through the platform's own PDF engine.
+//!
+//! The preview *policy* — which page, at what size, and whether the request
+//! is allowed at all — lives in `eb_api::pdf` and is decided before anything
+//! here runs. This module only turns an allowed request into pixels: on
+//! macOS through CoreGraphics, which the window-server work already links,
+//! and elsewhere through poppler's `pdftoppm`. A machine with neither gets a
+//! refusal reason the panel shows, never a blank page.
+
+use eb_api::pdf::PdfLimits;
+
+/// The authoritative page count the engine reports, for a document whose
+/// bytes do not say (`PdfDocument::pages()` is `0` when the page objects
+/// live in compressed object streams).
+pub fn page_count(bytes: &[u8]) -> Result<usize, String> {
+    engine::page_count(bytes)
+}
+
+/// One page as PNG bytes, rasterized at exactly `width` × `height` pixels —
+/// the size [`eb_api::pdf::PdfView::render_size`] allowed for this page and
+/// zoom. `page` is 1-based.
+pub fn render_page(bytes: &[u8], page: usize, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    engine::render_page(bytes, page, width, height)
+}
+
+/// The limits a caller should hand to the model. Kept next to the renderer
+/// so the pixel cap and the rasterizer's own guard cannot drift apart.
+pub fn limits() -> PdfLimits {
+    PdfLimits::default()
+}
+
+#[cfg(target_os = "macos")]
+mod engine {
+    use std::os::raw::c_void;
+
+    use core_foundation::base::TCFType;
+    use core_foundation::data::CFData;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    type CGDataProviderRef = *mut c_void;
+    type CGPDFDocumentRef = *mut c_void;
+    type CGPDFPageRef = *mut c_void;
+    type CGColorSpaceRef = *mut c_void;
+    type CGContextRef = *mut c_void;
+
+    /// `kCGPDFMediaBox` — the page box a preview shows.
+    const MEDIA_BOX: i32 = 0;
+    /// Premultiplied alpha in the high byte, 32-bit little-endian words:
+    /// the memory layout cairo's `ARgb32` already uses, so the rasterized
+    /// buffer can be handed to cairo without a conversion pass.
+    const BITMAP_INFO: u32 = 2 | (2 << 12);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDataProviderCreateWithCFData(data: core_foundation::data::CFDataRef)
+            -> CGDataProviderRef;
+        fn CGDataProviderRelease(provider: CGDataProviderRef);
+        fn CGPDFDocumentCreateWithProvider(provider: CGDataProviderRef) -> CGPDFDocumentRef;
+        fn CGPDFDocumentGetNumberOfPages(document: CGPDFDocumentRef) -> usize;
+        fn CGPDFDocumentGetPage(document: CGPDFDocumentRef, page: usize) -> CGPDFPageRef;
+        fn CGPDFDocumentRelease(document: CGPDFDocumentRef);
+        fn CGPDFPageGetBoxRect(page: CGPDFPageRef, box_: i32) -> CGRect;
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGColorSpaceRelease(space: CGColorSpaceRef);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+        ) -> CGContextRef;
+        fn CGContextSetRGBFillColor(
+            context: CGContextRef,
+            red: f64,
+            green: f64,
+            blue: f64,
+            alpha: f64,
+        );
+        fn CGContextFillRect(context: CGContextRef, rect: CGRect);
+        fn CGContextScaleCTM(context: CGContextRef, sx: f64, sy: f64);
+        fn CGContextTranslateCTM(context: CGContextRef, tx: f64, ty: f64);
+        fn CGContextDrawPDFPage(context: CGContextRef, page: CGPDFPageRef);
+        fn CGContextRelease(context: CGContextRef);
+    }
+
+    /// An opened document; releasing it releases the provider it was made
+    /// from, so neither leaks when a render is refused half-way.
+    struct Document {
+        raw: CGPDFDocumentRef,
+        provider: CGDataProviderRef,
+    }
+
+    impl Document {
+        fn open(bytes: &[u8]) -> Result<Document, String> {
+            let data = CFData::from_buffer(bytes);
+            let provider =
+                unsafe { CGDataProviderCreateWithCFData(data.as_concrete_TypeRef()) };
+            if provider.is_null() {
+                return Err("PDF 无法读取".to_string());
+            }
+            let raw = unsafe { CGPDFDocumentCreateWithProvider(provider) };
+            if raw.is_null() {
+                unsafe { CGDataProviderRelease(provider) };
+                return Err("PDF 无法解析：不是可渲染的文档".to_string());
+            }
+            Ok(Document { raw, provider })
+        }
+
+        fn pages(&self) -> usize {
+            unsafe { CGPDFDocumentGetNumberOfPages(self.raw) }
+        }
+    }
+
+    impl Drop for Document {
+        fn drop(&mut self) {
+            unsafe {
+                CGPDFDocumentRelease(self.raw);
+                CGDataProviderRelease(self.provider);
+            }
+        }
+    }
+
+    pub fn page_count(bytes: &[u8]) -> Result<usize, String> {
+        Ok(Document::open(bytes)?.pages())
+    }
+
+    pub fn render_page(bytes: &[u8], page: usize, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("渲染尺寸无效".to_string());
+        }
+        let document = Document::open(bytes)?;
+        let pages = document.pages();
+        if page == 0 || page > pages {
+            return Err(format!("页码超出范围：1–{pages}"));
+        }
+        let page_ref = unsafe { CGPDFDocumentGetPage(document.raw, page) };
+        if page_ref.is_null() {
+            return Err(format!("第 {page} 页无法渲染"));
+        }
+        let rect = unsafe { CGPDFPageGetBoxRect(page_ref, MEDIA_BOX) };
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            return Err(format!("第 {page} 页没有可用的页面尺寸"));
+        }
+        let stride = cairo::Format::ARgb32
+            .stride_for_width(width)
+            .map_err(|error| error.to_string())?;
+        let mut pixels = vec![0u8; stride as usize * height as usize];
+        // SAFETY: the buffer is `stride * height` bytes of 8-bit RGBA, which
+        // is exactly what a premultiplied-first / little-endian bitmap
+        // context writes; the context is released before the buffer moves
+        // into the cairo surface that encodes it.
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            let context = CGBitmapContextCreate(
+                pixels.as_mut_ptr() as *mut c_void,
+                width as usize,
+                height as usize,
+                8,
+                stride as usize,
+                space,
+                BITMAP_INFO,
+            );
+            CGColorSpaceRelease(space);
+            if context.is_null() {
+                return Err("无法创建位图上下文".to_string());
+            }
+            // A page is drawn on white: a transparent PDF page would
+            // otherwise composite against whatever the panel shows behind.
+            CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(
+                context,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: width as f64,
+                        height: height as f64,
+                    },
+                },
+            );
+            CGContextScaleCTM(
+                context,
+                width as f64 / rect.size.width,
+                height as f64 / rect.size.height,
+            );
+            CGContextTranslateCTM(context, -rect.origin.x, -rect.origin.y);
+            CGContextDrawPDFPage(context, page_ref);
+            CGContextRelease(context);
+        }
+        let surface = cairo::ImageSurface::create_for_data(
+            pixels,
+            cairo::Format::ARgb32,
+            width as i32,
+            height as i32,
+            stride,
+        )
+        .map_err(|error| error.to_string())?;
+        surface.flush();
+        let mut png = Vec::new();
+        surface
+            .write_to_png(&mut png)
+            .map_err(|error| error.to_string())?;
+        Ok(png)
+    }
+}
+
+/// Everywhere but macOS: poppler, when it is installed. The refusal says
+/// what is missing rather than leaving the panel blank.
+#[cfg(not(target_os = "macos"))]
+mod engine {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch(tag: &str) -> PathBuf {
+        let unique = SCRATCH.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "evobuddy-pdf-{tag}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    fn write_input(bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = scratch("in.pdf");
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        Ok(path)
+    }
+
+    pub fn page_count(bytes: &[u8]) -> Result<usize, String> {
+        let input = write_input(bytes)?;
+        let output = Command::new("pdfinfo").arg(&input).output();
+        let _ = std::fs::remove_file(&input);
+        let output = output.map_err(|_| "未找到 pdfinfo（poppler），无法解析页数".to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines()
+            .find_map(|line| line.strip_prefix("Pages:"))
+            .and_then(|value| value.trim().parse().ok())
+            .ok_or_else(|| "无法解析页数".to_string())
+    }
+
+    pub fn render_page(
+        bytes: &[u8],
+        page: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("渲染尺寸无效".to_string());
+        }
+        let input = write_input(bytes)?;
+        let prefix = scratch("page");
+        let output = Command::new("pdftoppm")
+            .arg("-f")
+            .arg(page.to_string())
+            .arg("-l")
+            .arg(page.to_string())
+            .arg("-scale-to-x")
+            .arg(width.to_string())
+            .arg("-scale-to-y")
+            .arg(height.to_string())
+            .arg("-png")
+            .arg("-singlefile")
+            .arg(&input)
+            .arg(&prefix)
+            .output();
+        let _ = std::fs::remove_file(&input);
+        let output = output.map_err(|_| "未找到 pdftoppm（poppler），无法渲染 PDF 页面".to_string())?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(prefix.with_extension("png"));
+            return Err(format!(
+                "第 {page} 页渲染失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let png_path = prefix.with_extension("png");
+        let png = std::fs::read(&png_path).map_err(|error| error.to_string());
+        let _ = std::fs::remove_file(&png_path);
+        png
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// A one-page PDF whose page draws a black square, with a correct xref
+    /// table so the platform engine accepts it.
+    fn document() -> Vec<u8> {
+        let objects: [&str; 4] = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+            "4 0 obj\n<< /Length 44 >>\nstream\n0 0 0 rg 20 20 100 60 re f\nendstream\nendobj\n",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(out.len());
+            out.extend_from_slice(object.as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn the_engine_reports_the_page_count_the_bytes_hide() {
+        let bytes = document();
+        assert_eq!(page_count(&bytes).expect("page count"), 1);
+    }
+
+    #[test]
+    fn a_page_renders_at_the_requested_size() {
+        let bytes = document();
+        let png = render_page(&bytes, 1, 200, 100).expect("render");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = crate::images::decode_bytes(&png).expect("decode");
+        assert_eq!((decoded.pixbuf.width(), decoded.pixbuf.height()), (200, 100));
+    }
+
+    #[test]
+    fn a_page_the_document_does_not_have_is_refused() {
+        let bytes = document();
+        assert!(render_page(&bytes, 2, 200, 100).is_err());
+        assert!(render_page(&bytes, 0, 200, 100).is_err());
+        assert!(render_page(&bytes, 1, 0, 100).is_err());
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_pdf_are_refused() {
+        assert!(page_count(b"not a pdf at all").is_err());
+        assert!(render_page(b"not a pdf at all", 1, 10, 10).is_err());
+    }
+}

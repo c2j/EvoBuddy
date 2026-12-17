@@ -78,8 +78,11 @@ pub enum StructuredStatus {
     /// The snapshot itself was cut by the read cap: the tail was never read,
     /// so the structure below it is unknown.
     Truncated,
-    /// A parse limit stopped the work; the reason says which.
-    OverLimit(String),
+    /// A parse limit stopped the work; the reason says which. `truncated`
+    /// says the snapshot was *also* cut by the read cap — both facts are
+    /// kept, because a preview that hit a limit says nothing about whether
+    /// the tail of the file was ever read.
+    OverLimit { reason: String, truncated: bool },
     /// The bytes are not the format they claim; the reason says why.
     Invalid(String),
 }
@@ -89,7 +92,7 @@ impl StructuredStatus {
         match self {
             StructuredStatus::Ready => "Ready",
             StructuredStatus::Truncated => "预览已截断",
-            StructuredStatus::OverLimit(_) => "超出结构化上限",
+            StructuredStatus::OverLimit { .. } => "超出结构化上限",
             StructuredStatus::Invalid(_) => "无法解析",
         }
     }
@@ -98,14 +101,22 @@ impl StructuredStatus {
     pub fn detail(&self) -> String {
         match self {
             StructuredStatus::Ready => "Ready".to_string(),
-            StructuredStatus::Truncated => {
-                "预览已截断：只解析了已读取的部分，文件尾部未读取".to_string()
+            StructuredStatus::Truncated => TRUNCATED_DETAIL.to_string(),
+            StructuredStatus::OverLimit { reason, truncated } => {
+                if *truncated {
+                    format!("超出结构化上限：{reason}；{TRUNCATED_DETAIL}")
+                } else {
+                    format!("超出结构化上限：{reason}")
+                }
             }
-            StructuredStatus::OverLimit(reason) => format!("超出结构化上限：{reason}"),
             StructuredStatus::Invalid(reason) => format!("无法解析：{reason}"),
         }
     }
 }
+
+/// The truncation sentence, kept in one place so an over-limit status can
+/// carry exactly the same words a truncated one does.
+const TRUNCATED_DETAIL: &str = "预览已截断：只解析了已读取的部分，文件尾部未读取";
 
 /// How the first row is treated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +141,13 @@ fn looks_numeric(cell: &str) -> bool {
         .replace('_', "");
     let body = body.strip_suffix('%').unwrap_or(&body);
     body.parse::<f64>().is_ok()
+}
+
+/// Case folding for search. `str::to_lowercase` covers the whole Unicode
+/// range, so an accented or non-Latin query matches whatever case the cell
+/// used; ASCII-only folding would silently miss those rows.
+fn fold_case(text: &str) -> String {
+    text.to_lowercase()
 }
 
 /// One parsed CSV table.
@@ -305,25 +323,24 @@ impl CsvTable {
 
     /// Case-insensitive substring search over body rows. Returns the body row
     /// indices that match, in display order; an empty query matches nothing.
+    /// Folding is Unicode-aware, so a query matches accented and non-Latin
+    /// text whatever case it was typed in.
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = fold_case(query.trim());
         if needle.is_empty() {
             return Vec::new();
         }
         self.body_rows()
             .iter()
             .enumerate()
-            .filter(|(_, row)| {
-                row.iter()
-                    .any(|cell| cell.to_ascii_lowercase().contains(&needle))
-            })
+            .filter(|(_, row)| row.iter().any(|cell| fold_case(cell).contains(&needle)))
             .map(|(index, _)| index)
             .collect()
     }
 
     /// Columns of one body row that match `query`.
     pub fn matching_columns(&self, row: usize, query: &str) -> Vec<usize> {
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = fold_case(query.trim());
         if needle.is_empty() {
             return Vec::new();
         }
@@ -332,7 +349,7 @@ impl CsvTable {
             .map(|row| {
                 row.iter()
                     .enumerate()
-                    .filter(|(_, cell)| cell.to_ascii_lowercase().contains(&needle))
+                    .filter(|(_, cell)| fold_case(cell).contains(&needle))
                     .map(|(column, _)| column)
                     .collect()
             })
@@ -341,7 +358,10 @@ impl CsvTable {
 
     pub fn status(&self) -> StructuredStatus {
         if let Some(reason) = &self.over_limit {
-            return StructuredStatus::OverLimit(reason.clone());
+            return StructuredStatus::OverLimit {
+                reason: reason.clone(),
+                truncated: self.truncated_input,
+            };
         }
         if self.truncated_input {
             return StructuredStatus::Truncated;
@@ -548,6 +568,211 @@ impl Folds {
     }
 }
 
+/// The order the source text puts a container's members in.
+///
+/// `serde_json::Map` is a `BTreeMap` unless the `preserve_order` feature is
+/// on, and that feature would add a dependency to the lock file this change
+/// is not allowed to touch. So the document order is recovered from the text
+/// itself: the same bytes the snapshot already holds, scanned once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Order {
+    /// Member keys, in document order, deduplicated.
+    Object(Vec<(String, Order)>),
+    /// Members, in document order.
+    Array(Vec<Order>),
+    /// A scalar carries no order of its own.
+    Scalar,
+}
+
+impl Order {
+    fn object(&self) -> Option<&[(String, Order)]> {
+        match self {
+            Order::Object(keys) => Some(keys),
+            _ => None,
+        }
+    }
+
+    fn array(&self) -> Option<&[Order]> {
+        match self {
+            Order::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+/// Scan `text` for the order its containers put their members in. `None`
+/// when the text does not scan as JSON — the caller then keeps whatever
+/// order the parsed value gives, which is better than losing the tree.
+fn document_order(text: &str) -> Option<Order> {
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let order = scanner.value()?;
+    scanner.skip_ws();
+    (scanner.pos == scanner.bytes.len()).then_some(order)
+}
+
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Scanner<'_> {
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn value(&mut self) -> Option<Order> {
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => {
+                self.string()?;
+                Some(Order::Scalar)
+            }
+            _ => {
+                // A number or literal: everything up to the next delimiter.
+                let start = self.pos;
+                while let Some(byte) = self.peek() {
+                    if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                (self.pos > start).then_some(Order::Scalar)
+            }
+        }
+    }
+
+    fn object(&mut self) -> Option<Order> {
+        self.pos += 1;
+        let mut keys: Vec<(String, Order)> = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek()? {
+                b'}' => {
+                    self.pos += 1;
+                    return Some(Order::Object(keys));
+                }
+                b',' => self.pos += 1,
+                b'"' => {
+                    let key = self.string()?;
+                    self.skip_ws();
+                    if self.peek()? != b':' {
+                        return None;
+                    }
+                    self.pos += 1;
+                    let child = self.value()?;
+                    if !keys.iter().any(|(seen, _)| *seen == key) {
+                        keys.push((key, child));
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn array(&mut self) -> Option<Order> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek()? {
+                b']' => {
+                    self.pos += 1;
+                    return Some(Order::Array(items));
+                }
+                b',' => self.pos += 1,
+                _ => items.push(self.value()?),
+            }
+        }
+    }
+
+    /// The decoded value of the JSON string starting at the cursor.
+    fn string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let byte = self.peek()?;
+            self.pos += 1;
+            match byte {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let escape = self.peek()?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.hex4()?;
+                            let ch = if (0xD800..0xDC00).contains(&first) {
+                                // A surrogate pair: the low half follows.
+                                if self.peek()? != b'\\' || self.bytes.get(self.pos + 1) != Some(&b'u')
+                                {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let second = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&second) {
+                                    return None;
+                                }
+                                char::from_u32(
+                                    0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00),
+                                )?
+                            } else {
+                                char::from_u32(first)?
+                            };
+                            out.push(ch);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // Copy the whole UTF-8 sequence this byte starts.
+                    let start = self.pos - 1;
+                    let width = utf8_width(byte);
+                    let end = (start + width).min(self.bytes.len());
+                    out.push_str(std::str::from_utf8(&self.bytes[start..end]).ok()?);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let end = self.pos + 4;
+        let digits = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    }
+}
+
+fn utf8_width(byte: u8) -> usize {
+    match byte {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
+}
+
 /// A parsed JSON document as a foldable tree. The original text is kept so
 /// the panel can switch between the tree and 原文 without a second read.
 #[derive(Clone, Debug)]
@@ -567,7 +792,19 @@ impl JsonTree {
         let value: serde_json::Value = match serde_json::from_str(text) {
             Ok(value) => value,
             Err(error) => {
-                tree.status = if truncated {
+                // The parser refuses a document nested deeper than it can
+                // recurse: that is an over-limit document, not an invalid
+                // one, and the tree keeps the reason instead of a parse
+                // error that blames the file.
+                tree.status = if error.to_string().contains("recursion limit") {
+                    StructuredStatus::OverLimit {
+                        reason: format!(
+                            "层级超过 {}，更深的节点未展开（{}）",
+                            limits.max_depth, error
+                        ),
+                        truncated,
+                    }
+                } else if truncated {
                     StructuredStatus::Truncated
                 } else {
                     StructuredStatus::Invalid(format!("不是合法的 JSON（{error}）"))
@@ -575,10 +812,19 @@ impl JsonTree {
                 return tree;
             }
         };
+        let order = document_order(text);
         let mut over_limit: Option<String> = None;
-        tree.build_node(&value, "$".to_string(), None, 0, limits, &mut over_limit);
+        tree.build_node(
+            &value,
+            order.as_ref(),
+            "$".to_string(),
+            None,
+            0,
+            limits,
+            &mut over_limit,
+        );
         tree.status = match over_limit {
-            Some(reason) => StructuredStatus::OverLimit(reason),
+            Some(reason) => StructuredStatus::OverLimit { reason, truncated },
             None if truncated => StructuredStatus::Truncated,
             None => StructuredStatus::Ready,
         };
@@ -588,6 +834,7 @@ impl JsonTree {
     fn build_node(
         &mut self,
         value: &serde_json::Value,
+        order: Option<&Order>,
         path: String,
         key: Option<String>,
         depth: usize,
@@ -625,19 +872,43 @@ impl JsonTree {
             parent: None,
             children: Vec::new(),
         });
-        let children: Vec<(String, &serde_json::Value)> = match value {
-            serde_json::Value::Object(map) => map
-                .iter()
-                .map(|(key, value)| (format!(".{key}"), value))
-                .collect(),
+        let children: Vec<(String, &serde_json::Value, Option<&Order>)> = match value {
+            serde_json::Value::Object(map) => {
+                // Document order comes from the text; a key the scan did not
+                // see (it cannot happen for text that parses, but a lost
+                // node would be worse than a wrong order) is appended.
+                let mut out = Vec::new();
+                if let Some(keys) = order.and_then(Order::object) {
+                    for (key, child_order) in keys {
+                        if let Some(child) = map.get(key) {
+                            out.push((format!(".{key}"), child, Some(child_order)));
+                        }
+                    }
+                }
+                for (key, child) in map.iter() {
+                    let seen = order
+                        .and_then(Order::object)
+                        .is_some_and(|keys| keys.iter().any(|(seen, _)| seen == key));
+                    if !seen {
+                        out.push((format!(".{key}"), child, None));
+                    }
+                }
+                out
+            }
             serde_json::Value::Array(items) => items
                 .iter()
                 .enumerate()
-                .map(|(position, value)| (format!("[{position}]"), value))
+                .map(|(position, value)| {
+                    (
+                        format!("[{position}]"),
+                        value,
+                        order.and_then(Order::array).and_then(|orders| orders.get(position)),
+                    )
+                })
                 .collect(),
             _ => Vec::new(),
         };
-        for (suffix, child) in children {
+        for (suffix, child, child_order) in children {
             let child_path = format!("{path}{suffix}");
             let child_key = suffix
                 .strip_prefix('.')
@@ -648,9 +919,15 @@ impl JsonTree {
                         .and_then(|rest| rest.strip_suffix(']'))
                         .map(|index| index.to_string())
                 });
-            if let Some(child_index) =
-                self.build_node(child, child_path, child_key, depth + 1, limits, over_limit)
-            {
+            if let Some(child_index) = self.build_node(
+                child,
+                child_order,
+                child_path,
+                child_key,
+                depth + 1,
+                limits,
+                over_limit,
+            ) {
                 self.nodes[child_index].parent = Some(index);
                 self.nodes[index].children.push(child_index);
             }
@@ -794,6 +1071,16 @@ mod tests {
     }
 
     #[test]
+    fn search_folds_case_beyond_ascii() {
+        let table = csv("name,city\nRené,Zürich\nΑλφα,Αθήνα\n");
+        assert_eq!(table.search("RENÉ"), vec![0]);
+        assert_eq!(table.search("zürich"), vec![0]);
+        assert_eq!(table.search("αθήνα"), vec![1]);
+        assert_eq!(table.matching_columns(0, "RENÉ"), vec![0]);
+        assert_eq!(table.matching_columns(1, "ΑΛΦΑ"), vec![0]);
+    }
+
+    #[test]
     fn windows_render_on_demand_and_never_panic_out_of_range() {
         let table = csv("n\n1\n2\n3\n4\n");
         assert_eq!(table.window(0, 2).len(), 2);
@@ -817,13 +1104,37 @@ mod tests {
             ..Limits::default()
         };
         let table = CsvTable::parse("a,b\nlongvalue,2\n3,4\n5,6\n", false, &limits);
-        assert!(matches!(table.status(), StructuredStatus::OverLimit(_)));
+        assert!(matches!(table.status(), StructuredStatus::OverLimit { .. }));
         assert_eq!(table.columns(), 1, "extra columns are cut, not dropped");
         // The row cap counts parsed rows, header included: two rows parsed,
         // one of them the header.
         assert_eq!(table.row_count(), 1, "extra rows are cut, not dropped");
         assert!(table.cut_cells() > 0);
         assert!(table.status().detail().contains("上限"));
+    }
+
+    #[test]
+    fn an_over_limit_preview_still_says_the_snapshot_was_truncated() {
+        let limits = Limits {
+            max_rows: 2,
+            ..Limits::default()
+        };
+        let table = CsvTable::parse("a,b\n1,2\n3,4\n5,6\n", true, &limits);
+        let status = table.status();
+        assert!(
+            matches!(
+                status,
+                StructuredStatus::OverLimit {
+                    truncated: true,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        // Both facts stay on screen: the limit that stopped the parse and
+        // the tail that was never read.
+        assert!(status.detail().contains("上限"));
+        assert!(status.detail().contains("截断"));
     }
 
     #[test]
@@ -908,7 +1219,7 @@ mod tests {
             ..Limits::default()
         };
         let tree = JsonTree::parse(&deep, false, &limits);
-        assert!(matches!(tree.status(), StructuredStatus::OverLimit(_)));
+        assert!(matches!(tree.status(), StructuredStatus::OverLimit { .. }));
         assert!(tree.node_count() > 0, "what was parsed is still shown");
 
         let node_limits = Limits {
@@ -916,7 +1227,53 @@ mod tests {
             ..Limits::default()
         };
         let wide = JsonTree::parse(r#"{"a":1,"b":2,"c":3}"#, false, &node_limits);
-        assert!(matches!(wide.status(), StructuredStatus::OverLimit(_)));
+        assert!(matches!(wide.status(), StructuredStatus::OverLimit { .. }));
+    }
+
+    #[test]
+    fn json_object_keys_keep_the_order_the_document_wrote_them_in() {
+        // `serde_json::Map` sorts its keys unless the `preserve_order`
+        // feature is on, and that feature would change the lock file this
+        // change may not touch — so the order comes from the text itself and
+        // must hold whichever way the workspace resolved the feature.
+        let tree = JsonTree::parse(
+            r#"{"z":1,"a":2,"m":{"y":3,"b":4}}"#,
+            false,
+            &Limits::default(),
+        );
+        assert_eq!(tree.status(), &StructuredStatus::Ready);
+        let paths: Vec<String> = tree
+            .rows(&Folds::default())
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        let top: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.matches('.').count() == 1)
+            .collect();
+        assert_eq!(top, vec!["$.z", "$.a", "$.m"]);
+        let nested: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.starts_with("$.m."))
+            .collect();
+        assert_eq!(nested, vec!["$.m.y", "$.m.b"]);
+    }
+
+    #[test]
+    fn nesting_past_the_parser_recursion_limit_is_over_limit_not_invalid() {
+        // The parser refuses to recurse 128 levels deep. That is a document
+        // past a limit, not a file that is not JSON — the reason says so
+        // instead of blaming the bytes.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let tree = JsonTree::parse(&deep, false, &Limits::default());
+        match tree.status() {
+            StructuredStatus::OverLimit { reason, .. } => {
+                assert!(reason.contains("层级"), "{reason}");
+            }
+            other => panic!("expected an over-limit status, got {other:?}"),
+        }
     }
 
     #[test]
