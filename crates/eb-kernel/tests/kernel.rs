@@ -2003,3 +2003,155 @@ fn spawn_failure_after_shutdown_convergence_settles_instead_of_staying_in_review
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
 }
+
+// ---------- adopting a worker must not revoke a run-level cancel ----------
+
+/// Worker that ignores `cancel()` — but records every call — and keeps its
+/// sink open for `hold`.
+struct CountingCancelFactory {
+    hold: Duration,
+    cancels: Arc<AtomicUsize>,
+}
+
+struct CountingCancelHandle {
+    cancels: Arc<AtomicUsize>,
+}
+
+impl WorkerHandle for CountingCancelHandle {
+    fn cancel(&self) {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+    }
+    fn poll_exit(&self) -> WorkerLiveness {
+        WorkerLiveness::Running
+    }
+}
+
+impl AgentFactory for CountingCancelFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        let hold = self.hold;
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(sink);
+        });
+        Ok(Box::new(CountingCancelHandle { cancels: self.cancels.clone() }))
+    }
+}
+
+/// Probe P5: adopting a verifiably running worker is NOT revoking the cancel a
+/// `Cancelling` run already requested.
+#[test]
+fn still_running_in_a_cancelling_run_reissues_the_cancel_instead_of_dropping_it() {
+    let dir = tmpdir("p5");
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let k = Kernel::open(
+        &dir,
+        vec![Arc::new(CountingCancelFactory {
+            hold: Duration::from_secs(60),
+            cancels: cancels.clone(),
+        })],
+        KernelConfig {
+            cancel_grace: Duration::from_millis(80),
+            ..KernelConfig::default()
+        },
+    )
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-p5");
+    let (run, task) = run_task(&k, &ctl, &work, "p5");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-p5")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    k.cancel_run(&ctl, &run).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::NeedsReview,
+        Duration::from_secs(3)
+    ));
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelling);
+    let cancels_before = cancels.load(Ordering::SeqCst);
+    assert!(cancels_before >= 1, "the run cancel never reached the worker");
+
+    k.resolve_review(&ctl, &d, ReviewVerdict::StillRunning).unwrap();
+
+    // `run=Cancelling + dispatch=Running + no cancel in flight` is the bug.
+    assert_ne!(
+        k.get_dispatch(&d).unwrap().status,
+        DispatchStatus::Running,
+        "adoption dropped the run-level cancel"
+    );
+    assert!(
+        cancels.load(Ordering::SeqCst) > cancels_before,
+        "the adopted worker was never told to stop again"
+    );
+    let events = k.events_since(EventCursor(0));
+    let verdict_seq = events
+        .iter()
+        .find(|e| matches!(e.event, KernelEvent::ReviewResolved { .. }))
+        .map(|e| e.seq)
+        .expect("verdict event");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.seq > verdict_seq && matches!(&e.event, KernelEvent::CancelRequested { .. })),
+        "no cancel recorded after the verdict"
+    );
+
+    // The re-issued cancel converges through the normal grace rules instead of
+    // leaving the run stuck in `Cancelling` with a live attempt.
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::NeedsReview,
+        Duration::from_secs(3)
+    ));
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelling);
+    assert_eq!(k.pending_reviews().len(), 1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// Comment R1: a `cancel_run` landing while `resolve_review(ConfirmedExited)`
+/// is in flight must never park a `Ready` task in a run that can no longer
+/// dispatch — the target is decided from the run status under the same lock
+/// that applies the verdict.
+#[test]
+fn confirmed_exited_never_parks_a_ready_task_in_a_concurrently_cancelled_run() {
+    for round in 0..150 {
+        let dir = tmpdir("r1");
+        let (run, task, dispatch) =
+            seed_crashed(&dir, DispatchStatus::NeedsReview, WorkerStatus::ExitUnconfirmed);
+        let k = open(&dir, factory());
+        let ctl = k.control_session();
+        k.resume_control(&ctl, &run).unwrap();
+
+        std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                let _ = k.cancel_run(&ctl, &run);
+            });
+            let resolver = s.spawn(|| {
+                let _ = k.resolve_review(&ctl, &dispatch, ReviewVerdict::ConfirmedExited);
+            });
+            canceller.join().unwrap();
+            resolver.join().unwrap();
+        });
+
+        let run_status = k.run(&run).unwrap().status;
+        let task_status = k.task(&task).unwrap().status;
+        if run_status != RunStatus::Active {
+            assert_ne!(
+                task_status,
+                TaskStatus::Ready,
+                "round {round}: run {run_status:?} left an unadvanceable Ready task"
+            );
+        }
+        drop(k);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

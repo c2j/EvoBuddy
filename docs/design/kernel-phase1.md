@@ -262,6 +262,17 @@ pub enum ReviewVerdict {
 （通常 `ExitUnconfirmed`），没有新的退出证明时下次 reconcile 会再次进入
 `NeedsReview`。真正的续接监督依赖 #42/#44 落地后的句柄与 `poll_managed`。
 
+**采纳不等于撤销 Run 级取消**：若 Run 已非 `Active`（`Cancelling` 或终态），
+`resolve_review(StillRunning)` 采纳后立即对这条 Dispatch 重新登记取消
+（`Running → CancelRequested`，走 `transition()`）、再次 `handle.cancel()`、重起宽限
+线程并失效其审批；宽限到期按既有规则回到 `NeedsReview`。否则会出现
+「Run `Cancelling` + Dispatch `Running` + 无任何取消在途」——worker 从未被要求停止，
+Run 永久卡在 `Cancelling`（P0.1：取消已请求后内核保留清理与核查责任）。
+
+裁决落点一律在**与写入同一把 store 锁内**重新读取 Run 状态决定
+（`ConfirmedExited` 的 Task 落 `Ready` 还是 `Cancelled`、`StillRunning` 是否补发取消），
+避免与并发 `cancel_run` 之间的 TOCTOU——锁外读到的 `Active` 可能已经过期。
+
 ### 4.4 Worker
 
 ```
@@ -569,6 +580,10 @@ src/
   `Cancelling` Run 中 `resolve_review(ConfirmedExited)` 让 Task 落终态、Run 收敛到
   `Cancelled`（不留不可推进的 `Ready`）；`shutdown()` 收敛后 `spawn()` 返回 `Err`
   直接结算为 `Failed`（Worker `Exited`、不留 `NeedsReview` 占额度）
+- 采纳不吞掉 Run 级取消：`Cancelling` Run 中 `resolve_review(StillRunning)` 之后
+  重新登记取消（`CancelRequested` + 再次 `handle.cancel()` + 新宽限），不出现
+  「`Cancelling` + `Running` + 无取消在途」；`ConfirmedExited` 与并发 `cancel_run`
+  竞争时也绝不留下 `Ready` Task（裁决落点在写入锁内重新读 Run 状态）
 
 ## 12. 接口签名速查（骨架实现）
 

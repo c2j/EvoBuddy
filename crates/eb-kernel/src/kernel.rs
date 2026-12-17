@@ -1051,14 +1051,11 @@ impl Kernel {
             }
             (d.task.clone(), d.worker.clone())
         };
-        let run_state = {
+        let run = {
             let store = self.inner.store.lock().unwrap();
-            store
-                .task(&task_id)
-                .and_then(|t| store.run(&t.run))
-                .map(|r| (r.id.clone(), r.status))
+            store.task(&task_id).and_then(|t| store.run(&t.run)).map(|r| r.id.clone())
         };
-        let Some((run, run_status)) = run_state else {
+        let Some(run) = run else {
             return Err(KernelError::NotFound(format!("run for task {task_id}")));
         };
         self.require_run_owner(session, &run)?;
@@ -1074,13 +1071,15 @@ impl Kernel {
                 let outcome = DispatchOutcome::Failed {
                     reason: "review: confirmed exited".into(),
                 };
-                let task_target = if run_status == RunStatus::Active {
-                    TaskStatus::Ready
-                } else {
-                    TaskStatus::Cancelled
-                };
                 let (worker_move, task_move) = {
                     let mut store = self.inner.store.lock().unwrap();
+                    // The run status is re-read under THIS lock: a `cancel_run`
+                    // that lands after the owner check must not leave a `Ready`
+                    // task in a run that can no longer dispatch.
+                    let task_target = match store.run(&run).map(|r| r.status) {
+                        Some(RunStatus::Active) => TaskStatus::Ready,
+                        _ => TaskStatus::Cancelled,
+                    };
                     if let Some(d) = store.dispatch_mut(dispatch) {
                         d.status = DispatchStatus::NeedsReview.transition(DispatchStatus::Failed)?;
                         d.outcome = Some(outcome.clone());
@@ -1131,22 +1130,68 @@ impl Kernel {
                 // is left as it was found (ExitUnconfirmed) rather than
                 // promoted to Running on no evidence — the next reconcile or
                 // exit probe re-reviews it.
-                let mut store = self.inner.store.lock().unwrap();
-                if let Some(d) = store.dispatch_mut(dispatch) {
-                    d.status = DispatchStatus::NeedsReview.transition(DispatchStatus::Running)?;
-                }
-                if let Some(w) = store.worker_mut(&worker_id) {
-                    w.status = w.status.transition(WorkerStatus::Running).unwrap_or(w.status);
-                }
-                if let Some(t) = store.task_mut(&task_id) {
-                    t.status = t.status.transition(TaskStatus::InProgress)?;
-                }
-                store.persist()?;
-                drop(store);
+                //
+                // Adopting is NOT revoking a run-level cancel: in a `Cancelling`
+                // or terminal run the cancel is re-issued against the adopted
+                // attempt, so a worker that is verifiably still running cannot
+                // slip out of the cancel flow (P0.1: the kernel keeps its
+                // cleanup responsibility after a cancel was requested).
+                let (dispatch_move, worker_move, task_move, run_status) = {
+                    let mut store = self.inner.store.lock().unwrap();
+                    let Some(run_status) = store.run(&run).map(|r| r.status) else {
+                        return Err(KernelError::NotFound(format!("run {run}")));
+                    };
+                    let mut dispatch_move = None;
+                    if let Some(d) = store.dispatch_mut(dispatch) {
+                        let from = d.status;
+                        let to = from.transition(DispatchStatus::Running)?;
+                        d.status = to;
+                        if to != from {
+                            dispatch_move = Some((from, to));
+                        }
+                    }
+                    let mut worker_move = None;
+                    if let Some(w) = store.worker_mut(&worker_id) {
+                        let from = w.status;
+                        if let Ok(to) = from.transition(WorkerStatus::Running) {
+                            w.status = to;
+                            if to != from {
+                                worker_move = Some((from, to));
+                            }
+                        }
+                    }
+                    let mut task_move = None;
+                    if let Some(t) = store.task_mut(&task_id) {
+                        let from = t.status;
+                        let to = from.transition(TaskStatus::InProgress)?;
+                        t.status = to;
+                        if to != from {
+                            task_move = Some((from, to));
+                        }
+                    }
+                    store.persist()?;
+                    (dispatch_move, worker_move, task_move, run_status)
+                };
                 self.emit(KernelEvent::ReviewResolved {
                     dispatch: dispatch.clone(),
                     verdict: ReviewVerdict::StillRunning,
                 })?;
+                if let Some((from, to)) = dispatch_move {
+                    self.emit_dispatch_transition(dispatch, from, to).ok();
+                }
+                if let Some((from, to)) = worker_move {
+                    self.emit_worker_transition(&worker_id, from, to).ok();
+                }
+                if let Some((from, to)) = task_move {
+                    self.emit_task_transition(&task_id, from, to).ok();
+                }
+                if run_status != RunStatus::Active {
+                    // Re-record the cancel (Running → CancelRequested), signal
+                    // the handle again and restart the grace window. A late
+                    // result may already have settled the attempt, in which
+                    // case there is nothing left to cancel.
+                    let _ = self.request_cancel_dispatch(dispatch);
+                }
             }
             ReviewVerdict::Abandon { ref reason } => {
                 let outcome = DispatchOutcome::Failed { reason: reason.clone() };
