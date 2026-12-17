@@ -69,6 +69,17 @@ pub enum KernelEvent {
         decision: String,
     },
     ApprovalInvalidated { approval: ApprovalId, reason: String },
+    /// A legacy `AllowPlan` approval was migrated into a re-confirmation
+    /// question. It authorizes nothing until the user answers it (P0.3).
+    LegacyGrantMigrated {
+        grant: LegacyGrantId,
+        plan_id: String,
+        scope_summary: String,
+    },
+    LegacyGrantConfirmed { grant: LegacyGrantId, scope_summary: String },
+    LegacyGrantRejected { grant: LegacyGrantId, reason: String },
+    /// The one-shot re-confirmation was spent by exactly one attempt.
+    LegacyGrantConsumed { grant: LegacyGrantId, dispatch: DispatchId },
     CancelRequested { target: String },
     SessionClosed { session: SessionId, kind: String },
     /// Manual review of an unknown-execution dispatch.

@@ -68,6 +68,11 @@ pub struct TaskSpec {
     /// a task requires a factory that declares `permission_approval`.
     #[serde(default)]
     pub requires_approval: bool,
+    /// A migrated legacy `AllowPlan` approval this task is authorized by.
+    /// Dispatch is refused until that grant is re-confirmed, and the
+    /// confirmation is spent by exactly one attempt (P0.3).
+    #[serde(default)]
+    pub legacy_grant: Option<LegacyGrantId>,
     #[serde(default)]
     pub meta: serde_json::Value,
 }
@@ -92,6 +97,7 @@ pub enum IdemTarget {
     Task(TaskId),
     Dispatch(DispatchId),
     Approval(ApprovalId),
+    LegacyGrant(LegacyGrantId),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,6 +161,33 @@ pub struct ApprovalRecord {
     pub requester_session: Option<SessionId>,
 }
 
+/// A migrated legacy `AllowPlan` approval (P0.3). It is a question, not a
+/// grant: `ScopeUnconfirmed` until the user re-confirms a scope no wider than
+/// `baseline_scope`, and spent by exactly one dispatch afterwards.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LegacyGrantRecord {
+    pub id: LegacyGrantId,
+    /// Identity of the legacy plan item this was migrated from.
+    pub plan_id: String,
+    pub workspace: PathBuf,
+    /// When the legacy approval happened. Audit only — it never authorizes.
+    pub legacy_approved_at_ms: u64,
+    /// The widest scope a re-confirmation may produce.
+    pub baseline_scope: crate::approvals::ApprovalScope,
+    pub status: crate::approvals::LegacyGrantStatus,
+    /// What the user actually re-confirmed; `None` until confirmed.
+    #[serde(default)]
+    pub confirmed_scope: Option<crate::approvals::ApprovalScope>,
+    /// Increments on every revoke, so a late confirmation is stale.
+    pub grant_version: u64,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub confirmed_at_ms: Option<u64>,
+    /// The one attempt this confirmation authorized.
+    #[serde(default)]
+    pub consumed_by: Option<DispatchId>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     pub schema_version: u32,
@@ -168,6 +201,8 @@ pub struct State {
     pub workers: Vec<WorkerRecord>,
     #[serde(default)]
     pub approvals: Vec<ApprovalRecord>,
+    #[serde(default)]
+    pub legacy_grants: Vec<LegacyGrantRecord>,
     /// idempotency key -> entity, so retried requests replay instead of
     /// duplicating side effects.
     #[serde(default)]
@@ -346,6 +381,12 @@ impl Store {
     }
     pub fn approval_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalRecord> {
         self.state.approvals.iter_mut().find(|a| &a.id == id)
+    }
+    pub fn legacy_grant(&self, id: &LegacyGrantId) -> Option<&LegacyGrantRecord> {
+        self.state.legacy_grants.iter().find(|g| &g.id == id)
+    }
+    pub fn legacy_grant_mut(&mut self, id: &LegacyGrantId) -> Option<&mut LegacyGrantRecord> {
+        self.state.legacy_grants.iter_mut().find(|g| &g.id == id)
     }
 
     pub fn tasks_of_run(&self, run: &RunId) -> Vec<TaskRecord> {
