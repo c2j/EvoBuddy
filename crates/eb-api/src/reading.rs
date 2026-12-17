@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::files::{self, Access, FileAction, FileTouch, ObjectId, ObjectState};
+use crate::files::{self, Access, FileAction, FileTouch, GrantedBaseline, ObjectId, ObjectState};
 use crate::media::{self, ImageMeta};
 use crate::model::{App, Route};
 
@@ -386,15 +386,21 @@ fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus
     }
 }
 
-/// The content version an explicit read of `path` would produce right
-/// now, or `None` when nothing displayable comes of it. A grant binds
-/// its weak-identity baseline to this, so a swap between the grant and
-/// the first read cannot quietly become the baseline.
-pub(crate) fn current_content_version(path: &Path) -> Option<u64> {
-    let raw = FsBackend.read_capped(path, USER_READ_CAP).ok()?;
-    payload_of(raw, ReadIntent::Explicit)
-        .0
-        .map(|snapshot| snapshot.version)
+/// The baseline a grant on `path` acknowledges right now: the content
+/// version an explicit read would produce, or
+/// [`GrantedBaseline::Undisplayable`] when the read fails or yields
+/// nothing displayable. Binding at grant time is what keeps a swap
+/// between the grant and the first read from quietly becoming the
+/// baseline — and the undisplayable tag keeps a swap *out of*
+/// undisplayable content from doing the same.
+pub(crate) fn baseline_at(path: &Path) -> GrantedBaseline {
+    match FsBackend.read_capped(path, USER_READ_CAP) {
+        Ok(raw) => match payload_of(raw, ReadIntent::Explicit).0 {
+            Some(snapshot) => GrantedBaseline::Version(snapshot.version),
+            None => GrantedBaseline::Undisplayable,
+        },
+        Err(_) => GrantedBaseline::Undisplayable,
+    }
 }
 
 /// PNG/JPEG path. The encoded bytes are already capped by the request; a
@@ -1084,8 +1090,13 @@ impl App {
         // this task's single reading slot: viewing another file, a
         // refresh or an evicted snapshot must not hand a swapped file
         // back its old grant.
-        let baseline_version = self.tasks[task_index].files.granted_version_for(&canon);
-        let weak_swap_check = weak_granted && baseline_version.is_some();
+        let baseline = self.tasks[task_index].files.granted_baseline_for(&canon);
+        // A baseline naming displayable bytes is betrayed by any read that
+        // does not reproduce them — content that cannot be read or shown
+        // included. An undisplayable baseline can only be betrayed by
+        // content that becomes displayable, which the compare below
+        // refuses; an unreadable read of it still shows nothing.
+        let swap_on_unreadable = weak_granted && matches!(baseline, GrantedBaseline::Version(_));
         if access == Access::Granted {
             let granted = entry_pos.and_then(|index| {
                 self.tasks[task_index].files.entries()[index].granted_object()
@@ -1148,7 +1159,7 @@ impl App {
                 // bytes we cannot vouch for are not the bytes that were
                 // authorized, so the grant goes (a `Missing` path keeps
                 // its current behaviour: nothing was read to compare).
-                if weak_swap_check && !matches!(failure, ReadFailure::Missing) {
+                if swap_on_unreadable && !matches!(failure, ReadFailure::Missing) {
                     return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
                 }
                 let (status, detail) = match failure {
@@ -1174,8 +1185,10 @@ impl App {
             // Weak identity: content that exists but is not displayable
             // (non-UTF-8 text, corrupt or oversized image) never reaches
             // the version compare below — it is still content that is not
-            // what was authorized, so the grant goes with it.
-            if weak_swap_check {
+            // what was authorized, so the grant goes with it. A grant that
+            // acknowledged undisplayable content is the exception: it
+            // shows nothing now either, so there is nothing to refuse.
+            if swap_on_unreadable {
                 return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
             }
             // Read succeeded but nothing displayable came of it (non-UTF-8
@@ -1198,15 +1211,22 @@ impl App {
         // fresh content version is compared against the entry's granted
         // baseline. Identical bytes pass — a same-content swap carries
         // no new information; anything else may be a replacement, so the
-        // grant is revoked and re-authorization required. The accepted
-        // conservative trade: a legitimate rewrite costs one extra grant
-        // on weak-identity platforms. A re-grant rebinds the baseline to
-        // what the user acknowledged, so re-authorizing does not
-        // dead-loop. Residual: byte-identical swaps are undetectable (and
-        // harmless), and a grant whose binding read failed has no
-        // baseline until its first successful read; the stronger held-fd
-        // + nlink check is future work — see files.rs.
-        if weak_swap_check && baseline_version.is_some_and(|base| base != snapshot.version) {
+        // grant is revoked and re-authorization required. A baseline that
+        // acknowledged undisplayable content has no version to match, so
+        // any displayable read is refused outright: it cannot be the file
+        // the user authorized. The accepted conservative trade: a
+        // legitimate rewrite costs one extra grant on weak-identity
+        // platforms. A re-grant rebinds the baseline to what the user
+        // acknowledged, so re-authorizing does not dead-loop. Residual:
+        // byte-identical swaps are undetectable (and harmless), and the
+        // grant's probe and binding read are two syscalls apart; the
+        // stronger held-fd + nlink check is future work — see files.rs.
+        let swapped = match baseline {
+            GrantedBaseline::Unbound => false,
+            GrantedBaseline::Undisplayable => true,
+            GrantedBaseline::Version(base) => base != snapshot.version,
+        };
+        if weak_granted && swapped {
             return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
         }
 
@@ -1257,14 +1277,14 @@ impl App {
         reading.status = status;
         reading.snapshot = Some(snapshot);
         reading.object_replaced = object_replaced;
-        // A granted file whose grant never bound a baseline (the binding
-        // read failed) gets one here, from the first read that works.
+        // A granted file whose grant never bound a baseline gets one
+        // here, from the first read that works — the registry only
+        // records while unbound, so this can never re-anchor a baseline.
         if access == Access::Granted {
-            let version = reading.snapshot.as_ref().map(|snapshot| snapshot.version);
-            if let Some(version) = version {
+            if let Some(version) = reading.snapshot.as_ref().map(|snapshot| snapshot.version) {
                 self.tasks[task_index]
                     .files
-                    .record_granted_version_for(&canon, version);
+                    .record_granted_baseline_for(&canon, GrantedBaseline::Version(version));
             }
         }
         self.store_reading(task_index, reading);

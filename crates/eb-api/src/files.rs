@@ -22,10 +22,11 @@
 //!   the id, a delete + recreate changes it even when the inode is
 //!   recycled. Where btime is unavailable the id is weak: the registry
 //!   reports `Present`, and every read path (explicit open as well as
-//!   reload) enforces granted files by comparing the freshly read content
-//!   version against the entry's `granted_version` baseline — recorded on
-//!   the entry, so navigation, refreshes and snapshot eviction cannot
-//!   drop it, and only a new grant resets it.
+//!   reload) enforces granted files against the entry's `granted_baseline`
+//!   — the content version the grant acknowledged, or an undisplayable
+//!   tag when that content could not be shown at all. Recorded on the
+//!   entry, so navigation, refreshes and snapshot eviction cannot drop it,
+//!   and only a new grant resets it.
 //!
 //! Authorization is per object, not per report: inside the task workspace
 //! the default allows preview; outside, only a user grant bound to the
@@ -113,6 +114,25 @@ pub enum Access {
     External,
 }
 
+/// What a grant was acknowledged against — the weak-identity baseline.
+/// The variants are a domain tag: a displayable content version can never
+/// be confused with "content that could not be displayed", so no read can
+/// re-anchor a baseline to bytes the user never acknowledged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GrantedBaseline {
+    /// The grant has not bound a baseline yet — only the instant between
+    /// `grant()` and its binding read.
+    Unbound,
+    /// The version of content that was displayable when acknowledged; a
+    /// later read must reproduce it.
+    Version(u64),
+    /// The acknowledged content cannot be read or displayed at all
+    /// (non-UTF-8 bytes, a corrupt or oversized image, a failed read).
+    /// Nothing displayable can be that content, so any later displayable
+    /// read is a swap — it must be refused, never re-anchored.
+    Undisplayable,
+}
+
 /// One logical file in a task's artifact list.
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -143,12 +163,11 @@ pub struct FileEntry {
     /// so it never decides identity; the read path byte-compares content
     /// for weak-identity granted files instead.
     stamp: Option<(u64, i64, i64)>,
-    /// Content version the grant was acknowledged against — the weak
-    /// identity baseline, owned by the entry so it survives navigation,
-    /// refreshes and snapshot eviction. `None` until the grant binds one
-    /// (at grant time, or on the first successful read when that read
-    /// could not be taken); only a new `grant()` resets it.
-    granted_version: Option<u64>,
+    /// Content the grant was acknowledged against — the weak identity
+    /// baseline, owned by the entry so it survives navigation, refreshes
+    /// and snapshot eviction. Bound at grant time; only a new `grant()`
+    /// resets it.
+    granted_baseline: GrantedBaseline,
 }
 
 impl FileEntry {
@@ -458,7 +477,7 @@ impl FileRegistry {
                     grant: None,
                     seen_missing: false,
                     stamp: None,
-                    granted_version: None,
+                    granted_baseline: GrantedBaseline::Unbound,
                 });
                 self.entries.len() - 1
             }
@@ -538,7 +557,7 @@ impl FileRegistry {
                 // Any baseline recorded before this grant described bytes
                 // the user has not acknowledged; the caller binds the new
                 // one to what is on disk now.
-                entry.granted_version = None;
+                entry.granted_baseline = GrantedBaseline::Unbound;
                 true
             }
             _ => false,
@@ -581,21 +600,22 @@ impl FileRegistry {
         }
     }
 
-    /// The weak-identity content baseline recorded for canonical `path`.
-    pub(crate) fn granted_version_for(&self, path: &Path) -> Option<u64> {
+    /// The weak-identity baseline recorded for canonical `path`.
+    pub(crate) fn granted_baseline_for(&self, path: &Path) -> GrantedBaseline {
         self.entries
             .iter()
             .find(|entry| entry.path == *path)
-            .and_then(|entry| entry.granted_version)
+            .map(|entry| entry.granted_baseline)
+            .unwrap_or(GrantedBaseline::Unbound)
     }
 
-    /// Bind the baseline for canonical `path` to `version` — only while
-    /// none is recorded, so a later read can never silently re-anchor it
-    /// to whatever it happened to read.
-    pub(crate) fn record_granted_version_for(&mut self, path: &Path, version: u64) {
+    /// Bind the baseline for canonical `path` — only while none is
+    /// recorded, so a later read can never silently re-anchor it to
+    /// whatever it happened to read.
+    pub(crate) fn record_granted_baseline_for(&mut self, path: &Path, baseline: GrantedBaseline) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
-            if entry.granted_version.is_none() {
-                entry.granted_version = Some(version);
+            if entry.granted_baseline == GrantedBaseline::Unbound {
+                entry.granted_baseline = baseline;
             }
         }
     }
@@ -620,22 +640,28 @@ impl FileRegistry {
     /// indistinguishable from an in-place write — the registry cannot
     /// see content, so it reports `Present` and keeps the grant; the
     /// read path enforces weak-identity granted files on EVERY read
-    /// (explicit open and reload) against the entry's `granted_version`
-    /// baseline, and revokes the grant when the freshly read content
-    /// version differs or when the new content cannot be read or
-    /// displayed at all (issue #54, fix rounds 4-6). The baseline lives
-    /// on the entry, not on the task's single reading slot, so ordinary
-    /// navigation, refreshes and snapshot eviction cannot drop it; only
-    /// a new `grant()` resets it.
+    /// (explicit open and reload) against the entry's `granted_baseline`,
+    /// and revokes the grant when the freshly read content version differs
+    /// or when the new content cannot be read or displayed at all (issue
+    /// #54, fix rounds 4-7). The baseline lives on the entry, not on the
+    /// task's single reading slot, so ordinary navigation, refreshes and
+    /// snapshot eviction cannot drop it; only a new `grant()` resets it.
+    ///
+    /// A grant whose acknowledged content was not displayable binds
+    /// [`GrantedBaseline::Undisplayable`] rather than nothing: the
+    /// baseline is a domain tag, so no later displayable snapshot can
+    /// equal it and the first such read is refused as a swap instead of
+    /// whitewashing itself into the baseline (fix round 7).
     ///
     /// Residual limits: a same-tick recreate can still collide on
     /// coarse-clock btime (Linux reports ~1–10 ms ticks); a swap to
     /// byte-identical content is undetectable — harmless, since identical
-    /// bytes carry no new information; and a grant whose binding read
-    /// failed has no baseline until its first successful read, so a swap
-    /// inside that window is read as the baseline (the window between
-    /// `grant()` and that read). The stronger fd+nlink check is future
-    /// work.
+    /// bytes carry no new information; and the grant's probe and its
+    /// binding read are two syscalls, so a swap landing between them
+    /// binds the replacement — a window far narrower than the old
+    /// grant-to-first-read one, closed for good only by reading content
+    /// through the probe's own handle. The stronger fd+nlink check is
+    /// future work.
     fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {
             Probe::Missing => {

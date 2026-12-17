@@ -589,6 +589,124 @@ fn weak_identity_baseline_survives_viewing_another_file() {
     );
 }
 
+/// Review fix (round 7, probe P5): a grant whose acknowledged content was
+/// not displayable left the entry with no baseline at all, so the
+/// weak-identity compare was skipped entirely — a later same-stamp swap to
+/// displayable text then read as `Ready` under the old grant, stayed
+/// `Present`, and whitewashed itself into the new baseline.
+#[test]
+fn weak_identity_undisplayable_grant_refuses_a_later_displayable_swap() {
+    let temp = TempDir::new("weak-p5");
+    let outside = TempDir::new("weak-p5-out");
+    let file = outside.path().join("ext.bin");
+    fs::write(&file, [0xff, 0xfe, 0xfd, 0xfc]).unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+
+    // The granted bytes are not displayable — nothing to show, and nothing
+    // a baseline could be compared against.
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Unreadable);
+    assert!(app.reading(task).unwrap().snapshot.is_none());
+
+    // Same inode, same size, mtime restored — only the bytes give the swap
+    // away, and they are now displayable.
+    rewrite_restoring_mtime(&file, b"BBBB");
+
+    // Row click: refresh, then an explicit open.
+    app.refresh_artifact_files(task);
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Unauthorized,
+        "a swap out of undisplayable content must not read through the old grant"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+    assert!(
+        app.reading(task).unwrap().snapshot.is_none(),
+        "the replacement bytes must not be shown"
+    );
+
+    // And it stays refused — it was not whitewashed into a baseline.
+    assert_eq!(
+        app.view_reading_latest(task, &FsBackend),
+        Some(ReadStatus::Unauthorized)
+    );
+
+    // Re-authorizing the file as it is NOW still works: the undisplayable
+    // tag must not dead-loop a legitimate re-grant.
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready, "re-grant must not dead-loop");
+    assert_eq!(snapshot_text(&app, task), "BBBB");
+}
+
+/// The same hole for a granted image that cannot be shown — an oversized
+/// header decodes past the image limit, so the grant binds the
+/// undisplayable tag and a later displayable swap is refused.
+#[test]
+fn weak_identity_undisplayable_image_grant_refuses_a_later_displayable_swap() {
+    let temp = TempDir::new("weak-p5-img");
+    let outside = TempDir::new("weak-p5-img-out");
+    let file = outside.path().join("ext.png");
+    // PNG signature + IHDR claiming 40000x40000: far past the decoded-image
+    // limit, so nothing displayable comes of the read.
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&40_000u32.to_be_bytes());
+    bytes.extend_from_slice(&40_000u32.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    fs::write(&file, &bytes).unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Unreadable);
+    assert!(app.reading(task).unwrap().snapshot.is_none());
+
+    // Same size, mtime restored — displayable text where the image was.
+    rewrite_restoring_mtime(&file, &vec![b'B'; bytes.len()]);
+
+    app.refresh_artifact_files(task);
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Unauthorized,
+        "a displayable swap under an undisplayable grant must be refused"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+    assert!(
+        app.reading(task).unwrap().snapshot.is_none(),
+        "the replacement bytes must not be shown"
+    );
+    assert_eq!(
+        app.view_reading_latest(task, &FsBackend),
+        Some(ReadStatus::Unauthorized)
+    );
+}
+
 /// Review fix 2 (round 6, probe D): a re-grant acknowledges what is on
 /// disk at that moment, so the baseline is bound there — a further swap
 /// before the next read must not be accepted as "the new baseline".

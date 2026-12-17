@@ -768,13 +768,14 @@ impl App {
         if !task.files.grant(path) {
             return false;
         }
-        // Bind the weak-identity content baseline to what this grant
+        // Bind the weak-identity baseline to what this grant
         // acknowledges, right now — otherwise a swap between the grant
-        // and the first read would be read as the baseline.
+        // and the first read would be read as the baseline. Content the
+        // grant cannot display binds the undisplayable tag, so a later
+        // swap to displayable bytes is refused rather than accepted.
         if let Some(canon) = crate::files::resolve_reported(&root, &path.to_string_lossy()) {
-            if let Some(version) = crate::reading::current_content_version(&canon) {
-                task.files.record_granted_version_for(&canon, version);
-            }
+            let baseline = crate::reading::baseline_at(&canon);
+            task.files.record_granted_baseline_for(&canon, baseline);
         }
         true
     }
