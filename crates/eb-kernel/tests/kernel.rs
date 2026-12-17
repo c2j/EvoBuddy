@@ -5,7 +5,7 @@
 use eb_kernel::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -427,7 +427,13 @@ fn approval_persists_pending_and_answers_with_version() {
         || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
         Duration::from_secs(5)
     ));
-    assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Granted);
+    // The grant is audited, and it dies with the attempt it authorized: a
+    // settled dispatch keeps no authorization that could be reused (P0.3).
+    assert!(k.events_since(EventCursor(0)).iter().any(|e| matches!(
+        &e.event,
+        KernelEvent::ApprovalResolved { decision, .. } if decision == "Allow"
+    )));
+    assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Invalidated);
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
@@ -1224,7 +1230,9 @@ fn revoked_grant_is_invalidated_and_cannot_be_answered() {
             path_prefix: None,
             description: String::new(),
         }),
-        FakeStep::Emit(vec![WorkerEvent::Exited { code: Some(0) }]),
+        // The worker stays alive so the grant is still `Granted` when the
+        // operator revokes it — an exited attempt would invalidate it first.
+        FakeStep::WaitThen { ms: 60_000, on_done: vec![] },
     ]);
     let k = open(&dir, f);
     let ctl = k.control_session();
@@ -1366,4 +1374,371 @@ fn event_log_gap_refuses_to_open_instead_of_replaying() {
     let err = Kernel::open(&dir, vec![factory()], KernelConfig::default()).unwrap_err();
     assert!(matches!(err, KernelError::Store(StoreError::Corrupt(_))), "{err}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- cancel while spawn() is in flight (P0.1 / P0.2) ----------
+
+/// Factory whose `spawn()` blocks — a real backend's process start plus
+/// handshake — and whose worker then reports success whatever the kernel asked.
+struct SlowSpawnFactory {
+    delay: Duration,
+    spawned: Arc<AtomicUsize>,
+}
+
+impl AgentFactory for SlowSpawnFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        std::thread::spawn(move || {
+            let _ = sink.emit(WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "spawned anyway".into() },
+            });
+            let _ = sink.emit(WorkerEvent::Exited { code: Some(0) });
+        });
+        Ok(Box::new(StuckHandle))
+    }
+}
+
+fn slow_spawn_factory(delay: Duration) -> Arc<SlowSpawnFactory> {
+    Arc::new(SlowSpawnFactory {
+        delay,
+        spawned: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+/// The dispatch whose intent is already durable while `spawn()` still runs.
+fn intent_dispatch(k: &Kernel) -> Option<DispatchId> {
+    k.events_since(EventCursor(0)).iter().find_map(|e| match &e.event {
+        KernelEvent::DispatchIntent { dispatch, .. } => Some(dispatch.clone()),
+        _ => None,
+    })
+}
+
+fn assert_cancelled_attempt_never_succeeded(k: &Kernel, d: &DispatchId, task: &TaskId, run: &RunId) {
+    let rec = k.get_dispatch(d).unwrap();
+    assert_ne!(rec.status, DispatchStatus::Succeeded, "cancelled attempt settled as success");
+    assert!(rec.outcome.is_none(), "cancelled attempt recorded an outcome");
+    assert_ne!(k.task(task).unwrap().status, TaskStatus::Settled);
+    // A run must never claim `Cancelled` while its task actually settled.
+    assert!(
+        !(k.run(run).unwrap().status == RunStatus::Cancelled
+            && k.task(task).unwrap().status == TaskStatus::Settled),
+        "run reported Cancelled while its task settled"
+    );
+}
+
+#[test]
+fn cancel_dispatch_during_spawn_is_recorded_and_never_settles_as_success() {
+    let dir = tmpdir("spawn-cancel");
+    let f = slow_spawn_factory(Duration::from_millis(250));
+    let k = Kernel::open(&dir, vec![f.clone()], KernelConfig {
+        cancel_grace: Duration::from_millis(80),
+        ..KernelConfig::default()
+    })
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-spawn-cancel");
+    let (run, task) = run_task(&k, &ctl, &work, "sc1");
+
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-sc1")).unwrap());
+        assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
+        let d = intent_dispatch(&k).unwrap();
+        // `spawn()` has not returned: the attempt is still `Intent`.
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Intent);
+
+        // The cancel must be RECORDED — an `Ok` that changes nothing is the bug.
+        k.cancel_dispatch(&ctl, &d).unwrap();
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::CancelRequested);
+        assert!(k
+            .events_since(EventCursor(0))
+            .iter()
+            .any(|e| matches!(e.event, KernelEvent::CancelRequested { .. })));
+
+        joined.join().unwrap();
+        assert!(wait_for(
+            || k.get_dispatch(&d).unwrap().status != DispatchStatus::CancelRequested,
+            Duration::from_secs(5)
+        ));
+        assert_cancelled_attempt_never_succeeded(&k, &d, &task, &run);
+    });
+    assert_eq!(f.spawned.load(Ordering::SeqCst), 1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn cancel_run_during_spawn_never_reports_a_cancelled_run_with_a_settled_task() {
+    let dir = tmpdir("spawn-cancel-run");
+    let f = slow_spawn_factory(Duration::from_millis(250));
+    let k = Kernel::open(&dir, vec![f.clone()], KernelConfig {
+        cancel_grace: Duration::from_millis(80),
+        ..KernelConfig::default()
+    })
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-spawn-cancel-run");
+    let (run, task) = run_task(&k, &ctl, &work, "sc2");
+
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-sc2")).unwrap());
+        assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
+        let d = intent_dispatch(&k).unwrap();
+
+        k.cancel_run(&ctl, &run).unwrap();
+        assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelling);
+        // The in-flight attempt is part of the run cancel, not skipped by it.
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::CancelRequested);
+
+        joined.join().unwrap();
+        assert!(wait_for(
+            || k.get_dispatch(&d).unwrap().status != DispatchStatus::CancelRequested,
+            Duration::from_secs(5)
+        ));
+        assert_cancelled_attempt_never_succeeded(&k, &d, &task, &run);
+    });
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn shutdown_during_spawn_waits_out_the_grace_and_never_leaves_a_successful_attempt() {
+    let dir = tmpdir("spawn-shutdown");
+    let f = slow_spawn_factory(Duration::from_millis(250));
+    let k = Kernel::open(&dir, vec![f.clone()], KernelConfig {
+        cancel_grace: Duration::from_millis(150),
+        ..KernelConfig::default()
+    })
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-spawn-shutdown");
+    let (run, task) = run_task(&k, &ctl, &work, "sc3");
+
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-sc3")).unwrap());
+        assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
+        let d = intent_dispatch(&k).unwrap();
+
+        let started = Instant::now();
+        k.shutdown();
+        // The in-flight attempt is in the unconfirmed set: shutdown waits the
+        // grace instead of returning while a worker is still being started.
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "shutdown returned after {:?}",
+            started.elapsed()
+        );
+        joined.join().unwrap();
+        // Give the backend time to report the success it was told not to make.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_cancelled_attempt_never_succeeded(&k, &d, &task, &run);
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+    });
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn cancel_of_a_settled_or_reviewed_dispatch_is_refused_not_silently_dropped() {
+    let dir = tmpdir("cancel-refused");
+    let f = factory();
+    f.push_script(ok_steps());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-cancel-refused");
+    let (_run, task) = run_task(&k, &ctl, &work, "cr");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-cr")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
+        Duration::from_secs(5)
+    ));
+
+    let err = k.cancel_dispatch(&ctl, &d).unwrap_err();
+    assert!(
+        matches!(err, KernelError::NotCancellable { status: DispatchStatus::Succeeded, .. }),
+        "{err}"
+    );
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- granted scope must not outlive a cancel (P0.3) ----------
+
+/// Worker that asks for a scope, waits for the answer, then asks again only
+/// once the test releases it — so the second ask lands after the cancel.
+struct GatedAskFactory {
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    replies: Arc<Mutex<Vec<ApprovalReply>>>,
+}
+
+impl AgentFactory for GatedAskFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        let gate = self.gate.lock().unwrap().take().expect("gate");
+        let replies = self.replies.clone();
+        std::thread::spawn(move || {
+            let scope = ApprovalScope {
+                tool_class: "fs.write".into(),
+                path_prefix: None,
+                description: String::new(),
+            };
+            let first = sink.ask_approval(scope.clone(), Duration::from_secs(30));
+            replies.lock().unwrap().push(first.unwrap_or(ApprovalReply::Cancelled));
+            let _ = gate.recv();
+            let second = sink.ask_approval(scope, Duration::from_secs(30));
+            replies.lock().unwrap().push(second.unwrap_or(ApprovalReply::Cancelled));
+            let _ = sink.emit(WorkerEvent::Exited { code: Some(0) });
+        });
+        Ok(Box::new(StuckHandle))
+    }
+}
+
+#[test]
+fn granted_scope_is_refused_once_the_dispatch_is_cancelled() {
+    let dir = tmpdir("scope-cancel");
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let f = Arc::new(GatedAskFactory {
+        gate: Mutex::new(Some(gate_rx)),
+        replies: replies.clone(),
+    });
+    let k = Kernel::open(&dir, vec![f], KernelConfig {
+        cancel_grace: Duration::from_millis(80),
+        ..KernelConfig::default()
+    })
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-scope-cancel");
+    let (_run, task) = run_task(&k, &ctl, &work, "scb");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-scb")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&ctl)[0].clone();
+    k.respond_approval(&ctl, &appr.id, appr.grant_version, true).unwrap();
+    assert!(wait_for(|| replies.lock().unwrap().len() == 1, Duration::from_secs(3)));
+    assert_eq!(replies.lock().unwrap()[0], ApprovalReply::Granted);
+
+    k.cancel_dispatch(&ctl, &d).unwrap();
+    // The grant dies with the attempt instead of staying reusable.
+    let rec = k.approval(&appr.id).unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.grant_version > appr.grant_version);
+
+    gate_tx.send(()).unwrap();
+    assert!(wait_for(|| replies.lock().unwrap().len() == 2, Duration::from_secs(3)));
+    assert_eq!(replies.lock().unwrap()[1], ApprovalReply::Cancelled);
+    assert!(!k.events_since(EventCursor(0)).iter().any(|e| matches!(
+        &e.event,
+        KernelEvent::ApprovalResolved { decision, .. } if decision == "scope_reuse"
+    )));
+    assert_ne!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Succeeded);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- spawn failure / settled-but-unexited ----------
+
+#[test]
+fn refused_spawn_settles_the_run_instead_of_hanging_active() {
+    let dir = tmpdir("spawn-refused");
+    let k = Kernel::open(&dir, vec![Arc::new(AcpStubFactory)], KernelConfig::default()).unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-spawn-refused");
+    let run = k.create_run(&ctl, "g", IdempotencyKey::new("sf-run")).unwrap();
+    let mut spec = task_spec(&work);
+    spec.agent_factory = "acp".into();
+    let task = k.add_task(&ctl, &run, spec, IdempotencyKey::new("sf-task")).unwrap();
+
+    // `AcpStubFactory::spawn` always refuses: a settled attempt, not a hang.
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("sf-d")).unwrap();
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Failed);
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::Failed);
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Completed);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// Worker that reports a result, drops its sink and keeps the process alive:
+/// the attempt is settled but its exit can never be proven.
+struct ExitUnconfirmedFactory;
+
+impl AgentFactory for ExitUnconfirmedFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        std::thread::spawn(move || {
+            let _ = sink.emit(WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "done".into() },
+            });
+            drop(sink);
+        });
+        Ok(Box::new(StuckHandle))
+    }
+}
+
+#[test]
+fn settled_dispatch_with_unconfirmed_exit_is_surfaced_not_reviewed() {
+    let dir = tmpdir("exit-unconfirmed");
+    let k = Kernel::open(&dir, vec![Arc::new(ExitUnconfirmedFactory)], KernelConfig::default()).unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-exit-unconfirmed");
+    let (run, task) = run_task(&k, &ctl, &work, "eu");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-eu")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
+        Duration::from_secs(5)
+    ));
+
+    // The channel closed without exit proof: surfaced as its own state, never
+    // as a review nobody can adjudicate.
+    assert!(wait_for(
+        || k.events_since(EventCursor(0))
+            .iter()
+            .any(|e| matches!(e.event, KernelEvent::WorkerExitUnconfirmed { .. })),
+        Duration::from_secs(5)
+    ));
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Succeeded);
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::Settled);
+    assert_eq!(
+        k.worker(&k.get_dispatch(&d).unwrap().worker).unwrap().status,
+        WorkerStatus::ExitUnconfirmed
+    );
+    assert!(k.pending_reviews().is_empty());
+    assert!(!k
+        .events_since(EventCursor(0))
+        .iter()
+        .any(|e| matches!(e.event, KernelEvent::ReviewRequired { .. })));
+    // `resolve_review` must say what is actually wrong.
+    let err = k.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited).unwrap_err();
+    assert!(
+        matches!(err, KernelError::NotUnderReview { status: DispatchStatus::Succeeded, .. }),
+        "{err}"
+    );
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Completed);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
 }

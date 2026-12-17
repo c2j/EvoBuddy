@@ -179,14 +179,17 @@ pub struct IdempotencyKey(pub String);   // 调用方提供；缺省由请求内
 ```
 Created ──start──▶ Active ──cancel_run──▶ Cancelling ──▶ Cancelled
    │                  │  ▲                    │
-   │                  │  └──所有 Task 结算────┘ (Completed 路径)
+   │                  │  └──所有 Task 终态────┘ (Completed 路径)
    │                  ▼
-   │               Completed          (全部 Task Settled 且无 NeedsReview)
+   │               Completed          (全部 Task 终态，且无 Dispatch 待核查)
    └──cancel_before_start──▶ Cancelled
 Frozen: Owner 崩溃恢复后、控制会话失效的 Run = Active 但 dispatch 被拒（`Frozen{run}`）
 ```
 
 `Completed`/`Cancelled` 为终态。`Cancelling` 只在所有 Dispatch 到达终态后离开。
+`Completed` 的判定与实现一致（`maybe_finish_run`）：Run 下**全部 Task 处于终态**
+（`Settled`/`Failed`/`Cancelled`）且全部 Dispatch 终态、无一处于 `NeedsReview`；
+`Failed`/`Cancelled` 的 Task 同样让 Run 收敛，spawn 被拒的尝试也不例外。
 
 ### 4.2 Task
 
@@ -213,12 +216,21 @@ Intent(persisted) ──spawn──▶ Starting ──worker_registered──▶
      │                          │                              │       ├─ agent_confirmed + exited ▶ Cancelled
      │                          │                              │       └─ grace 超时 ▶ CancelUnconfirmed ──▶ NeedsReview
      │                          │                              └─ owner 崩溃reconcile ──▶ NeedsReview
-     │                          └─ spawn 失败 ▶ Failed(spawn_error)
+     │                          ├─ spawn 失败 ▶ Failed(spawn_error)
+     │                          └─ request_cancel ▶ CancelRequested
+     ├─ spawn 在途 request_cancel ▶ CancelRequested（spawn 返回后立即 cancel 句柄，不再进 Running）
      └─ owner 崩溃reconcile（Intent/Starting 同样不可区分）──▶ NeedsReview
 终态: Succeeded | Failed | Cancelled | NeedsReview(人工裁决)
 ```
 
-关键点：**`NeedsReview` 不是终态**，由 `resolve_review(dispatch, verdict)` 人工裁决：
+取消在 `Intent`（`spawn()` 同步执行窗口）同样**必须登记**：`Intent → CancelRequested`
+是合法转换，`dispatch()` 在 `spawn()` 返回后检查到该状态就立即 `handle.cancel()` 并走
+宽限收敛，绝不进入 `Running` 正常路径；`cancel_dispatch`/`cancel_run` 在取消无法登记
+（已终态或待核查）时返回 `NotCancellable{dispatch,status}`，不返回 `Ok`。
+
+关键点：`NeedsReview` **对自动结算与自动重派是终态**——`is_terminal()` 为真，
+`settle_dispatch`/新派发一律拒绝（迟到事件记 `LateEventDropped`），Run 也不会在
+存在待核查 Dispatch 时收敛；**只有 `resolve_review(dispatch, verdict)` 能离开它**：
 
 ```rust
 pub enum ReviewVerdict {
@@ -227,6 +239,9 @@ pub enum ReviewVerdict {
     Abandon,           // 放弃该尝试 → Task Failed(reason=abandoned)
 }
 ```
+
+对非 `NeedsReview` 的 Dispatch 调用 `resolve_review` 返回
+`NotUnderReview{dispatch,status}`（载荷是真实状态，不是伪造的 `TaskStatus`）。
 
 `StillRunning` 的第一阶段实际语义：Dispatch 回 `Running`、Task 回 `InProgress`，
 但**不伪造监督能力**——崩溃后的旧 worker 没有存活句柄，Worker 记录保持原样
@@ -239,13 +254,21 @@ pub enum ReviewVerdict {
 Registered ──▶ Running ──▶ Exited{code}
      │            │  └─poll 无法确认 ──▶ ExitUnconfirmed ──▶ NeedsReview
      │            └─cancel 不响应 ──▶ CancelUnconfirmed ──▶ NeedsReview
-     └─reconcile 时非 Exited ──▶ ExitUnconfirmed
+     ├─reconcile 时非 Exited ──▶ ExitUnconfirmed
+     └─spawn 在途取消、宽限内未确认 ──▶ CancelUnconfirmed
 终态: Exited | NeedsReview
 ```
 
 额度释放规则：只有 `Exited`（或人工 `ConfirmedExited`）释放并发额度与
 工作目录准入；`ExitUnconfirmed`/`NeedsReview` 占用不释放（P0.2「未知资源不能
 按已退出释放」）。
+
+**已结算但退出未确认**（通道关闭、`poll_exit` 也给不出证明）：Dispatch 保持
+`Succeeded`/`Failed` 终态——结果已成立，没有可裁决的东西；Worker 置
+`ExitUnconfirmed`，并落专门事件 `WorkerExitUnconfirmed{dispatch,worker}`，
+**不发 `ReviewRequired`**（否则消费方拿到一个 `pending_reviews()` 为空、
+`resolve_review` 报 `NotUnderReview` 的假待核查）。资源是否释放仍然未知，
+因此额度与目录准入继续占用，下一次 owner 核对会把它变成可裁决状态。
 
 ## 5. 派发持久化时点与崩溃窗口（P0.2）
 
@@ -325,6 +348,10 @@ pub struct ApprovalScope {
   worker 用迟到结果结算尚未取消的尝试。
 - `Granted` 的 scope 绑定 worker+dispatch：同 dispatch 内匹配 scope 的后续
   操作免重复审批；**不跨 dispatch 继承**（每次执行尝试独立授权上下文）。
+  授权随尝试一起死亡：取消/终态/`resolve_review` 时该 dispatch 的 `Granted`
+  记录同样转 `Invalidated`（version+1），不再参与复用；并且**可执行性守卫先于
+  复用短路**——`Intent|Starting|Running` 之外的任何请求直接回
+  `ApprovalReply::Cancelled`，不落 `scope_reuse` 事件。
 - 观察客户端断线不影响 Pending（持久化）；新客户端 `list_pending_approvals`
   查询并应答。
 - **AllowPlan 迁移**：现有 `agent.rs:283 AllowPlan` 对计划批准项全放行。
@@ -503,11 +530,17 @@ src/
 - W4（Running）→ `NeedsReview` → `resolve_review(ConfirmedExited)` → 新 DispatchId
 - W5（结果已产生、终态未写）→ `NeedsReview`，不自动结算
 - W6（终态已写、事件缺口）→ 拒绝打开（`StoreError::Corrupt`）
-- 取消语义：取消 Dispatch 失效其待审批（版本递增、迟到批准被拒）；取消后迟到
-  Result 记 `LateEventDropped` 并转 `NeedsReview`（不结算）；零 Dispatch 的 Run
-  取消可达 `Cancelled`；`shutdown()` 拒绝新工作并如实记录未确认取消
+- 取消语义：取消 Dispatch 失效其待审批与已授予 scope（版本递增、迟到批准被拒）；
+  取消后迟到 Result 记 `LateEventDropped` 并转 `NeedsReview`（不结算）；零 Dispatch
+  的 Run 取消可达 `Cancelled`；`shutdown()` 拒绝新工作并如实记录未确认取消；
+  **spawn 在途（`Intent`）的 `cancel_dispatch`/`cancel_run`/`shutdown` 都被登记并
+  收敛，绝不出现 `Succeeded` 或「Run `Cancelled` + Task `Settled`」**；对已终态/
+  待核查 Dispatch 的取消返回 `NotCancellable` 而非静默 `Ok`
 - 幂等键跨实体复用返回 `IdempotencyConflict`；短生命周期 Observer 命令按显式
   id 取消/裁决且不获得归属；终态 Run 拒绝新任务
+- spawn 被拒（`AcpStubFactory`）→ Dispatch `Failed`、Task `Failed`、Run `Completed`
+  （不永久停在 `Active`）；已结算但退出未确认 → `WorkerExitUnconfirmed`，
+  `pending_reviews()` 为空、`resolve_review` 返回 `NotUnderReview`
 
 ## 12. 接口签名速查（骨架实现）
 
@@ -522,8 +555,8 @@ let task = kernel.add_task(&ctl, &run, TaskSpec{ prompt, workdir, agent_factory:
 let d = kernel.dispatch(&ctl, &task, key("d-1"))?;    // Intent 落盘后才 spawn
 
 kernel.cancel_run(&ctl, &run)?;                       // 或 obs + 显式 run_id
-kernel.cancel_dispatch(&ctl, &d)?;                    // 或 obs + 显式 dispatch_id
-kernel.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited)?; // 允许新 DispatchId 重试
+kernel.cancel_dispatch(&ctl, &d)?;                    // 或 obs + 显式 dispatch_id；无法登记时 NotCancellable
+kernel.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited)?; // 允许新 DispatchId 重试；非 NeedsReview 时 NotUnderReview
 
 let pending = kernel.list_pending_approvals(&obs);
 kernel.respond_approval(&obs, &pending[0].id, pending[0].grant_version, true)?;

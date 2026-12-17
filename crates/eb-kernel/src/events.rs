@@ -74,6 +74,10 @@ pub enum KernelEvent {
     /// Manual review of an unknown-execution dispatch.
     ReviewRequired { dispatch: DispatchId },
     ReviewResolved { dispatch: DispatchId, verdict: ReviewVerdict },
+    /// The attempt is settled but its worker could not be proven exited. This
+    /// is NOT a reviewable dispatch: the outcome stands, only the resource
+    /// release stays unknown (FEAT#55 §4.4).
+    WorkerExitUnconfirmed { dispatch: DispatchId, worker: WorkerId },
     /// An event arrived for a dispatch already superseded/settled.
     LateEventDropped { dispatch: DispatchId },
     /// New owner finished reconciling leftover state after a crash.

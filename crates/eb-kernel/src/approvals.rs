@@ -153,6 +153,27 @@ pub fn invalidate_pending(
     out
 }
 
+/// Invalidate every approval of a dispatch that could still authorize work: a
+/// `Pending` ask waiting for an answer AND a `Granted` scope that must stop
+/// being reusable the moment the attempt is cancelled, finished or under
+/// review. Bumps `grant_version` so any in-flight answer is stale on arrival.
+pub fn invalidate_authorizing(
+    approvals: &mut [ApprovalRecord],
+    predicate: impl Fn(&ApprovalRecord) -> bool,
+    reason: &str,
+) -> Vec<ApprovalId> {
+    let mut out = Vec::new();
+    for a in approvals.iter_mut() {
+        if matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Granted) && predicate(a) {
+            a.status = ApprovalStatus::Invalidated;
+            a.grant_version += 1;
+            out.push(a.id.clone());
+        }
+    }
+    let _ = reason;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +246,15 @@ mod tests {
         assert_eq!(rs[0].status, ApprovalStatus::Invalidated);
         assert_eq!(rs[0].grant_version, 4);
         assert_eq!(rs[1].status, ApprovalStatus::Granted);
+    }
+
+    #[test]
+    fn granted_scopes_stop_authorizing_on_invalidation() {
+        let mut rs = vec![rec(), rec()];
+        rs[1].status = ApprovalStatus::Granted;
+        let ids = invalidate_authorizing(&mut rs, |_| true, "dispatch cancel requested");
+        assert_eq!(ids.len(), 2);
+        assert!(rs.iter().all(|r| r.status == ApprovalStatus::Invalidated));
+        assert!(rs.iter().all(|r| r.grant_version == 4));
     }
 }

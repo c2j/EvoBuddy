@@ -118,9 +118,13 @@ const TASK_TABLE: &[(TaskStatus, TaskStatus)] = &[
 const DISPATCH_TABLE: &[(DispatchStatus, DispatchStatus)] = &[
     (DispatchStatus::Intent, DispatchStatus::Starting),
     (DispatchStatus::Intent, DispatchStatus::Failed),       // spawn refused
+    // Cancel recorded while `spawn()` is still in flight: `dispatch()` sees
+    // it when the handle comes back and never takes the Running path.
+    (DispatchStatus::Intent, DispatchStatus::CancelRequested),
     (DispatchStatus::Intent, DispatchStatus::NeedsReview),  // reconcile
     (DispatchStatus::Starting, DispatchStatus::Running),
     (DispatchStatus::Starting, DispatchStatus::Failed),
+    (DispatchStatus::Starting, DispatchStatus::CancelRequested),
     (DispatchStatus::Starting, DispatchStatus::NeedsReview),
     (DispatchStatus::Running, DispatchStatus::Succeeded),
     (DispatchStatus::Running, DispatchStatus::Failed),
@@ -140,6 +144,8 @@ const DISPATCH_TABLE: &[(DispatchStatus, DispatchStatus)] = &[
 const WORKER_TABLE: &[(WorkerStatus, WorkerStatus)] = &[
     (WorkerStatus::Registered, WorkerStatus::Running),
     (WorkerStatus::Registered, WorkerStatus::Exited),
+    // Cancel recorded while spawn was in flight and never confirmed in grace.
+    (WorkerStatus::Registered, WorkerStatus::CancelUnconfirmed),
     (WorkerStatus::Registered, WorkerStatus::NeedsReview),
     (WorkerStatus::Running, WorkerStatus::Exited),
     (WorkerStatus::Running, WorkerStatus::ExitUnconfirmed),
@@ -299,5 +305,17 @@ mod tests {
         assert!(DispatchStatus::CancelUnconfirmed.holds_resources());
         assert!(WorkerStatus::ExitUnconfirmed.releases_resources() == false);
         assert!(WorkerStatus::Exited.releases_resources());
+    }
+
+    #[test]
+    fn cancel_recorded_while_spawn_is_in_flight_is_legal() {
+        assert_eq!(
+            DispatchStatus::Intent.transition(DispatchStatus::CancelRequested).unwrap(),
+            DispatchStatus::CancelRequested
+        );
+        assert_eq!(
+            WorkerStatus::Registered.transition(WorkerStatus::CancelUnconfirmed).unwrap(),
+            WorkerStatus::CancelUnconfirmed
+        );
     }
 }
