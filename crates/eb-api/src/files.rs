@@ -117,7 +117,8 @@ pub enum Access {
 /// Bytes per [`ContentEvidence`] block. Both read caps
 /// ([`AGENT_PREVIEW_CAP`](crate::reading::AGENT_PREVIEW_CAP) and
 /// [`USER_READ_CAP`](crate::reading::USER_READ_CAP)) are whole multiples of
-/// it, so a read at either cap verifies every block it covers.
+/// it, so a read at either cap covers whole blocks plus at most one short
+/// tail.
 const EVIDENCE_BLOCK: usize = 64 * 1024;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -131,47 +132,78 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Cap-independent evidence of the bytes a grant acknowledged.
 ///
-/// A single content version cannot serve as the weak-identity baseline:
-/// it depends on the cap the read happened at, so an unchanged file
-/// previewed at 512 KiB would hash differently from its 5 MiB baseline and
-/// be misread as a replacement. The evidence therefore hashes the raw
-/// bytes in fixed blocks and remembers how many it covered, and a later
-/// read — at any cap — is checked against the blocks it actually covers.
-/// Unchanged bytes never look replaced; a change anywhere inside the part
-/// that was read always does. It is a hash list, not a snapshot: at most
-/// `USER_READ_CAP / EVIDENCE_BLOCK` words per granted file.
+/// A single content version cannot serve as the weak-identity baseline: it
+/// depends on the cap the read happened at, so an unchanged file previewed
+/// at 512 KiB would hash differently from its 5 MiB baseline and be
+/// misread as a replacement. The evidence therefore records the raw bytes
+/// in fixed blocks — a hash per whole [`EVIDENCE_BLOCK`], plus the trailing
+/// partial block's bytes verbatim — so a later read can be checked against
+/// every byte it actually took in, at any cap.
+///
+/// The trailing block is kept as bytes rather than a hash because a
+/// truncated read can cut anywhere inside a block: a hash of the whole
+/// block cannot vouch for a prefix of it, and comparing an empty slice
+/// where no whole block fits would let a shorter replacement through
+/// (review round 9). It is a hash list plus under one block of bytes, not
+/// a snapshot: at most `USER_READ_CAP / EVIDENCE_BLOCK` words and
+/// `EVIDENCE_BLOCK - 1` bytes per granted file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct ContentEvidence {
-    /// Bytes the acknowledged read covered.
-    len: usize,
-    /// FNV-1a per [`EVIDENCE_BLOCK`] block; the last one may be short.
+    /// FNV-1a per whole [`EVIDENCE_BLOCK`] block.
     blocks: Vec<u64>,
+    /// The trailing partial block's bytes, fewer than [`EVIDENCE_BLOCK`].
+    tail: Vec<u8>,
 }
 
 impl ContentEvidence {
     pub(crate) fn of(bytes: &[u8]) -> Self {
+        let mut blocks = Vec::with_capacity(bytes.len() / EVIDENCE_BLOCK);
+        let mut rest = bytes;
+        while rest.len() >= EVIDENCE_BLOCK {
+            blocks.push(fnv1a(&rest[..EVIDENCE_BLOCK]));
+            rest = &rest[EVIDENCE_BLOCK..];
+        }
         ContentEvidence {
-            len: bytes.len(),
-            blocks: bytes.chunks(EVIDENCE_BLOCK).map(fnv1a).collect(),
+            blocks,
+            tail: rest.to_vec(),
         }
     }
 
-    /// Whether a later read's evidence agrees with this one over the part
-    /// both cover.
-    pub(crate) fn matches(&self, fresh: &ContentEvidence) -> bool {
-        if fresh.len > self.len {
-            // The file is longer than what was acknowledged: content the
-            // grant never saw, so it is not the acknowledged file.
+    /// Bytes this evidence covers.
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.len() * EVIDENCE_BLOCK + self.tail.len()
+    }
+
+    /// Whether a later read — `fresh`, truncated by its cap or not —
+    /// shows what was acknowledged, over every byte it actually read.
+    pub(crate) fn matches(&self, fresh: &ContentEvidence, fresh_truncated: bool) -> bool {
+        let covered = self.len();
+        let read = fresh.len();
+        if !fresh_truncated {
+            // The read saw the whole file, so the file must be exactly
+            // what was acknowledged: shorter, longer or different bytes
+            // are all a replacement.
+            return read == covered && self.blocks == fresh.blocks && self.tail == fresh.tail;
+        }
+        // Truncated by the cap: the bytes read are a prefix of the file,
+        // so they must be a prefix of what was acknowledged. A read that
+        // reaches past the acknowledged bytes cannot be vouched for.
+        if read > covered {
             return false;
         }
-        if fresh.len == self.len {
-            return self.blocks == fresh.blocks;
+        if self.blocks[..fresh.blocks.len()] != fresh.blocks[..] {
+            return false;
         }
-        // A shorter (truncated) read: every whole block it covers must
-        // agree. The sub-block remainder after its cut is the only part a
-        // truncated read cannot vouch for.
-        let whole = fresh.len / EVIDENCE_BLOCK;
-        self.blocks[..whole] == fresh.blocks[..whole]
+        if fresh.tail.is_empty() {
+            return true;
+        }
+        // The read ends inside a block. Its bytes can only be compared
+        // against acknowledged bytes we hold: a whole block is known by
+        // hash alone, which cannot vouch for a prefix of it.
+        if fresh.blocks.len() < self.blocks.len() {
+            return false;
+        }
+        self.tail.len() >= fresh.tail.len() && self.tail[..fresh.tail.len()] == fresh.tail[..]
     }
 }
 
@@ -716,20 +748,26 @@ impl FileRegistry {
     ///
     /// The evidence is cap-independent (fix round 8): an unchanged file
     /// previewed at 512 KiB must not look replaced against a 5 MiB
-    /// baseline, so a read is compared against the acknowledged blocks it
+    /// baseline, so a read is compared against the acknowledged bytes it
     /// actually covers — while any change inside that covered part is
-    /// still detected.
+    /// still detected. The read's own truncation flag is what separates
+    /// the two cases (fix round 9): an untruncated read covers the whole
+    /// file and must match the acknowledged content exactly — a
+    /// replacement that is merely shorter or longer is a replacement —
+    /// and only a cap-truncated read may stop short of it, byte-compared
+    /// over everything it read.
     ///
     /// Residual limits: a same-tick recreate can still collide on
     /// coarse-clock btime (Linux reports ~1–10 ms ticks); a swap to
     /// byte-identical content is undetectable — harmless, since identical
-    /// bytes carry no new information; a truncated read cannot vouch for
-    /// the sub-block remainder after its cut; and the grant's probe and
-    /// its binding read are two syscalls, so a swap landing between them
-    /// binds the replacement — a window far narrower than the old
-    /// grant-to-first-read one, closed for good only by reading content
-    /// through the probe's own handle. The stronger fd+nlink check is
-    /// future work.
+    /// bytes carry no new information; a cap-truncated read that stops
+    /// inside a whole block cannot be vouched for, since that block is
+    /// known by hash alone, and is refused rather than trusted; and the
+    /// grant's probe and its binding read are two syscalls, so a swap
+    /// landing between them binds the replacement — a window far narrower
+    /// than the old grant-to-first-read one, closed for good only by
+    /// reading content through the probe's own handle. The stronger
+    /// fd+nlink check is future work.
     fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {
             Probe::Missing => {

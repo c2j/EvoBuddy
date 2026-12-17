@@ -764,6 +764,133 @@ fn weak_identity_agent_preview_of_unchanged_large_file_keeps_the_grant() {
     assert!(app.external_open_target(task).is_err());
 }
 
+/// Review fix (round 9, probe R1): the block comparison used to compare
+/// an empty slice when the replacement was shorter than one block, so a
+/// 4-byte grant rewritten as 3 bytes read straight through the old grant.
+/// An untruncated read covers the whole file and must match exactly.
+#[test]
+fn weak_identity_shorter_content_swap_is_refused() {
+    let temp = TempDir::new("weak-short");
+    let outside = TempDir::new("weak-short-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "AAAA").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+    assert_eq!(snapshot_text(&app, task), "AAAA");
+
+    // Same inode, mtime restored, one byte shorter and different.
+    rewrite_restoring_mtime(&file, b"BBB");
+
+    let status = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(
+        status,
+        Some(ReadStatus::Unauthorized),
+        "a shorter replacement must not read through the old grant"
+    );
+    assert!(
+        !snapshot_text(&app, task).contains("BBB"),
+        "the replacement bytes must not be shown"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+}
+
+/// Review fix (round 9, probe R2): the trailing partial block used to be
+/// known by hash only, so a change inside it — on a file that also shrank
+/// below the acknowledged length — was never compared.
+#[test]
+fn weak_identity_change_in_the_partial_block_of_a_shorter_file_is_refused() {
+    let temp = TempDir::new("weak-partial");
+    let outside = TempDir::new("weak-partial-out");
+    let file = outside.path().join("big.txt");
+    let original = vec![b'A'; 100 * 1024];
+    fs::write(&file, &original).unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    // 70 KiB: one whole block plus a partial one whose first byte — the
+    // 65 KiB mark, inside what this read displays — changed.
+    let mut swapped = vec![b'A'; 70 * 1024];
+    swapped[65 * 1024] = b'B';
+    rewrite_restoring_mtime(&file, &swapped);
+
+    let status = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(
+        status,
+        Some(ReadStatus::Unauthorized),
+        "a change inside the partial block must not read through the old grant"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+    assert!(app.reading(task).unwrap().snapshot.is_some(), "old bytes stay");
+}
+
+/// Review fix (round 9, probes R3/R4): a grant bound by a capped read
+/// records a prefix. An unchanged file still previews as `Truncated`, but
+/// once the file itself shrinks, an untruncated read covers the whole file
+/// and no longer matches what was acknowledged.
+#[test]
+fn weak_identity_capped_baseline_refuses_a_shrunken_file() {
+    let temp = TempDir::new("weak-shrunk");
+    let outside = TempDir::new("weak-shrunk-out");
+    let file = outside.path().join("huge.txt");
+    // Larger than the explicit read cap, so the grant binds a prefix.
+    fs::write(&file, vec![b'A'; 6 * 1024 * 1024]).unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Truncated);
+
+    // R4: unchanged bytes, agent preview cap — a truncated preview, not a
+    // swap.
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::AgentPreview, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Truncated,
+        "an unchanged file must never be judged replaced, whatever the cap"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Present);
+    assert!(app.external_open_target(task).is_ok());
+
+    // R3: the file itself shrinks, so an explicit read now sees all of it.
+    rewrite_restoring_mtime(&file, &vec![b'A'; 1024 * 1024]);
+
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Unauthorized,
+        "a file that shrank below the acknowledged prefix is a replacement"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+}
+
 /// Review fix 2 (round 6, probe D): a re-grant acknowledges what is on
 /// disk at that moment, so the baseline is bound there — a further swap
 /// before the next read must not be accepted as "the new baseline".

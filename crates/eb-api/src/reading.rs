@@ -1184,13 +1184,14 @@ impl App {
         };
 
         // Weak identity: evidence of what this read actually took in,
-        // captured before `payload_of` consumes the raw bytes. It is
-        // compared against the acknowledged blocks this read covers —
-        // never against a cap-dependent version, so an unchanged file
-        // previewed at 512 KiB is not mistaken for a replacement, while a
-        // change inside the part that was read still shows.
-        let fresh_evidence = weak_granted.then(|| ContentEvidence::of(&raw.bytes));
-        if let (true, Some(evidence)) = (weak_granted, &fresh_evidence) {
+        // captured before `payload_of` consumes the raw bytes, together
+        // with whether the cap cut it short. The truncation flag is what
+        // tells "the file is longer than this read" from "the file itself
+        // changed": an untruncated read covers the whole file and must
+        // match the acknowledged bytes exactly, so a replacement that is
+        // merely shorter cannot slip through (review round 9).
+        let fresh_evidence = weak_granted.then(|| (ContentEvidence::of(&raw.bytes), raw.truncated));
+        if let (true, Some((evidence, _))) = (weak_granted, &fresh_evidence) {
             // A grant that never bound a baseline binds to what this read
             // acknowledges; the registry only records while unbound, so a
             // later read can never re-anchor a baseline.
@@ -1199,7 +1200,9 @@ impl App {
                 .record_granted_baseline_for(&canon, GrantedBaseline::Content(evidence.clone()));
         }
         let swap_by_bytes = match (&baseline, &fresh_evidence) {
-            (GrantedBaseline::Content(acknowledged), Some(fresh)) => !acknowledged.matches(fresh),
+            (GrantedBaseline::Content(acknowledged), Some((fresh, truncated))) => {
+                !acknowledged.matches(fresh, *truncated)
+            }
             _ => false,
         };
 
