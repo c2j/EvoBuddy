@@ -21,8 +21,10 @@
 //!   replacement. It is not a content version: an in-place rewrite keeps
 //!   the id, a delete + recreate changes it even when the inode is
 //!   recycled. Where btime is unavailable the id is weak: the registry
-//!   reports `Present` and the read path enforces granted files by
-//!   byte-comparing freshly read content against the snapshot version.
+//!   reports `Present`, and every read path (explicit open as well as
+//!   reload) enforces granted files by comparing the freshly read content
+//!   version against the snapshot baseline — a fresh grant is the only
+//!   thing that resets that baseline.
 //!
 //! Authorization is per object, not per report: inside the task workspace
 //! the default allows preview; outside, only a user grant bound to the
@@ -130,15 +132,21 @@ pub struct FileEntry {
     /// workspace. Compared against `object` on every access check, so a
     /// replaced file silently loses the grant.
     grant: Option<ObjectId>,
-    /// A missing state was reported or probed while `origin` was set —
-    /// the next present object cannot prove it is the same file, even
-    /// when the filesystem hands back the same inode.
+    /// A missing state was reported or probed while `origin` was set — or
+    /// the read path proved the object behind the path is no longer the
+    /// one that was read. The next present object cannot prove it is the
+    /// same file, even when the filesystem hands back the same inode.
     seen_missing: bool,
     /// (size, mtime secs+nsecs) last accepted for the live object — a
     /// content-version hint only. Forgeable (`touch -r` reproduces it),
     /// so it never decides identity; the read path byte-compares content
     /// for weak-identity granted files instead.
     stamp: Option<(u64, i64, i64)>,
+    /// The grant is newer than any snapshot baseline the read path still
+    /// holds: re-authorizing acknowledges whatever is on disk NOW, so the
+    /// next read establishes a new baseline instead of comparing against
+    /// the pre-grant snapshot.
+    grant_fresh: bool,
 }
 
 impl FileEntry {
@@ -448,6 +456,7 @@ impl FileRegistry {
                     grant: None,
                     seen_missing: false,
                     stamp: None,
+                    grant_fresh: false,
                 });
                 self.entries.len() - 1
             }
@@ -524,6 +533,9 @@ impl FileRegistry {
                 entry.stamp = Some(stamp);
                 entry.state = ObjectState::Present;
                 entry.seen_missing = false;
+                // The read path's content baseline predates this grant —
+                // the next read must not compare against it.
+                entry.grant_fresh = true;
                 true
             }
             _ => false,
@@ -549,13 +561,37 @@ impl FileRegistry {
     }
 
     /// Flag the entry at canonical `path` as `Replaced` without touching
-    /// `origin`/`object` — used when the read path proves the granted
-    /// object is gone but the registry has not re-observed the path yet,
-    /// so the row and later reloads report the replacement instead of
-    /// degrading to "never authorized".
+    /// `origin`/`object` — used when the read path proves the object
+    /// behind the path is no longer the one that was read, but the
+    /// registry has not re-observed the path yet, so the row and later
+    /// reloads report the replacement instead of degrading to "never
+    /// authorized".
+    ///
+    /// `seen_missing` is set too: a later probe must not quietly revert
+    /// the row to `Present` on a weak-identity filesystem, where the
+    /// object id of the replacement is indistinguishable from the
+    /// original. Only a re-grant re-anchors the entry.
     pub(crate) fn mark_replaced_for(&mut self, path: &Path) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
             entry.state = ObjectState::Replaced;
+            entry.seen_missing = true;
+        }
+    }
+
+    /// Whether the grant at canonical `path` is newer than any snapshot
+    /// baseline the read path still holds — the next read establishes a
+    /// new baseline instead of comparing against the pre-grant snapshot.
+    pub(crate) fn fresh_grant_for(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.path == *path)
+            .is_some_and(|entry| entry.grant_fresh)
+    }
+
+    /// The read path established a new baseline for canonical `path`.
+    pub(crate) fn clear_fresh_grant_for(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
+            entry.grant_fresh = false;
         }
     }
 
@@ -578,12 +614,16 @@ impl FileRegistry {
     /// delete+recreate that reproduces the whole object id is
     /// indistinguishable from an in-place write — the registry cannot
     /// see content, so it reports `Present` and keeps the grant; the
-    /// read path enforces weak-identity granted files by comparing the
-    /// freshly read bytes against the snapshot's content version
-    /// (issue #54, fix round 4). Residual limits: a same-tick recreate
-    /// can still collide on coarse-clock btime (Linux reports ~1–10 ms
-    /// ticks), and a swap to byte-identical content is undetectable —
-    /// harmless, since identical bytes carry no new information. The
+    /// read path enforces weak-identity granted files on EVERY read
+    /// (explicit open and reload) by comparing the freshly read content
+    /// version against the snapshot baseline, and revokes the grant when
+    /// they differ or when the new content cannot be read or displayed
+    /// at all (issue #54, fix rounds 4-5). Only a successful re-grant
+    /// resets that baseline. Residual limits: a same-tick recreate can
+    /// still collide on coarse-clock btime (Linux reports ~1–10 ms
+    /// ticks), a swap to byte-identical content is undetectable —
+    /// harmless, since identical bytes carry no new information — and a
+    /// path with no snapshot baseline has nothing to compare against. The
     /// stronger fd+nlink check is future work.
     fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {

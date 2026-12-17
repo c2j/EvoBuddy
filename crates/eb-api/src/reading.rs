@@ -1069,6 +1069,20 @@ impl App {
                     ..
                 } if self.weak_identity(object)
             );
+        // The snapshot version the read is measured against, and whether
+        // a fresh grant already invalidated it: re-authorizing
+        // acknowledges whatever is on disk now, so the next read
+        // establishes a new baseline instead of being refused against the
+        // pre-grant one.
+        let baseline_version = old
+            .as_ref()
+            .and_then(|r| r.snapshot.as_ref())
+            .map(|snapshot| snapshot.version);
+        let fresh_grant = self.tasks[task_index].files.fresh_grant_for(&canon);
+        // Weak identity + a same-path baseline that predates the grant:
+        // whatever is read must still be the bytes that were authorized.
+        let weak_swap_check =
+            weak_granted && same_path && !fresh_grant && baseline_version.is_some();
         if access == Access::Granted {
             let granted = entry_pos.and_then(|index| {
                 self.tasks[task_index].files.entries()[index].granted_object()
@@ -1108,7 +1122,9 @@ impl App {
                 if seen != *now {
                     // The object behind the path is not the snapshot's —
                     // keep the old reading whole and say why, never swap
-                    // bytes the user did not ask to replace.
+                    // bytes the user did not ask to replace. The registry
+                    // row says so too, without waiting for a refresh.
+                    self.tasks[task_index].files.mark_replaced_for(&canon);
                     let mut kept = old.expect("same_path implies old");
                     kept.object_replaced = true;
                     kept.detail = Some(
@@ -1125,6 +1141,13 @@ impl App {
         let raw = match backend.read_capped(&canon, intent.cap()) {
             Ok(raw) => raw,
             Err(failure) => {
+                // Weak identity: the file is there but cannot be read —
+                // bytes we cannot vouch for are not the bytes that were
+                // authorized, so the grant goes (a `Missing` path keeps
+                // its current behaviour: nothing was read to compare).
+                if weak_swap_check && !matches!(failure, ReadFailure::Missing) {
+                    return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
+                }
                 let (status, detail) = match failure {
                     ReadFailure::Missing => (ReadStatus::Missing, None),
                     ReadFailure::NotUtf8 => (
@@ -1145,6 +1168,13 @@ impl App {
         let protected = self.current_task();
 
         let Some(snapshot) = snapshot else {
+            // Weak identity: content that exists but is not displayable
+            // (non-UTF-8 text, corrupt or oversized image) never reaches
+            // the version compare below — it is still content that is not
+            // what was authorized, so the grant goes with it.
+            if weak_swap_check {
+                return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
+            }
             // Read succeeded but nothing displayable came of it (non-UTF-8
             // text, oversized/corrupt/truncated image). A same-path reload
             // keeps the last good bytes under the reason; a fresh open just
@@ -1160,34 +1190,21 @@ impl App {
         };
 
         // Weak identity: the object id could not prove the granted file
-        // was not swapped, so on a RELOAD (`view_reading_latest`) the
-        // fresh bytes' content version is compared against the snapshot's.
+        // was not swapped, so on EVERY read of a path that still has a
+        // pre-grant baseline — an explicit open as much as a reload — the
+        // fresh content version is compared against that baseline.
         // Identical bytes pass — a same-content swap carries no new
         // information; anything else may be a replacement, so the grant
         // is revoked and re-authorization required. The accepted
         // conservative trade: a legitimate rewrite costs one extra grant
-        // on weak-identity platforms. Reloads only — an explicit open
-        // follows a fresh grant and becomes the new baseline (comparing
-        // there would refuse forever against the stale pre-revocation
-        // snapshot). Residual: byte-identical swaps are undetectable
-        // (and harmless), and a reload with no snapshot left to compare
-        // against has no baseline; the stronger held-fd + nlink check is
-        // future work — see files.rs.
-        if weak_granted && same_path && !replace_slot {
-            if let Some(prev) = old.as_ref().and_then(|r| r.snapshot.as_ref()) {
-                if prev.version != snapshot.version {
-                    self.tasks[task_index].files.clear_grant_for(&canon);
-                    self.tasks[task_index].files.mark_replaced_for(&canon);
-                    return self.store_failure(
-                        task_index,
-                        old,
-                        same_path && !replace_slot,
-                        reading,
-                        ReadStatus::Unauthorized,
-                        Some("the granted file was replaced; authorize it again".into()),
-                    );
-                }
-            }
+        // on weak-identity platforms. A successful re-grant resets the
+        // baseline (`grant_fresh`), so re-authorizing does not dead-loop
+        // against the pre-revocation snapshot. Residual: byte-identical
+        // swaps are undetectable (and harmless), and a path with no
+        // snapshot baseline has nothing to compare against; the stronger
+        // held-fd + nlink check is future work — see files.rs.
+        if weak_swap_check && baseline_version.is_some_and(|base| base != snapshot.version) {
+            return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
         }
 
         // The slot being replaced frees its old bytes first; the budget
@@ -1237,8 +1254,36 @@ impl App {
         reading.status = status;
         reading.snapshot = Some(snapshot);
         reading.object_replaced = object_replaced;
+        // This read is the new content baseline; a later read compares
+        // against it.
+        self.tasks[task_index].files.clear_fresh_grant_for(&canon);
         self.store_reading(task_index, reading);
         Some(status)
+    }
+
+    /// Weak identity: what is on disk is not the content that was
+    /// authorized (different bytes, or bytes that cannot be read or
+    /// displayed at all). Revoke the grant, mark the row `Replaced` and
+    /// refuse — keeping the old reading whole, since the bytes on screen
+    /// were read while the file was authorized.
+    fn weak_swap_refusal(
+        &mut self,
+        task_index: usize,
+        canon: &Path,
+        old: Option<Reading>,
+        reading: Reading,
+        same_path: bool,
+    ) -> Option<ReadStatus> {
+        self.tasks[task_index].files.clear_grant_for(canon);
+        self.tasks[task_index].files.mark_replaced_for(canon);
+        self.store_failure(
+            task_index,
+            old,
+            same_path,
+            reading,
+            ReadStatus::Unauthorized,
+            Some("the granted file was replaced; authorize it again".into()),
+        )
     }
 
     /// Whether the probed object counts as weak identity — `btime == 0`
