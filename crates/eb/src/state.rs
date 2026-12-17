@@ -295,11 +295,13 @@ mod tests {
                 stamp: None,
                 file_size: 12,
                 image: None,
+                pdf: None,
             }),
             pending_update: true,
             object_replaced: false,
             pinned: true,
             last_viewed: 7,
+            snapshot_clock: 0,
             aux_bytes: 0,
         });
         let value = task_json(&app.tasks[task]);

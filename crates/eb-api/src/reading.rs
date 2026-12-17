@@ -134,13 +134,18 @@ pub struct Snapshot {
     /// the budget charges [`ImageMeta::decoded_bytes`] instead of
     /// `bytes.len()`.
     pub image: Option<ImageMeta>,
+    /// Set for PDF snapshots. `bytes` then holds the document itself and the
+    /// policy — which page, at what size, and whether the request is allowed
+    /// at all — lives in [`crate::pdf`]. The host rasterizes; nothing here
+    /// decodes a page.
+    pub pdf: Option<crate::pdf::PdfDocument>,
 }
 
 impl Snapshot {
-    /// Display text for text snapshots; `None` for image snapshots, whose
-    /// bytes are not UTF-8 and have no selectable text.
+    /// Display text for text snapshots; `None` for image and PDF snapshots,
+    /// whose bytes are not selectable text.
     pub fn text(&self) -> Option<&str> {
-        if self.image.is_some() {
+        if self.image.is_some() || self.pdf.is_some() {
             return None;
         }
         std::str::from_utf8(&self.bytes).ok()
@@ -189,6 +194,11 @@ pub struct Reading {
     pub pinned: bool,
     /// Logical clock of the last user-visible interaction, for LRU eviction.
     pub last_viewed: u64,
+    /// Read clock of the load that produced `snapshot`. Change review
+    /// compares it with the clock a change was reported at: a snapshot
+    /// loaded before the report still holds the bytes the change started
+    /// from, so it can never vouch for the version the change left behind.
+    pub snapshot_clock: u64,
     /// Decoded bytes the UI reported for this reading's rendered view —
     /// markdown-embedded images live outside the snapshot but are still a
     /// decoded-image cache, so they count toward the same budget. Reset
@@ -238,6 +248,10 @@ pub trait ReadBackend {
 /// binary files reach the image path instead of dying at the backend.
 #[derive(Clone, Debug)]
 pub struct RawRead {
+    /// The path this read came from. Routing needs it: a `.pdf` extension is
+    /// half of what makes a read a document preview, and bytes alone cannot
+    /// say it.
+    pub path: PathBuf,
     /// Bytes kept, at most `cap` (a text snapshot later trims a split
     /// trailing char; an image needs the cap intact to stay decodable).
     pub bytes: Vec<u8>,
@@ -298,6 +312,7 @@ impl ReadBackend for FsBackend {
             buf.truncate(cap);
         }
         Ok(RawRead {
+            path: path.to_path_buf(),
             bytes: buf,
             truncated,
             size: meta.len(),
@@ -332,6 +347,7 @@ fn snapshot_of(raw: RawRead, intent: ReadIntent) -> Snapshot {
         stamp: raw.stamp,
         file_size: raw.size,
         image: None,
+        pdf: None,
     }
 }
 
@@ -349,16 +365,46 @@ fn utf8_text_bytes(bytes: &[u8], truncated: bool) -> Option<Vec<u8>> {
 }
 
 /// The bytes a snapshot of this raw read would hash: UTF-8 text trimmed to
-/// a char boundary, encoded image bytes kept whole. `None` when the read
-/// yields nothing displayable — mirrors [`payload_of`] without the status.
+/// a char boundary, encoded image and PDF bytes kept whole. `None` when the
+/// read yields nothing displayable — mirrors [`payload_of`] without the
+/// status.
 fn version_bytes(raw: &RawRead) -> Option<Vec<u8>> {
     if media::image_format(&raw.bytes).is_some() {
         // An image snapshot only exists for a complete read; a truncated
         // probe can never match it.
-        (!raw.truncated).then(|| raw.bytes.clone())
-    } else {
-        utf8_text_bytes(&raw.bytes, raw.truncated)
+        return (!raw.truncated).then(|| raw.bytes.clone());
     }
+    if crate::pdf::routes_to_pdf(&raw.path, &raw.bytes) {
+        return match pdf_route(raw) {
+            PdfRoute::Document(_) => (!raw.truncated).then(|| raw.bytes.clone()),
+            PdfRoute::Text => utf8_text_bytes(&raw.bytes, raw.truncated),
+            PdfRoute::Refused(_, _) => None,
+        };
+    }
+    utf8_text_bytes(&raw.bytes, raw.truncated)
+}
+
+/// The content version a raw read proves, computed exactly the way a
+/// snapshot's `version` is. `None` when the read yields nothing
+/// displayable. Review uses this so a verified target version and a
+/// displayed snapshot version are the same number.
+pub(crate) fn read_version(raw: &RawRead) -> Option<u64> {
+    version_bytes(raw).map(|bytes| content_version(&bytes, raw.truncated))
+}
+
+/// The display text of a raw read: the same bytes a text snapshot would
+/// keep. `None` for image and PDF payloads and non-UTF-8 content.
+pub(crate) fn read_text(raw: &RawRead) -> Option<String> {
+    if media::image_format(&raw.bytes).is_some() || is_pdf_document(raw) {
+        return None;
+    }
+    utf8_text_bytes(&raw.bytes, raw.truncated).and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// Whether this read is previewed as a PDF document rather than as text.
+pub(crate) fn is_pdf_document(raw: &RawRead) -> bool {
+    crate::pdf::routes_to_pdf(&raw.path, &raw.bytes)
+        && matches!(pdf_route(raw), PdfRoute::Document(_))
 }
 
 /// What a successful capped read becomes: a snapshot plus the status and
@@ -368,6 +414,24 @@ fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus
     if media::image_format(&raw.bytes).is_some() {
         return image_payload(raw, intent);
     }
+    if crate::pdf::routes_to_pdf(&raw.path, &raw.bytes) {
+        let route = pdf_route(&raw);
+        return match route {
+            PdfRoute::Document(document) => {
+                let mut snapshot = snapshot_of(raw, intent);
+                snapshot.pdf = Some(document);
+                (Some(snapshot), ReadStatus::Ready, None)
+            }
+            PdfRoute::Text => text_payload(raw, intent),
+            PdfRoute::Refused(status, reason) => (None, status, Some(reason)),
+        };
+    }
+    text_payload(raw, intent)
+}
+
+/// The text path: UTF-8 bytes become the snapshot, anything else is refused
+/// with a reason. A `.pdf` that is neither a document nor text says so.
+fn text_payload(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus, Option<String>) {
     match utf8_text_bytes(&raw.bytes, raw.truncated) {
         Some(bytes) => {
             let snapshot = snapshot_of(
@@ -383,7 +447,11 @@ fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus
         None => (
             None,
             ReadStatus::Unreadable,
-            Some("file is not UTF-8 text".to_string()),
+            Some(if crate::pdf::is_pdf_path(&raw.path) {
+                "不是 PDF 文档（缺少 %PDF- 文件头），也不是可显示的文本".to_string()
+            } else {
+                "file is not UTF-8 text".to_string()
+            }),
         ),
     }
 }
@@ -440,6 +508,50 @@ fn image_payload(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadSta
     let mut snapshot = snapshot_of(raw, intent);
     snapshot.image = Some(meta);
     (Some(snapshot), ReadStatus::Ready, None)
+}
+
+/// What a read routed to the PDF preview becomes. Decided once, so the
+/// snapshot, its version and its display text can never disagree about it.
+enum PdfRoute {
+    /// A document the panel rasterizes.
+    Document(crate::pdf::PdfDocument),
+    /// Bytes that are text after all — shown as text rather than left blank.
+    Text,
+    /// Refused, with the status and the reason the panel shows verbatim.
+    Refused(ReadStatus, String),
+}
+
+/// A PDF becomes a snapshot only when the bytes describe a document the
+/// panel may render. A document cut by the read cap, one past a limit, or
+/// one whose bytes say nothing about its pages comes back as a refusal with
+/// the reason the panel shows verbatim — a partial render is never invented.
+///
+/// A `.pdf` whose bytes describe no page and read as text is text: routing it
+/// into the renderer would leave the user staring at a page that never
+/// renders, with the content permanently out of reach.
+fn pdf_route(raw: &RawRead) -> PdfRoute {
+    let document =
+        crate::pdf::PdfDocument::parse(&raw.bytes, raw.truncated, &crate::pdf::PdfLimits::default());
+    let status = document.status().clone();
+    match status {
+        crate::pdf::PdfStatus::Ready => {
+            // Page objects inside compressed streams say nothing about the
+            // count, so a document that does not read as text stays a
+            // document and the renderer reports the authoritative count.
+            if document.pages() > 0 || utf8_text_bytes(&raw.bytes, raw.truncated).is_none() {
+                PdfRoute::Document(document)
+            } else {
+                PdfRoute::Text
+            }
+        }
+        crate::pdf::PdfStatus::Truncated => PdfRoute::Refused(
+            ReadStatus::Truncated,
+            "PDF 未完整读取：文件超过读取上限，无法预览".to_string(),
+        ),
+        crate::pdf::PdfStatus::OverLimit(reason) | crate::pdf::PdfStatus::Invalid(reason) => {
+            PdfRoute::Refused(ReadStatus::Unreadable, reason)
+        }
+    }
 }
 
 /// Pure resolution half of [`App::markdown_image`]: `markdown` is the
@@ -1033,6 +1145,7 @@ impl App {
             object_replaced: false,
             pinned: old.as_ref().is_some_and(|r| r.path == canon && r.pinned),
             last_viewed: 0,
+            snapshot_clock: 0,
             aux_bytes: 0,
         };
 
@@ -1294,6 +1407,15 @@ impl App {
             return Some(ReadStatus::OverBudget);
         }
 
+        // V2: the workspace default authorization covers whatever object now
+        // lives at an in-workspace path, so a user who opens the file again
+        // acknowledges the replacement and the entry is re-anchored to it —
+        // later changes to that path are verifiable again. Outside-workspace
+        // grants are never carried over: `grant()` stays the only way back.
+        if access == Access::Workspace {
+            self.tasks[task_index].files.reanchor_workspace_for(&canon);
+        }
+
         let status = snapshot.status();
         let object_replaced = {
             let task = &self.tasks[task_index];
@@ -1305,6 +1427,13 @@ impl App {
         };
         reading.status = status;
         reading.snapshot = Some(snapshot);
+        // Only a snapshot this load produced carries a clock of its own, and
+        // that clock has to be strictly newer than every value observed
+        // before the load: a change reported at the clock this load started
+        // from predates these bytes. A kept or refused reading keeps the
+        // clock of the bytes it still shows.
+        self.touch();
+        reading.snapshot_clock = self.read_clock;
         reading.object_replaced = object_replaced;
         self.store_reading(task_index, reading);
         Some(status)
@@ -1432,6 +1561,21 @@ impl App {
     /// `pending_update` clears; anything else (or a failed probe) keeps the
     /// 「查看新版」 hint. The snapshot itself is never touched here.
     pub(crate) fn note_file_touches(&mut self, task_index: usize, touches: &[FileTouch]) {
+        self.note_file_touches_with(task_index, touches, &[]);
+    }
+
+    /// [`Self::note_file_touches`] for a batch that also carried diff
+    /// blocks: review binds each block to the report its own touch lands on.
+    pub(crate) fn note_file_touches_with(
+        &mut self,
+        task_index: usize,
+        touches: &[FileTouch],
+        diffs: &[crate::review::BlockDiff],
+    ) {
+        // V2 change review records every reliable change report, whether or
+        // not a reading is open — the review unit is the change event, not
+        // the file on screen.
+        self.record_review_reports(task_index, touches, diffs);
         /// What a matching touch asks the reading to do.
         enum Hit {
             /// Re-probe at the agent cap to learn whether the displayed
@@ -2743,6 +2887,160 @@ mod tests {
             assert_eq!(reading.status, ReadStatus::Ready);
             assert!(reading.snapshot.is_some(), "evicted by a doomed load");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document the host rasterizes: plain page dictionaries, one page.
+    fn pdf_bytes(pages: usize) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        for page in 0..pages {
+            out.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Page /MediaBox [0 0 200 100] >>\nendobj\n",
+                    page + 3
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
+    /// A PDF is opened as a document the panel renders, not as text: the
+    /// snapshot carries the parsed document and nothing quotable, so a
+    /// selection can never quote bytes that are not on screen.
+    #[test]
+    fn a_pdf_opens_as_a_document_without_selectable_text() {
+        let root = tempdir("pdf");
+        std::fs::write(root.join("doc.pdf"), pdf_bytes(1)).unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("doc.pdf"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("the document is open");
+        let snapshot = reading.snapshot.as_ref().expect("a rendered snapshot");
+        let document = snapshot.pdf.as_ref().expect("a PDF snapshot keeps its document");
+        assert_eq!(document.pages(), 1);
+        assert!(snapshot.image.is_none());
+        assert!(snapshot.text().is_none(), "a rasterized page has no text");
+        assert!(!reading.quotable());
+        assert!(app
+            .quote_reading(
+                task,
+                QuoteRange {
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 0,
+                },
+            )
+            .is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A PDF cut by the read cap is never rendered: a partial document would
+    /// show pages that are not the file's, so the reading refuses with words.
+    #[test]
+    fn a_pdf_the_read_cap_cut_is_refused_with_a_reason() {
+        let root = tempdir("pdf-cut");
+        let mut bytes = pdf_bytes(2);
+        bytes.resize(600 * 1024, b'\n');
+        std::fs::write(root.join("big.pdf"), &bytes).unwrap();
+        let (mut app, task) = app_with_file(&root, "big.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("big.pdf"),
+            ReadIntent::AgentPreview,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Truncated));
+        let reading = app.reading(task).expect("a reading exists");
+        assert!(reading.snapshot.is_none(), "a partial PDF is never rendered");
+        assert!(reading
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("PDF")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A text file that merely mentions the header is text. Routing it into
+    /// the renderer would show a page that never renders and hide the content
+    /// for good.
+    #[test]
+    fn a_text_file_that_mentions_the_header_stays_text() {
+        let root = tempdir("pdf-mention");
+        let mut text = b"Notes on the %PDF- header, and what follows it.\n".to_vec();
+        text.extend_from_slice(&vec![b'a'; 2048]);
+        std::fs::write(root.join("notes.txt"), &text).unwrap();
+        // The same bytes under a `.pdf` name are not a document either: the
+        // header is not at offset 0.
+        std::fs::write(root.join("renamed.pdf"), &text).unwrap();
+
+        for name in ["notes.txt", "renamed.pdf"] {
+            let (mut app, task) = app_with_file(&root, name);
+            let path = root.join(name);
+            let status = app.open_reading(task, &path, ReadIntent::Explicit, &FsBackend);
+            assert_eq!(status, Some(ReadStatus::Ready), "{name}");
+            let reading = app.reading(task).expect("the file is open");
+            let snapshot = reading.snapshot.as_ref().expect("a text snapshot");
+            assert!(snapshot.pdf.is_none(), "{name} must not reach the renderer");
+            assert!(snapshot.text().is_some(), "{name} shows its text");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A `.pdf` whose bytes describe no page and read as text is shown as
+    /// text: a document preview of it would be a blank page, forever.
+    #[test]
+    fn a_pdf_path_whose_bytes_are_text_falls_back_to_text() {
+        let root = tempdir("pdf-text");
+        std::fs::write(
+            root.join("fake.pdf"),
+            b"%PDF-1.4\nthis file only says it is a document\n",
+        )
+        .unwrap();
+        let (mut app, task) = app_with_file(&root, "fake.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("fake.pdf"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("the file is open");
+        let snapshot = reading.snapshot.as_ref().expect("a snapshot");
+        assert!(snapshot.pdf.is_none(), "no page the renderer could draw");
+        assert!(snapshot.text().is_some(), "the text is on screen");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A `.pdf` that is neither a document nor text is refused with a reason
+    /// that says what it is not.
+    #[test]
+    fn a_pdf_path_with_unusable_content_is_refused_with_a_reason() {
+        let root = tempdir("pdf-invalid");
+        std::fs::write(root.join("broken.pdf"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        let (mut app, task) = app_with_file(&root, "broken.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("broken.pdf"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Unreadable));
+        let reading = app.reading(task).expect("a reading exists");
+        assert!(reading.snapshot.is_none());
+        assert!(reading
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("PDF")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

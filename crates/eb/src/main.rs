@@ -53,6 +53,8 @@ mod model;
 mod models;
 mod plugin_panel;
 mod plugin_web_server;
+mod pdf_render;
+mod pdf_view;
 mod preview_host;
 mod process_supervisor;
 #[cfg(target_os = "linux")]
@@ -63,6 +65,7 @@ mod preview_server;
 mod preview_session;
 mod preview_web;
 mod preview_web_server;
+mod review_view;
 mod router;
 mod schedule;
 mod schedule_ui;
@@ -71,6 +74,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod spec;
+mod structured_view;
 mod state;
 #[cfg(target_os = "macos")]
 mod theme_view;
