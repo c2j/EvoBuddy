@@ -1690,6 +1690,68 @@ pub fn build(
             })
         },
     };
+    // The V2 review page's store callbacks. Jump re-verifies at action time
+    // and hands the verified range to the panel through a shared cell, so the
+    // reading page selects it as soon as it builds.
+    let pending_range: Rc<RefCell<Option<(usize, usize)>>> = Rc::new(RefCell::new(None));
+    let review_wiring = crate::review_view::ReviewWiring {
+        jump: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            let pending_range = pending_range.clone();
+            Rc::new(move |event_id: u64| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                let decision = app.review_jump(index, event_id);
+                let Some(target) = decision.target() else {
+                    return;
+                };
+                let path = target.path.clone();
+                let range = (target.start_line, target.end_line);
+                app.open_reading(
+                    index,
+                    &path,
+                    eb_api::reading::ReadIntent::Explicit,
+                    &eb_api::reading::FsBackend,
+                );
+                app.artifact_dismissed = false;
+                app.detail_visible = true;
+                *pending_range.borrow_mut() = Some(range);
+                drop(app);
+                refresher.request();
+            })
+        },
+        quote: {
+            let store = store.clone();
+            let composer = chat_composer.clone();
+            Rc::new(move |event_id: u64, range: eb_api::reading::QuoteRange| {
+                let app = store.borrow();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                if let Some(quote) = app.quote_review_change(index, event_id, range) {
+                    composer.append(&quote.insert);
+                }
+            })
+        },
+        mark: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: std::path::PathBuf| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                let result = app.mark_reviewed(index, &path).map(|_| ());
+                drop(app);
+                refresher.request();
+                result
+            })
+        },
+        pending_range,
+    };
     let detail = detail::build(
         &detail::Wiring {
             close: hide_detail.clone(),
@@ -1697,6 +1759,7 @@ pub fn build(
             expand: maximise,
             plugin: open_feedback,
             files: files_wiring,
+            review: review_wiring,
         },
         contribs,
     );
@@ -2811,11 +2874,20 @@ impl Views {
         {
             detail::set_page(&self.detail, detail::PanelPage::Files);
         }
-        let files_page = detail::page(&self.detail) == detail::PanelPage::Files;
+        let files_page = matches!(
+            detail::page(&self.detail),
+            detail::PanelPage::Files | detail::PanelPage::Review
+        );
         if show_webview {
             // The host was presented above. The native editor stays detached.
         } else if open {
-            if files_page {
+            if detail::page(&self.detail) == detail::PanelPage::Review {
+                let reviews = current_task
+                    .map(|index| app.review_files(index))
+                    .unwrap_or_default();
+                detail::fill_review(&self.detail, &reviews);
+                detail::show_host(&self.detail, false);
+            } else if files_page {
                 let current_reading =
                     current_task.and_then(|index| app.reading(index));
                 detail::fill_files(&self.detail, &file_rows, current_reading);

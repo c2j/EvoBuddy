@@ -63,6 +63,7 @@ mod preview_server;
 mod preview_session;
 mod preview_web;
 mod preview_web_server;
+mod review_view;
 mod router;
 mod schedule;
 mod schedule_ui;
@@ -71,6 +72,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod spec;
+mod structured_view;
 mod state;
 #[cfg(target_os = "macos")]
 mod theme_view;

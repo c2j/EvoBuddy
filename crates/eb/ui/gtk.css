@@ -2031,3 +2031,69 @@ textview.eb-md-view text {
   border-radius: 4px;
   padding: 1px 6px;
 }
+
+/* V2 structured previews (CSV/JSON) and the change-review page. */
+.eb-structured-head {
+  color: @eb_text_secondary;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.eb-structured-index {
+  color: @color_text_subtle;
+  font-size: 12px;
+}
+
+.eb-structured-cell {
+  color: @eb_text_primary;
+  font-size: 13px;
+}
+
+.eb-structured-hit {
+  background-color: @bg_hover_light;
+}
+
+.eb-structured-key {
+  color: @eb_text_primary;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.eb-structured-kind {
+  color: @color_text_subtle;
+  font-size: 11px;
+}
+
+button.eb-structured-row {
+  background: none;
+  border-width: 0;
+  box-shadow: none;
+  padding: 0 8px;
+  min-height: 24px;
+}
+
+button.eb-structured-row:hover {
+  background-color: @bg_hover_light;
+}
+
+.eb-review-title {
+  color: @eb_text_primary;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.eb-review-notice {
+  color: @eb_text_secondary;
+  font-size: 12px;
+}
+
+.eb-review-reason {
+  color: @eb_text_secondary;
+  font-size: 12px;
+}
+
+.eb-review-event {
+  background-color: @bg_tertiary;
+  border-radius: 8px;
+  margin: 4px 12px;
+}

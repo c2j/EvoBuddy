@@ -23,11 +23,15 @@ use std::rc::Rc;
 use gtk::prelude::*;
 
 use crate::model::Artifact;
+use crate::review_view::{self, ReviewWiring};
+use crate::structured_view::{self, StructuredView};
 use crate::widgets::*;
 use eb_api::contrib::Contribs;
 use eb_api::files::Access;
 use eb_api::media::ImageFormat;
 use eb_api::reading::{FileRow, QuoteRange, ReadStatus, Reading};
+use eb_api::review::FileReview;
+use eb_api::structured::kind_for_path;
 
 /// Which page the panel body shows. `Artifacts` is the written-files tab
 /// strip; `Files` is the V1 registry list plus the current reading.
@@ -35,6 +39,8 @@ use eb_api::reading::{FileRow, QuoteRange, ReadStatus, Reading};
 pub enum PanelPage {
     Artifacts,
     Files,
+    /// V2 change review: one card per reported change event.
+    Review,
 }
 
 /// Actions the files page needs from the shell: every one is an explicit
@@ -83,6 +89,8 @@ pub struct Wiring {
     pub plugin: Rc<dyn Fn(&'static str)>,
     /// The V1 files page's store callbacks.
     pub files: FilesWiring,
+    /// The V2 change-review page's store callbacks.
+    pub review: ReviewWiring,
 }
 
 pub struct Detail {
@@ -128,6 +136,14 @@ struct ArtifactView {
     /// The code view's text widget, for selection→quote mapping.
     code_view: Option<gtk::TextView>,
     files_wiring: FilesWiring,
+    /// V2 review rows the last `fill_review` saw, and the signature they
+    /// came with — a refresh that changes nothing must not churn the tree.
+    review_rows: Vec<FileReview>,
+    review_key: Option<String>,
+    review_wiring: ReviewWiring,
+    /// 结构化/原文 mode for the current CSV/JSON reading, keyed on the path
+    /// so an agent update does not flip the user's chosen view back.
+    structured_mode: Option<(String, StructuredView)>,
     /// The tab strip already built for exactly these (name, content) pairs; a
     /// refresh that changes nothing must not churn the widget tree (see the
     /// old `shown` note: a freshly created text view can paint blank
@@ -420,6 +436,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
         files_md_mode: None,
         code_view: None,
         files_wiring: wiring.files.clone(),
+        review_rows: Vec::new(),
+        review_key: None,
+        review_wiring: wiring.review.clone(),
+        structured_mode: None,
         built: None,
     }));
 
@@ -435,12 +455,30 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
             let page = match view.borrow().page {
                 PanelPage::Artifacts => PanelPage::Files,
                 PanelPage::Files => PanelPage::Artifacts,
+                PanelPage::Review => PanelPage::Files,
             };
             view.borrow_mut().page = page;
             rebuild_current(&view);
         }
     });
     actions.pack_start(&files_toggle, false, false, 0);
+
+    // The V2 review page toggle: the panel's third page, beside the files
+    // toggle. Switching back leaves through the same button.
+    let review_toggle = icon_button("✓", "eb-icon", "Change review");
+    review_toggle.connect_clicked({
+        let view = Rc::downgrade(&view);
+        move |_| {
+            let Some(view) = view.upgrade() else { return };
+            let page = match view.borrow().page {
+                PanelPage::Review => PanelPage::Artifacts,
+                _ => PanelPage::Review,
+            };
+            view.borrow_mut().page = page;
+            rebuild_current(&view);
+        }
+    });
+    actions.pack_start(&review_toggle, false, false, 0);
 
     Detail {
         root,
@@ -615,6 +653,72 @@ fn rebuild_current(view: &Rc<RefCell<ArtifactView>>) {
     match page {
         PanelPage::Artifacts => rebuild(view),
         PanelPage::Files => rebuild_files(view),
+        PanelPage::Review => rebuild_review(view),
+    }
+}
+
+/// Feed the review page the task's change events. Like the files page, the
+/// tree only rebuilds when the painted signature changes.
+pub fn fill_review(detail: &Detail, reviews: &[FileReview]) {
+    let key = review_signature(reviews);
+    {
+        let mut view = detail.view.borrow_mut();
+        if view.review_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        view.review_rows = reviews.to_vec();
+        view.review_key = Some(key);
+    }
+    if page(detail) == PanelPage::Review {
+        rebuild_review(&detail.view);
+    }
+}
+
+fn review_signature(reviews: &[FileReview]) -> String {
+    let mut key = String::new();
+    for file in reviews {
+        key.push_str(&format!(
+            "{}|{}|{:?}|{:?}\n",
+            file.key,
+            file.pending,
+            file.reviewed.as_ref().map(|mark| mark.version),
+            file.mark_blocked,
+        ));
+        for event in &file.events {
+            key.push_str(&format!(
+                "E|{}|{:?}|{}|{}|{:?}|{:?}|{}\n",
+                event.id,
+                event.kind,
+                event.added,
+                event.removed,
+                event.baseline,
+                event.target,
+                matches!(event.jump, eb_api::review::JumpDecision::Locate(_)),
+            ));
+            key.push_str(&event.lines.len().to_string());
+        }
+    }
+    key
+}
+
+fn rebuild_review(view: &Rc<RefCell<ArtifactView>>) {
+    let (body, rows, wiring) = {
+        let view = view.borrow();
+        files_chrome(&view);
+        (
+            view.body.clone(),
+            view.review_rows.clone(),
+            view.review_wiring.clone(),
+        )
+    };
+    clear(&body);
+    body.pack_start(&review_view::build(&rows, &wiring), true, true, 0);
+    body.show_all();
+    if let Some(window) = body
+        .ancestor(gtk::Window::static_type())
+        .and_then(|widget| widget.downcast::<gtk::Window>().ok())
+    {
+        window.queue_resize();
     }
 }
 
@@ -831,6 +935,43 @@ fn reading_page(
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     bar.pack_start(&status, true, true, 0);
 
+    // TODO(V3): a PDF preview would need a heavy renderer dependency, so a
+    // `.pdf` keeps the plain-text/status path for now (issue #54 V2 「明确不做」).
+    let structured_kind = kind_for_path(std::path::Path::new(&reading.path));
+    let structured_state = view
+        .borrow()
+        .structured_mode
+        .clone()
+        .filter(|(path, _)| *path == reading.path)
+        .map(|(_, state)| state)
+        .unwrap_or_default();
+    if structured_kind.is_some() && reading.text.is_some() {
+        // The panel's own bar owns the 结构化/原文 switch so both directions
+        // stay reachable from the same control.
+        let toggle = flat_button("eb-files-md");
+        let label = if structured_state.raw {
+            "结构化"
+        } else {
+            "原文"
+        };
+        toggle.set_tooltip_text(Some("Switch between the structured view and 原文"));
+        toggle.add(&text(label, "eb-files-md-label"));
+        {
+            let view = Rc::downgrade(view);
+            let path = reading.path.clone();
+            let state = structured_state.clone();
+            toggle.connect_clicked(move |_| {
+                if let Some(view) = view.upgrade() {
+                    let mut next = state.clone();
+                    next.raw = !next.raw;
+                    view.borrow_mut().structured_mode = Some((path.clone(), next));
+                    rebuild_files(&view);
+                }
+            });
+        }
+        bar.pack_end(&toggle, false, false, 0);
+    }
+
     if reading.is_markdown && reading.text.is_some() {
         let toggle = flat_button("eb-files-md");
         let label = if markdown_rendered {
@@ -960,7 +1101,40 @@ fn reading_page(
         scroll.add(&widget);
         column.pack_start(&scroll, true, true, 0);
     } else if let Some(text) = &reading.text {
-        if reading.is_markdown && markdown_rendered {
+        // A jump asked for a verified line range: consume it here, whatever
+        // this page ends up painting, so a stale range can never apply to a
+        // later file.
+        let pending = view
+            .borrow()
+            .review_wiring
+            .pending_range
+            .borrow_mut()
+            .take();
+        if let Some(kind) = structured_kind.filter(|_| !structured_state.raw) {
+            view.borrow_mut().code_view = None;
+            let on_change = {
+                let view = Rc::downgrade(view);
+                let path = reading.path.clone();
+                Rc::new(move |next: StructuredView| {
+                    if let Some(view) = view.upgrade() {
+                        view.borrow_mut().structured_mode = Some((path.clone(), next));
+                        rebuild_files(&view);
+                    }
+                })
+            };
+            column.pack_start(
+                &structured_view::build(
+                    kind,
+                    text,
+                    reading.status == ReadStatus::Truncated,
+                    &structured_state,
+                    on_change,
+                ),
+                true,
+                true,
+                0,
+            );
+        } else if reading.is_markdown && markdown_rendered {
             view.borrow_mut().code_view = None;
             column.pack_start(
                 &markdown_file_view(text, wiring, view, &reading.path),
@@ -970,6 +1144,9 @@ fn reading_page(
             );
         } else {
             let (scroll, text_view) = code(text);
+            if let Some((start_line, end_line)) = pending {
+                select_lines(&text_view, start_line, end_line);
+            }
             view.borrow_mut().code_view = Some(text_view);
             column.pack_start(&scroll, true, true, 0);
         }
@@ -1312,6 +1489,18 @@ fn widest_line_width(view: &gtk::TextView, source: &str) -> Option<i32> {
     // A little slack: Pango measures the glyphs, the view also has a caret and
     // a right margin to fit.
     Some(view.create_pango_layout(Some(widest)).pixel_size().0 + 24)
+}
+
+/// Select a verified 1-based inclusive source line range in a guttered code
+/// view and scroll it into view. The buffer holds one row per source line,
+/// so the buffer row is the source line minus one.
+fn select_lines(view: &gtk::TextView, start_line: usize, end_line: usize) {
+    let buffer = buffer_of(view);
+    let mut start = buffer.iter_at_line(start_line.saturating_sub(1) as i32);
+    let mut end = buffer.iter_at_line(end_line.saturating_sub(1) as i32);
+    end.forward_to_line_end();
+    buffer.select_range(&start, &end);
+    view.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
 }
 
 /// A text view with editing and the caret turned off — a viewer, not an input.

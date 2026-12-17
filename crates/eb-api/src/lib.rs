@@ -27,7 +27,9 @@ pub mod media;
 pub mod model;
 pub mod process;
 pub mod reading;
+pub mod review;
 pub mod rpc;
+pub mod structured;
 
 pub use rutis::CordisError;
 use rutis::Ctx;

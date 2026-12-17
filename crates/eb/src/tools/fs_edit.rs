@@ -143,12 +143,24 @@ context to make it unique"
                 });
                 let added = new.lines().count();
                 let removed = old.lines().count();
+                // The change block carries exactly what this call replaced —
+                // the tool's own report, never a diff the host reconstructed.
+                // V2 review keeps it as reported text and decides on its own
+                // whether a baseline and a target version back it.
+                let lines: Vec<eb_api::model::DiffLine> = old
+                    .lines()
+                    .map(|line| eb_api::model::DiffLine::Remove(line.to_string()))
+                    .chain(
+                        new.lines()
+                            .map(|line| eb_api::model::DiffLine::Add(line.to_string())),
+                    )
+                    .collect();
                 let _ = ctx.sink.send(eb_api::AgentEvent::Block {
                     block: eb_api::model::Block::Diff {
                         path: raw.clone(),
                         added: added as u32,
                         removed: removed as u32,
-                        lines: vec![],
+                        lines,
                     },
                 });
                 report(

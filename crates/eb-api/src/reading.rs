@@ -361,6 +361,23 @@ fn version_bytes(raw: &RawRead) -> Option<Vec<u8>> {
     }
 }
 
+/// The content version a raw read proves, computed exactly the way a
+/// snapshot's `version` is. `None` when the read yields nothing
+/// displayable. Review uses this so a verified target version and a
+/// displayed snapshot version are the same number.
+pub(crate) fn read_version(raw: &RawRead) -> Option<u64> {
+    version_bytes(raw).map(|bytes| content_version(&bytes, raw.truncated))
+}
+
+/// The display text of a raw read: the same bytes a text snapshot would
+/// keep. `None` for image payloads and non-UTF-8 content.
+pub(crate) fn read_text(raw: &RawRead) -> Option<String> {
+    if media::image_format(&raw.bytes).is_some() {
+        return None;
+    }
+    utf8_text_bytes(&raw.bytes, raw.truncated).and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
 /// What a successful capped read becomes: a snapshot plus the status and
 /// reason to show. `None` snapshot means "read happened, nothing displayable"
 /// — the caller keeps last-known bytes on a same-path reload.
@@ -1432,6 +1449,10 @@ impl App {
     /// `pending_update` clears; anything else (or a failed probe) keeps the
     /// 「查看新版」 hint. The snapshot itself is never touched here.
     pub(crate) fn note_file_touches(&mut self, task_index: usize, touches: &[FileTouch]) {
+        // V2 change review records every reliable change report, whether or
+        // not a reading is open — the review unit is the change event, not
+        // the file on screen.
+        self.record_review_reports(task_index, touches);
         /// What a matching touch asks the reading to do.
         enum Hit {
             /// Re-probe at the agent cap to learn whether the displayed

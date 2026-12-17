@@ -542,9 +542,21 @@ pub struct FileRegistry {
     /// file is reported; authorization then treats everything as external.
     root: Option<PathBuf>,
     entries: Vec<FileEntry>,
+    /// V2 change review: the reported change events and the reviewed marks,
+    /// keyed by the same canonical identity the entries merge by.
+    review: crate::review::ReviewLog,
 }
 
 impl FileRegistry {
+    /// The task's change-review log (read-only).
+    pub fn review(&self) -> &crate::review::ReviewLog {
+        &self.review
+    }
+
+    pub(crate) fn review_mut(&mut self) -> &mut crate::review::ReviewLog {
+        &mut self.review
+    }
+
     /// Register one reliable report. `root` is the task workspace root the
     /// reported relative paths resolve against.
     pub fn report(&mut self, root: &Path, touch: &FileTouch) {
