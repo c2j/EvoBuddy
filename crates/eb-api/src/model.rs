@@ -758,10 +758,25 @@ impl App {
     /// authorized by default and need no grant. Returns false when the
     /// path is not a listed entry or the file is not on disk.
     pub fn grant_artifact_file(&mut self, index: usize, path: &Path) -> bool {
+        let Some(task) = self.tasks.get(index) else {
+            return false;
+        };
+        let root = task_file_root(&self.workspaces, task);
         let Some(task) = self.tasks.get_mut(index) else {
             return false;
         };
-        task.files.grant(path)
+        if !task.files.grant(path) {
+            return false;
+        }
+        // Bind the weak-identity content baseline to what this grant
+        // acknowledges, right now — otherwise a swap between the grant
+        // and the first read would be read as the baseline.
+        if let Some(canon) = crate::files::resolve_reported(&root, &path.to_string_lossy()) {
+            if let Some(version) = crate::reading::current_content_version(&canon) {
+                task.files.record_granted_version_for(&canon, version);
+            }
+        }
+        true
     }
 
     /// Record a completed user + agent turn. Kept for callers/tests that do not

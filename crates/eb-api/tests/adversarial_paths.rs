@@ -528,3 +528,107 @@ fn unobserved_workspace_swap_marks_the_entry_replaced_without_a_refresh() {
     app.refresh_artifact_files(task);
     assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
 }
+
+/// Review fix 1 (round 6, probe B): the weak-identity baseline used to
+/// live on the task's single reading slot, so looking at any other file
+/// dropped it — and the next row click read the swapped bytes under the
+/// old grant and whitewashed them as the new baseline.
+#[test]
+fn weak_identity_baseline_survives_viewing_another_file() {
+    let temp = TempDir::new("weak-nav");
+    let outside = TempDir::new("weak-nav-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "AAAA").unwrap();
+    let notes = temp.path().join("notes.txt");
+    fs::write(&notes, "workspace notes").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    register(&mut app, task, temp.path(), "notes.txt", FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+    assert_eq!(snapshot_text(&app, task), "AAAA");
+
+    // Ordinary navigation: the reading slot now holds another file.
+    let status = app
+        .open_reading(task, &notes, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    // Same inode, same size, mtime restored — only the bytes differ.
+    rewrite_restoring_mtime(&file, b"BBBB");
+
+    // Row click: refresh, then an explicit open.
+    app.refresh_artifact_files(task);
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Unauthorized,
+        "navigation must not hand a swapped file back its old grant"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+    let reading = app.reading(task).unwrap();
+    assert_eq!(reading.path, canonical);
+    assert!(
+        reading.snapshot.is_none(),
+        "the replacement bytes must not be shown"
+    );
+
+    // And the swap stays refused — it was not whitewashed into a baseline.
+    assert_eq!(
+        app.view_reading_latest(task, &FsBackend),
+        Some(ReadStatus::Unauthorized)
+    );
+}
+
+/// Review fix 2 (round 6, probe D): a re-grant acknowledges what is on
+/// disk at that moment, so the baseline is bound there — a further swap
+/// before the next read must not be accepted as "the new baseline".
+#[test]
+fn weak_identity_swap_between_grant_and_first_read_is_refused() {
+    let temp = TempDir::new("weak-window");
+    let outside = TempDir::new("weak-window-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "AAAA").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    // First swap: refused, grant revoked.
+    rewrite_restoring_mtime(&file, b"BBBB");
+    assert_eq!(
+        app.view_reading_latest(task, &FsBackend),
+        Some(ReadStatus::Unauthorized)
+    );
+
+    // The user re-authorizes what is on disk now ("BBBB") …
+    assert!(app.grant_artifact_file(task, &canonical));
+    // … and the file is swapped again before anything reads it.
+    rewrite_restoring_mtime(&file, b"CCCC");
+
+    let status = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(
+        status,
+        Some(ReadStatus::Unauthorized),
+        "content that differs from what the grant acknowledged must be refused"
+    );
+    assert!(app.reading(task).unwrap().snapshot.is_some(), "old bytes stay");
+    assert!(!snapshot_text(&app, task).contains("CCCC"));
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+}

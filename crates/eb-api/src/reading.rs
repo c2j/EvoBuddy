@@ -386,6 +386,17 @@ fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus
     }
 }
 
+/// The content version an explicit read of `path` would produce right
+/// now, or `None` when nothing displayable comes of it. A grant binds
+/// its weak-identity baseline to this, so a swap between the grant and
+/// the first read cannot quietly become the baseline.
+pub(crate) fn current_content_version(path: &Path) -> Option<u64> {
+    let raw = FsBackend.read_capped(path, USER_READ_CAP).ok()?;
+    payload_of(raw, ReadIntent::Explicit)
+        .0
+        .map(|snapshot| snapshot.version)
+}
+
 /// PNG/JPEG path. The encoded bytes are already capped by the request; a
 /// truncated image cannot be trusted to decode, and the decoded size is
 /// checked against [`IMAGE_DECODED_HARD_CAP`] before the budget ever sees
@@ -1069,20 +1080,12 @@ impl App {
                     ..
                 } if self.weak_identity(object)
             );
-        // The snapshot version the read is measured against, and whether
-        // a fresh grant already invalidated it: re-authorizing
-        // acknowledges whatever is on disk now, so the next read
-        // establishes a new baseline instead of being refused against the
-        // pre-grant one.
-        let baseline_version = old
-            .as_ref()
-            .and_then(|r| r.snapshot.as_ref())
-            .map(|snapshot| snapshot.version);
-        let fresh_grant = self.tasks[task_index].files.fresh_grant_for(&canon);
-        // Weak identity + a same-path baseline that predates the grant:
-        // whatever is read must still be the bytes that were authorized.
-        let weak_swap_check =
-            weak_granted && same_path && !fresh_grant && baseline_version.is_some();
+        // The weak-identity baseline lives on the registry entry, not on
+        // this task's single reading slot: viewing another file, a
+        // refresh or an evicted snapshot must not hand a swapped file
+        // back its old grant.
+        let baseline_version = self.tasks[task_index].files.granted_version_for(&canon);
+        let weak_swap_check = weak_granted && baseline_version.is_some();
         if access == Access::Granted {
             let granted = entry_pos.and_then(|index| {
                 self.tasks[task_index].files.entries()[index].granted_object()
@@ -1190,19 +1193,19 @@ impl App {
         };
 
         // Weak identity: the object id could not prove the granted file
-        // was not swapped, so on EVERY read of a path that still has a
-        // pre-grant baseline — an explicit open as much as a reload — the
-        // fresh content version is compared against that baseline.
-        // Identical bytes pass — a same-content swap carries no new
-        // information; anything else may be a replacement, so the grant
-        // is revoked and re-authorization required. The accepted
+        // was not swapped, so on EVERY read — an explicit open as much as
+        // a reload, whatever else this task is currently showing — the
+        // fresh content version is compared against the entry's granted
+        // baseline. Identical bytes pass — a same-content swap carries
+        // no new information; anything else may be a replacement, so the
+        // grant is revoked and re-authorization required. The accepted
         // conservative trade: a legitimate rewrite costs one extra grant
-        // on weak-identity platforms. A successful re-grant resets the
-        // baseline (`grant_fresh`), so re-authorizing does not dead-loop
-        // against the pre-revocation snapshot. Residual: byte-identical
-        // swaps are undetectable (and harmless), and a path with no
-        // snapshot baseline has nothing to compare against; the stronger
-        // held-fd + nlink check is future work — see files.rs.
+        // on weak-identity platforms. A re-grant rebinds the baseline to
+        // what the user acknowledged, so re-authorizing does not
+        // dead-loop. Residual: byte-identical swaps are undetectable (and
+        // harmless), and a grant whose binding read failed has no
+        // baseline until its first successful read; the stronger held-fd
+        // + nlink check is future work — see files.rs.
         if weak_swap_check && baseline_version.is_some_and(|base| base != snapshot.version) {
             return self.weak_swap_refusal(task_index, &canon, old, reading, same_path);
         }
@@ -1254,9 +1257,16 @@ impl App {
         reading.status = status;
         reading.snapshot = Some(snapshot);
         reading.object_replaced = object_replaced;
-        // This read is the new content baseline; a later read compares
-        // against it.
-        self.tasks[task_index].files.clear_fresh_grant_for(&canon);
+        // A granted file whose grant never bound a baseline (the binding
+        // read failed) gets one here, from the first read that works.
+        if access == Access::Granted {
+            let version = reading.snapshot.as_ref().map(|snapshot| snapshot.version);
+            if let Some(version) = version {
+                self.tasks[task_index]
+                    .files
+                    .record_granted_version_for(&canon, version);
+            }
+        }
         self.store_reading(task_index, reading);
         Some(status)
     }

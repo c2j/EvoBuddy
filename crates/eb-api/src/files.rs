@@ -23,8 +23,9 @@
 //!   recycled. Where btime is unavailable the id is weak: the registry
 //!   reports `Present`, and every read path (explicit open as well as
 //!   reload) enforces granted files by comparing the freshly read content
-//!   version against the snapshot baseline — a fresh grant is the only
-//!   thing that resets that baseline.
+//!   version against the entry's `granted_version` baseline — recorded on
+//!   the entry, so navigation, refreshes and snapshot eviction cannot
+//!   drop it, and only a new grant resets it.
 //!
 //! Authorization is per object, not per report: inside the task workspace
 //! the default allows preview; outside, only a user grant bound to the
@@ -142,11 +143,12 @@ pub struct FileEntry {
     /// so it never decides identity; the read path byte-compares content
     /// for weak-identity granted files instead.
     stamp: Option<(u64, i64, i64)>,
-    /// The grant is newer than any snapshot baseline the read path still
-    /// holds: re-authorizing acknowledges whatever is on disk NOW, so the
-    /// next read establishes a new baseline instead of comparing against
-    /// the pre-grant snapshot.
-    grant_fresh: bool,
+    /// Content version the grant was acknowledged against — the weak
+    /// identity baseline, owned by the entry so it survives navigation,
+    /// refreshes and snapshot eviction. `None` until the grant binds one
+    /// (at grant time, or on the first successful read when that read
+    /// could not be taken); only a new `grant()` resets it.
+    granted_version: Option<u64>,
 }
 
 impl FileEntry {
@@ -456,7 +458,7 @@ impl FileRegistry {
                     grant: None,
                     seen_missing: false,
                     stamp: None,
-                    grant_fresh: false,
+                    granted_version: None,
                 });
                 self.entries.len() - 1
             }
@@ -533,9 +535,10 @@ impl FileRegistry {
                 entry.stamp = Some(stamp);
                 entry.state = ObjectState::Present;
                 entry.seen_missing = false;
-                // The read path's content baseline predates this grant —
-                // the next read must not compare against it.
-                entry.grant_fresh = true;
+                // Any baseline recorded before this grant described bytes
+                // the user has not acknowledged; the caller binds the new
+                // one to what is on disk now.
+                entry.granted_version = None;
                 true
             }
             _ => false,
@@ -578,20 +581,22 @@ impl FileRegistry {
         }
     }
 
-    /// Whether the grant at canonical `path` is newer than any snapshot
-    /// baseline the read path still holds — the next read establishes a
-    /// new baseline instead of comparing against the pre-grant snapshot.
-    pub(crate) fn fresh_grant_for(&self, path: &Path) -> bool {
+    /// The weak-identity content baseline recorded for canonical `path`.
+    pub(crate) fn granted_version_for(&self, path: &Path) -> Option<u64> {
         self.entries
             .iter()
             .find(|entry| entry.path == *path)
-            .is_some_and(|entry| entry.grant_fresh)
+            .and_then(|entry| entry.granted_version)
     }
 
-    /// The read path established a new baseline for canonical `path`.
-    pub(crate) fn clear_fresh_grant_for(&mut self, path: &Path) {
+    /// Bind the baseline for canonical `path` to `version` — only while
+    /// none is recorded, so a later read can never silently re-anchor it
+    /// to whatever it happened to read.
+    pub(crate) fn record_granted_version_for(&mut self, path: &Path, version: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
-            entry.grant_fresh = false;
+            if entry.granted_version.is_none() {
+                entry.granted_version = Some(version);
+            }
         }
     }
 
@@ -615,16 +620,22 @@ impl FileRegistry {
     /// indistinguishable from an in-place write — the registry cannot
     /// see content, so it reports `Present` and keeps the grant; the
     /// read path enforces weak-identity granted files on EVERY read
-    /// (explicit open and reload) by comparing the freshly read content
-    /// version against the snapshot baseline, and revokes the grant when
-    /// they differ or when the new content cannot be read or displayed
-    /// at all (issue #54, fix rounds 4-5). Only a successful re-grant
-    /// resets that baseline. Residual limits: a same-tick recreate can
-    /// still collide on coarse-clock btime (Linux reports ~1–10 ms
-    /// ticks), a swap to byte-identical content is undetectable —
-    /// harmless, since identical bytes carry no new information — and a
-    /// path with no snapshot baseline has nothing to compare against. The
-    /// stronger fd+nlink check is future work.
+    /// (explicit open and reload) against the entry's `granted_version`
+    /// baseline, and revokes the grant when the freshly read content
+    /// version differs or when the new content cannot be read or
+    /// displayed at all (issue #54, fix rounds 4-6). The baseline lives
+    /// on the entry, not on the task's single reading slot, so ordinary
+    /// navigation, refreshes and snapshot eviction cannot drop it; only
+    /// a new `grant()` resets it.
+    ///
+    /// Residual limits: a same-tick recreate can still collide on
+    /// coarse-clock btime (Linux reports ~1–10 ms ticks); a swap to
+    /// byte-identical content is undetectable — harmless, since identical
+    /// bytes carry no new information; and a grant whose binding read
+    /// failed has no baseline until its first successful read, so a swap
+    /// inside that window is read as the baseline (the window between
+    /// `grant()` and that read). The stronger fd+nlink check is future
+    /// work.
     fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {
             Probe::Missing => {
