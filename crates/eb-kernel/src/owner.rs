@@ -3,8 +3,9 @@
 //! `owner.lock` is created with `O_EXCL` (`create_new`): exactly one kernel can
 //! hold a directory. A second `acquire` gets [`AcquireError::Conflict`] with
 //! the live owner's info — it must surface that, never become a second
-//! dispatcher. A lock whose recorded pid is dead is [`AcquireError::Stale`]
-//! and may be taken over after re-checking once.
+//! dispatcher. A lock whose recorded pid is provably dead is taken over in
+//! place: the stale file is removed and `create_new` retried exactly once, so
+//! a concurrent starter that wins the retry still gets `Conflict`.
 
 use crate::id::now_ms;
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,6 @@ pub struct OwnerInfo {
 pub enum AcquireError {
     /// Another live owner holds the directory.
     Conflict { existing: OwnerInfo },
-    /// Lock file exists but its owner is gone; takeover already attempted.
-    Stale { existing: OwnerInfo },
     Io(std::io::Error),
 }
 
@@ -37,11 +36,6 @@ impl std::fmt::Display for AcquireError {
                 f,
                 "data directory already owned by pid {} (owner {}, started {})",
                 existing.pid, existing.owner_id, existing.started_at_ms
-            ),
-            AcquireError::Stale { existing } => write!(
-                f,
-                "stale owner lock from dead pid {} ({})",
-                existing.pid, existing.owner_id
             ),
             AcquireError::Io(e) => write!(f, "owner lock io: {e}"),
         }
@@ -211,7 +205,7 @@ mod tests {
         };
         std::fs::write(lock_path(&dir), serde_json::to_string(&fake).unwrap()).unwrap();
         match acquire(&dir) {
-            Ok(_) | Err(AcquireError::Stale { .. }) => {}
+            Ok(_) => {}
             Err(AcquireError::Conflict { .. }) => {
                 // pid_alive returned None on this platform → conservative
                 // conflict is also acceptable per the contract.

@@ -3,8 +3,9 @@
 //! The append-only `events.jsonl` is the single source of truth: cursor reads
 //! always come from it, so a slow or disconnected consumer loses nothing.
 //! `subscribe()` is a best-effort accelerator — a bounded per-subscriber queue
-//! that drops with a visible `EventGap` marker rather than ever blocking a
-//! worker thread.
+//! that drops with a visible `LiveItem::Gap` marker rather than ever blocking
+//! a worker thread. A gap marker is never persisted: a hole in the durable log
+//! itself is corruption and fails `Store::open`.
 
 use crate::id::*;
 use crate::states::*;
@@ -73,8 +74,6 @@ pub enum KernelEvent {
     /// Manual review of an unknown-execution dispatch.
     ReviewRequired { dispatch: DispatchId },
     ReviewResolved { dispatch: DispatchId, verdict: ReviewVerdict },
-    /// Live subscriber dropped `dropped` events; persisted log is unaffected.
-    EventGap { dropped: u64 },
     /// An event arrived for a dispatch already superseded/settled.
     LateEventDropped { dispatch: DispatchId },
     /// New owner finished reconciling leftover state after a crash.
@@ -83,8 +82,8 @@ pub enum KernelEvent {
     StoreError { message: String },
 }
 
-/// Live delivery item. `Gap` is synthesized for a lagging subscriber; it is
-/// also persisted so cursor readers see the same hole.
+/// Live delivery item. `Gap` is synthesized for a lagging subscriber only; the
+/// durable log never has holes — a real seq gap fails `Store::open`.
 #[derive(Clone, Debug)]
 pub enum LiveItem {
     Event(PersistedEvent),

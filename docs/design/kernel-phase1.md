@@ -39,8 +39,7 @@ pub struct OwnerInfo {
 }
 
 pub enum AcquireError {
-    Conflict { existing: OwnerInfo },   // 锁被活着的所有者持有
-    Stale { existing: OwnerInfo },      // 锁文件在但所有者已死 → 可接管
+    Conflict { existing: OwnerInfo },   // 锁被活着的所有者持有（或死活无法确认）
     Io(std::io::Error),
 }
 
@@ -54,15 +53,16 @@ pub fn inspect(dir: &Path) -> Option<OwnerInfo>;   // 只读查询现有所有�
 
 陈旧锁：`OwnerInfo` 记录 `pid` + `started_at`；`acquire` 冲突时用
 `kill(pid, 0)`（Unix）/ `OpenProcess`（Windows，骨架阶段先实现 Unix，Windows 走
-`wait` 语义由宿主 supervisor 补齐）核对。进程已死 → `Stale`，删除锁文件重试一次
-`create_new`。**核对不确定（权限不足等）按 Conflict 处理**，不猜。
+`wait` 语义由宿主 supervisor 补齐）核对。进程已死 → **原地接管**：删除锁文件并重试一次
+`create_new`（`acquire` 不向外返回 `Stale` 变体；并发启动者若赢得重试仍得到
+`Conflict`）。**核对不确定（权限不足等）按 Conflict 处理**，不猜。
 
 ### 1.3 所有者崩溃后的新所有者核对流程
 
 `Kernel::open` 顺序：
 
 1. `owner::acquire`（含陈旧接管）
-2. `store::load` 读快照 + 事件日志尾部校验（损坏 → `OpenError::Corrupt`，不静默当空）
+2. `Store::open` 读快照 + 事件日志尾部校验（损坏 → `StoreError::Corrupt`，不静默当空）
 3. **遗留资源核对（reconcile）**：扫描非终态 `Dispatch`/`Worker` 记录（§5）
 4. reconcile 结果写入事件日志（`OwnerReconciled` 事件），再对外提供服务
 
@@ -75,8 +75,9 @@ reconcile 规则（第一阶段，保守）：
 - `Worker` 非 `Exited` → `ExitUnconfirmed`，进入核查清单；能通过
   `WorkerHandle`/宿主 `ProcessSupervisor::poll_managed` 确认退出的才记 `Exited`。
 - 其 `Run` 的控制会话已随旧所有者消失 → Run 保持 `Active` 但**冻结新派发**
-  （`dispatch` 返回 `RunFrozen`），由人工 `resolve_review` 或显式
-  `retire_run` 处理。**不得**默认恢复并继续产生新操作（P0.1）。
+  （`dispatch` 返回 `Frozen{run}`），由新控制会话 `resume_control` 采纳后
+  以 `resolve_review` / `cancel_run` 收尾。**不得**默认恢复并继续产生新操作（P0.1）。
+  第一阶段不提供独立的 `retire_run` 入口。
 - `PendingApproval`：控制会话已失效的 → `Invalidated`；观察会话产生的仍有效
   （见 §6）。
 
@@ -102,10 +103,14 @@ pub enum SessionKind {
 }
 ```
 
-- `create_run`/`add_task`/`dispatch` 要求 `SessionKind::Control`；返回的
-  `RunId` 记入该会话的 `owned_runs`。
+- `create_run`/`add_task`/`dispatch` 要求 `SessionKind::Control`；Run 记录其
+  `control_session`（会话归属由此推导，无独立 `owned_runs` 表）。终态 Run
+  （`Completed`/`Cancelled`）不再接受 `add_task`/`dispatch`——新工作开新 Run。
 - 协调者的短生命周期 CLI/MCP 操作：以 **Observer 会话 + 显式 `run_id`/`dispatch_id`**
-  调用，不创建归属关系，一次命令返回即关闭会话也不影响执行。
+  调用（`cancel_run`/`cancel_dispatch`/`resolve_review`），不创建归属关系，
+  一次命令返回即关闭会话也不影响执行。Observer 不能创建新工作
+  （`create_run`/`add_task`/`dispatch` 返回 `NeedsControl`）；另一个 Control
+  会话不得操作他人 Run（`Forbidden`）。
 - 审批应答允许 Observer 会话（审批本来就是给非控制方用的），但需持有
   `approval_id` + 匹配的 `grant_version`（§6）。
 
@@ -126,8 +131,9 @@ impl Drop for SessionHandle { /* 视同 close，但只做 best-effort */ }
 2. **宿主侧心跳（接入阶段启用）**：会话周期性 `session/heartbeat`；
    Owner 维护 `last_seen`。设计参数：心跳 2s、判定窗口 3 次缺失（≈6s）、
    取消宽限 5s、`CancelUnconfirmed` 后升级 `NeedsReview`。
-   骨架提供 `SessionLease::heartbeat()` 与 `Inner::reap_stale_sessions(now, missed_limit)`
-   纯函数，测试可注入时钟。
+   骨架提供 `Kernel::heartbeat(&session)`、`Kernel::reap_stale_sessions()` 与
+   `sessions::reap_stale(now_ms, heartbeat_interval_ms, missed_limit)` 纯函数，
+   测试可注入时钟。
 3. **传输断开**：未来 IPC/Unix-socket 接入时，`read()==0`/`EPIPE` 视同 close。
 
 取消传播语义（区分三段，P0.1）：
@@ -158,8 +164,9 @@ pub struct IdempotencyKey(pub String);   // 调用方提供；缺省由请求内
   重试 = 新 DispatchId，旧 Dispatch 的迟到事件按 id 丢弃（事件负载携带
   `dispatch_id`，结算路径校验归属）。
 - 幂等：`Store` 维护 `idempotency: HashMap<IdempotencyKey, EntityRef>`。
-  `create_run`/`add_task`/`dispatch`/`request_approval` 携带 key；
-  重复请求返回**已存在实体**（`IdempotentReplay`），不产生第二次副作用。
+  `create_run`/`add_task`/`dispatch` 携带 key；同一请求重放返回**已存在实体**，
+  不产生第二次副作用。key 被绑定到**另一个实体/另一个 Task** 时返回显式
+  `IdempotencyConflict{key, detail}`——不静默吞掉一个不同的请求。
   key 由调用方命名空间限定（`run:{client}:{n}`），内核不解析语义。
 
 ## 4. 基础状态机（P0.2，第一阶段转换表）
@@ -176,7 +183,7 @@ Created ──start──▶ Active ──cancel_run──▶ Cancelling ──�
    │                  ▼
    │               Completed          (全部 Task Settled 且无 NeedsReview)
    └──cancel_before_start──▶ Cancelled
-Frozen: Owner 崩溃恢复后、控制会话失效的 Run = Active 但 dispatch 被拒（RunFrozen）
+Frozen: Owner 崩溃恢复后、控制会话失效的 Run = Active 但 dispatch 被拒（`Frozen{run}`）
 ```
 
 `Completed`/`Cancelled` 为终态。`Cancelling` 只在所有 Dispatch 到达终态后离开。
@@ -216,10 +223,15 @@ Intent(persisted) ──spawn──▶ Starting ──worker_registered──▶
 ```rust
 pub enum ReviewVerdict {
     ConfirmedExited,   // 可证明原执行已退出 → Task 回 Ready，可重新 dispatch（新 DispatchId）
-    StillRunning { worker: WorkerId }, // 采纳为仍在运行 → 回 Running 继续监督
+    StillRunning,      // 采纳为仍在运行 → Dispatch 回 Running
     Abandon,           // 放弃该尝试 → Task Failed(reason=abandoned)
 }
 ```
+
+`StillRunning` 的第一阶段实际语义：Dispatch 回 `Running`、Task 回 `InProgress`，
+但**不伪造监督能力**——崩溃后的旧 worker 没有存活句柄，Worker 记录保持原样
+（通常 `ExitUnconfirmed`），没有新的退出证明时下次 reconcile 会再次进入
+`NeedsReview`。真正的续接监督依赖 #42/#44 落地后的句柄与 `poll_managed`。
 
 ### 4.4 Worker
 
@@ -261,7 +273,7 @@ dispatch(task_id, key):
 | W3 | spawn 返回、步骤 6 写前 | Dispatch=Intent + 可能活着的 worker | NeedsReview；同 W2 |
 | W4 | 步骤 6 写完、执行中 | Dispatch=Running | NeedsReview；若后端能力支持 resume 且控制会话有效，第三阶段可续接 |
 | W5 | 结果已产生、终态写入前 | Dispatch=Running | NeedsReview；外部副作用可能已发生，**不自动结算** |
-| W6 | 终态写完、事件日志未刷 | Dispatch 终态 + 事件缺口 | 事件日志尾部校验发现 gap → `EventGap` 可见事件；结算不重复（幂等） |
+| W6 | 终态写完、事件日志未刷 | Dispatch 终态 + 事件缺口 | 事件日志尾部校验发现 seq 缺口 → **拒绝打开**（`StoreError::Corrupt`），不重放、不补写、不产生 `EventGap` 事件；结算去重记录保证重放不会重复结算 |
 
 原则：未知状态**默认不重派、不结算、暂停该 Run 新派发、进入待核查**；
 用户 `resolve_review(ConfirmedExited)` 后才允许以**新 DispatchId** 重试；
@@ -272,7 +284,10 @@ dispatch(task_id, key):
 
 `settle(dispatch, outcome)`：先校验 Dispatch 归属 Task/Run、状态允许迁移、
 幂等 key（`settle:{dispatch_id}`）未消费；重复结算返回已记录结果。
-去重记录随快照持久化。
+去重记录随快照持久化。**所有状态迁移一律经 `transition()`**：当前状态不允许
+结算到该终态时（`CancelRequested`/`CancelUnconfirmed`/`NeedsReview` 等），
+按**迟到事件**处理——记 `LateEventDropped` 审计并转 `NeedsReview` 待核查，
+绝不直接赋值为 `Succeeded`/`Failed`。
 
 ## 6. 审批（P0.3）
 
@@ -296,14 +311,18 @@ pub struct ApprovalScope {
 
 规则：
 
-- worker 受控操作前向 `Kernel::request_approval` 提交；内核持久化
-  `Pending` **再**通知客户端。**无在线客户端不放行**：超时（`expires_at`）→
-  `Expired`，该 Dispatch 记 `Failed(reason=approval_timeout)` 或
-  `NeedsReview`（若操作可能已发出，由工厂语义决定，默认保守 NeedsReview）。
-- `respond_approval(id, version, decision)`：version 必须等于当前
-  `grant_version`；**授权撤销（revoke）使 version+1**，旧 version 的迟到批准
-  被拒（`StaleApproval`）。Dispatch 取消/控制会话退出 → 其 Pending 全部
-  `Invalidated`。
+- worker 受控操作前通过 `WorkerEventSink::ask_approval(scope, ttl)` 提交；内核
+  持久化 `Pending`（并登记 resolver）**再**通知客户端。**无在线客户端不放行**：
+  超时（`expires_at`，取 `min(worker ttl, KernelConfig.approval_ttl)`）→ 记录转
+  `Expired`（`grant_version`+1）、worker 收到 `ApprovalReply::Cancelled`；
+  此后 Dispatch 走向由 worker 行为决定——若它就此静默，退出未确认路径会把它
+  升级为 `NeedsReview`（保守，不自动结算）。
+- `respond_approval(session, id, grant_version, allow)`：version 必须等于当前
+  `grant_version`；**授权撤销（`revoke_approval`）使 version+1**，旧 version 的
+  迟到批准被拒（`StaleApproval`）。Dispatch 取消/进入终态/`resolve_review`/
+  控制会话退出 → 其 Pending 全部 `Invalidated`（worker 收到
+  `ApprovalReply::Cancelled`），且失效发生在取消状态落盘**之后**，避免被释放的
+  worker 用迟到结果结算尚未取消的尝试。
 - `Granted` 的 scope 绑定 worker+dispatch：同 dispatch 内匹配 scope 的后续
   操作免重复审批；**不跨 dispatch 继承**（每次执行尝试独立授权上下文）。
 - 观察客户端断线不影响 Pending（持久化）；新客户端 `list_pending_approvals`
@@ -312,8 +331,8 @@ pub struct ApprovalScope {
   迁移策略（接入阶段执行）：计划批准 ≠ 工具授权。历史 plan item 无 scope
   记录 → 迁移时生成 `ApprovalScope{tool_class:"*", path_prefix:workspace}` 的
   **一次性 Pending 重新确认**，用户批准后才派发；不凭历史批准扩大权限。
-  骨架提供 `ApprovalScope::from_legacy_plan(workspace)` 辅助与
-  `Kernel::migrate_legacy_plan_grant` 语义入口。
+  骨架提供 `ApprovalScope::from_legacy_plan(workspace)` 辅助；内核侧
+  `migrate_legacy_plan_grant` 入口留到接入阶段（当前无实现，不宣称已支持）。
 - 后端无法强制 scope 时，`AgentCapabilities.permission_approval=false` 必须
   在能力声明中可见；内核对声明不支持的工厂**拒绝派发需要审批的任务**
   （`UnsupportedCapability`），不静默降级。
@@ -334,7 +353,8 @@ pub fn check_admission(active: &[WorkerRecord], dir: &Path, writable: bool, poli
   symlink、尾斜杠差异）。
 - `writable=true` 的 worker：与任何活跃 writable worker 目录重叠 → `Reject`
   （第一阶段）或 `Queue`（Task→Blocked(reason=dir_conflict)）。只读并发需
-  工厂声明 `read_only_isolated` 能力才允许。
+  工厂声明 `workspace_constraint` 能力才允许（第一阶段无独立
+  `read_only_isolated` 字段）。
 - 能力侧：`AgentCapabilities.workspace_constraint` 声明后端能否强制 cwd；
   声明 false 时同目录并发一律按共享可写处理。
 - 第三阶段 worktree 落地前，本规则是受控入口约束，不防外部绕写（P0.4 明示）。
@@ -370,7 +390,7 @@ events.jsonl          # 追加式事件日志，每行 {seq, ts_ms, kind, payloa
 pub struct EventCursor(pub u64);            // 单调 seq
 pub enum KernelEventKind { /* RunCreated, DispatchIntent, DispatchSettled,
      ApprovalRequested, ApprovalResolved, SessionClosed, ReviewRequired,
-     EventGap, LateEventDropped, OwnerReconciled, ... */ }
+     LateEventDropped, OwnerReconciled, ... */ }
 pub fn events_since(&self, cursor: EventCursor) -> Vec<PersistedEvent>;
 pub fn subscribe(&self) -> EventReader;     // 实时推送（尽力而为）
 ```
@@ -379,9 +399,10 @@ pub fn subscribe(&self) -> EventReader;     // 实时推送（尽力而为）
   游标续读永远从日志取，**慢消费/断线不丢事件**。
 - 实时推送：每订阅者有界队列（默认 256）。worker 线程 `try_send`；
   队列满 → 丢弃并给该订阅者计 `dropped`，下一次成功投递前补发
-  `EventGap{dropped:n}` 可见标记。**worker 永不因慢消费者阻塞**。
-- `EventGap` 同时落持久化日志（seq 连续、gap 由游标差值可检测），
-  数据损坏/版本不符 → `OpenError::Corrupt`/`SchemaVersion`，不静默重跑。
+  `LiveItem::Gap{dropped:n}` 可见标记。**worker 永不因慢消费者阻塞**。
+- 该 gap 标记只存在于实时流，**不落持久化日志**：持久化日志的 seq 必须
+  连续无缺口，日志本身出现缺口即数据损坏 → `StoreError::Corrupt` 拒绝打开
+  （W6），不静默重跑、不补写事件。
 
 ## 9. 能力声明协议
 
@@ -423,8 +444,8 @@ pub trait AgentFactory: Send + Sync + 'static {
 pub trait WorkerHandle: Send {
     /// 幂等。发出取消请求；是否确认由事件/轮询判定。
     fn cancel(&self);
-    /// Some(Exited)/Some(Running)/None(无法确认)。对齐 eb-api poll_managed 语义。
-    fn poll_exit(&self) -> Option<WorkerLiveness>;
+    /// `Exited{code}`/`Running`/`Unknown`（无法确认）。对齐 eb-api poll_managed 语义。
+    fn poll_exit(&self) -> WorkerLiveness;
 }
 ```
 
@@ -462,7 +483,7 @@ src/
   states.rs     # 四类状态机 + 转换表 + TransitionError
   store.rs      # 原子快照 + 事件日志 + 幂等索引 + settle 去重
   owner.rs      # owner.lock O_EXCL + OwnerInfo + 陈旧核对
-  events.rs     # EventCursor/subscribe/有界队列+EventGap
+  events.rs     # EventCursor/subscribe/有界队列+LiveItem::Gap
   approvals.rs  # ApprovalRequest/scope/version/过期/失效
   workdir.rs    # 规范化/重叠判定/准入
   agent.rs      # AgentFactory/AgentCapabilities/WorkerHandle/WorkerSpec + AcpStubFactory
@@ -471,28 +492,43 @@ src/
 ```
 
 依赖：仅 `serde`、`serde_json`（均 workspace 已有版本线）。无 tokio/gtk/rutis。
-单元测试覆盖：唯一所有者冲突与查询、崩溃窗口注入（W1/W4/W5）、未知执行不重派、
+单元测试覆盖：唯一所有者冲突与查询、崩溃窗口注入、未知执行不重派、
 控制会话退出取消传播、观察退出不取消、事件游标续读不丢事件、审批版本/过期/失效、
 目录规范化重叠拒绝。
+
+集成测试（`tests/kernel.rs`）覆盖的崩溃窗口与语义：
+
+- W0（意图写入前：无 Dispatch 记录、幂等键未消耗，可安全重试）
+- W1（Intent 落盘、spawn 前）→ reconcile → `NeedsReview`，不重派
+- W4（Running）→ `NeedsReview` → `resolve_review(ConfirmedExited)` → 新 DispatchId
+- W5（结果已产生、终态未写）→ `NeedsReview`，不自动结算
+- W6（终态已写、事件缺口）→ 拒绝打开（`StoreError::Corrupt`）
+- 取消语义：取消 Dispatch 失效其待审批（版本递增、迟到批准被拒）；取消后迟到
+  Result 记 `LateEventDropped` 并转 `NeedsReview`（不结算）；零 Dispatch 的 Run
+  取消可达 `Cancelled`；`shutdown()` 拒绝新工作并如实记录未确认取消
+- 幂等键跨实体复用返回 `IdempotencyConflict`；短生命周期 Observer 命令按显式
+  id 取消/裁决且不获得归属；终态 Run 拒绝新任务
 
 ## 12. 接口签名速查（骨架实现）
 
 ```rust
-let kernel = Kernel::open(&data_dir)?;               // acquire+load+reconcile
+let kernel = Kernel::open(&data_dir, factories, KernelConfig::default())?; // acquire+load+reconcile
 let owner = kernel.owner_info();
 let ctl  = kernel.control_session();                  // SessionHandle
 let obs  = kernel.observer_session();
 
 let run = kernel.create_run(&ctl, "goal", key("run-1"))?;
-let task = kernel.add_task(&ctl, run, TaskSpec{ prompt, workdir, agent:"acp", .. }, key("t-1"))?;
-let d = kernel.dispatch(&ctl, task, key("d-1"))?;      // Intent 落盘后才 spawn
+let task = kernel.add_task(&ctl, &run, TaskSpec{ prompt, workdir, agent_factory:"acp", .. }, key("t-1"))?;
+let d = kernel.dispatch(&ctl, &task, key("d-1"))?;    // Intent 落盘后才 spawn
 
-kernel.request_cancel(&ctl, CancelTarget::Run(run));
-kernel.resolve_review(&ctl, d, ReviewVerdict::ConfirmedExited)?; // 允许新 DispatchId 重试
+kernel.cancel_run(&ctl, &run)?;                       // 或 obs + 显式 run_id
+kernel.cancel_dispatch(&ctl, &d)?;                    // 或 obs + 显式 dispatch_id
+kernel.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited)?; // 允许新 DispatchId 重试
 
-let pending = kernel.list_pending_approvals(&obs)?;
-kernel.respond_approval(&obs, pending[0].id, pending[0].grant_version, ApprovalDecision::Allow)?;
+let pending = kernel.list_pending_approvals(&obs);
+kernel.respond_approval(&obs, &pending[0].id, pending[0].grant_version, true)?;
+kernel.revoke_approval(&ctl, &pending[0].id, "user revoked")?;
 
 let mut cur = EventCursor(0);
-loop { for e in kernel.events_since(cur) { /* ... */ cur = e.cursor_next(); } }
+loop { for e in kernel.events_since(cur) { /* ... */ cur = e.next_cursor(); } }
 ```

@@ -4,6 +4,7 @@
 
 use eb_kernel::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,11 +39,14 @@ fn factory() -> Arc<FakeFactory> {
 }
 
 fn open(dir: &Path, f: Arc<FakeFactory>) -> Kernel {
-    Kernel::open(dir, vec![f], KernelConfig {
+    open_with(dir, f, KernelConfig {
         cancel_grace: Duration::from_millis(80),
         ..KernelConfig::default()
     })
-    .unwrap()
+}
+
+fn open_with(dir: &Path, f: Arc<FakeFactory>, config: KernelConfig) -> Kernel {
+    Kernel::open(dir, vec![f], config).unwrap()
 }
 
 fn task_spec(dir: &Path) -> TaskSpec {
@@ -51,6 +55,7 @@ fn task_spec(dir: &Path) -> TaskSpec {
         workdir: dir.to_path_buf(),
         agent_factory: "fake".into(),
         read_only: false,
+        requires_approval: false,
         meta: serde_json::Value::Null,
     }
 }
@@ -133,8 +138,15 @@ fn dispatch_persists_intent_then_runs_to_settlement() {
     ));
     let task_rec = k.task(&task).unwrap();
     assert_eq!(task_rec.status, TaskStatus::Settled);
-    let worker = k.worker(&k.get_dispatch(&d).unwrap().worker).unwrap();
-    assert_eq!(worker.status, WorkerStatus::Exited);
+    // Exit proof is a separate event from the result: wait for it instead of
+    // assuming the two arrive in one step.
+    assert!(wait_for(
+        || k.get_dispatch(&d)
+            .and_then(|d| k.worker(&d.worker))
+            .map(|w| w.status == WorkerStatus::Exited)
+            .unwrap_or(false),
+        Duration::from_secs(5)
+    ));
     drop(ctl);
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
@@ -331,7 +343,11 @@ fn control_session_close_cancels_its_run() {
         || k.get_dispatch(&d).unwrap().status == DispatchStatus::Cancelled,
         Duration::from_secs(5)
     ));
-    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelled);
+    // The run closes once every attempt is terminal — a separate step.
+    assert!(wait_for(
+        || k.run(&run).unwrap().status == RunStatus::Cancelled,
+        Duration::from_secs(5)
+    ));
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
@@ -418,8 +434,8 @@ fn approval_persists_pending_and_answers_with_version() {
 }
 
 #[test]
-fn unanswered_approval_expires_without_client() {
-    let dir = tmpdir("appr-exp");
+fn pending_approval_is_invalidated_when_its_control_session_closes() {
+    let dir = tmpdir("appr-close");
     let f = factory();
     f.push_script(vec![
         FakeStep::Ask(ApprovalScope {
@@ -438,11 +454,56 @@ fn unanswered_approval_expires_without_client() {
         || !k.list_pending_approvals(&ctl).is_empty(),
         Duration::from_secs(3)
     ));
-    // ask_approval ttl is 30s in FakeStep::Ask — too long for a test. Instead
-    // verify the record exists and control-session close invalidates it.
     let appr = k.list_pending_approvals(&ctl)[0].clone();
     ctl.close();
     assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Invalidated);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn unanswered_approval_expires_at_the_configured_ttl() {
+    let dir = tmpdir("appr-exp");
+    let f = factory();
+    f.push_script(vec![
+        FakeStep::Ask(ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: None,
+            description: String::new(),
+        }),
+        FakeStep::Emit(vec![WorkerEvent::Exited { code: Some(0) }]),
+    ]);
+    let k = open_with(&dir, f, KernelConfig {
+        cancel_grace: Duration::from_millis(80),
+        approval_ttl: Duration::from_millis(50),
+        ..KernelConfig::default()
+    });
+    let ctl = k.control_session();
+    let work = tmpdir("work-appr-ttl");
+    let (_run, task) = run_task(&k, &ctl, &work, "at");
+    let _d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-at")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&ctl)[0].clone();
+    // The worker asked for 30s; the operator ceiling wins.
+    assert!(appr.expires_at_ms - appr.created_at_ms <= 50);
+    assert!(wait_for(
+        || k.approval(&appr.id).map(|a| a.status == ApprovalStatus::Expired).unwrap_or(false),
+        Duration::from_secs(3)
+    ));
+    // Nobody answered, so nothing was granted — and a late answer is refused.
+    assert!(k.respond_approval(&ctl, &appr.id, appr.grant_version, true).is_err());
+    // The record flips before its event is appended: wait for the event.
+    assert!(wait_for(
+        || k.events_since(EventCursor(0)).iter().any(|e| matches!(
+            &e.event,
+            KernelEvent::ApprovalResolved { decision, .. } if decision == "expired"
+        )),
+        Duration::from_secs(3)
+    ));
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
@@ -511,7 +572,7 @@ fn cursor_resume_never_loses_events_across_reopen() {
     let k = open(&dir, f);
     let ctl = k.control_session();
     let work = tmpdir("work-cur");
-    let (_run, task) = run_task(&k, &ctl, &work, "e1");
+    let (run, task) = run_task(&k, &ctl, &work, "e1");
     let cursor = k.latest_cursor();
     let d = k.dispatch(&ctl, &task, IdempotencyKey::new("de1")).unwrap();
     // Wait for the settle EVENT, not just the status flip — the status is
@@ -520,10 +581,21 @@ fn cursor_resume_never_loses_events_across_reopen() {
         || k.events_since(cursor).iter().any(|e| matches!(e.event, KernelEvent::DispatchSettled { .. })),
         Duration::from_secs(5)
     ));
+    // Quiescent once the worker's exit proof is in the LOG: it is the last
+    // event of this flow, so a re-read from the same cursor is stable.
+    assert!(wait_for(
+        || k.events_since(cursor).iter().any(|e| matches!(
+            &e.event,
+            KernelEvent::WorkerTransition { to: WorkerStatus::Exited, .. }
+        )),
+        Duration::from_secs(5)
+    ));
 
     let after = k.events_since(cursor);
     assert!(after.iter().any(|e| matches!(e.event, KernelEvent::DispatchIntent { .. })));
     assert!(after.iter().any(|e| matches!(e.event, KernelEvent::DispatchSettled { .. })));
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Succeeded);
+    assert!(k.run(&run).unwrap().status.is_terminal());
     // Seqs are contiguous and ordered.
     for w in after.windows(2) {
         assert_eq!(w[0].seq + 1, w[1].seq);
@@ -626,4 +698,672 @@ fn observer_cannot_mutate_and_control_drop_cancels_run() {
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- short-lived command sessions (P0.1) ----------
+
+#[test]
+fn short_lived_observer_command_acts_on_an_explicit_id_and_owns_nothing() {
+    let dir = tmpdir("obs-cmd");
+    let f = factory();
+    f.push_script(vec![FakeStep::WaitThen {
+        ms: 60_000,
+        on_done: vec![WorkerEvent::Exited { code: Some(130) }],
+    }]);
+    f.push_script(vec![FakeStep::WaitThen {
+        ms: 60_000,
+        on_done: vec![WorkerEvent::Exited { code: Some(130) }],
+    }]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let other = k.control_session();
+    let work = tmpdir("work-obs-cmd");
+    let work2 = tmpdir("work-obs-cmd2");
+    let run = k.create_run(&ctl, "g", IdempotencyKey::new("oc-run")).unwrap();
+    let t1 = k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("oc-t1")).unwrap();
+    let t2 = k.add_task(&ctl, &run, task_spec(&work2), IdempotencyKey::new("oc-t2")).unwrap();
+    let d1 = k.dispatch(&ctl, &t1, IdempotencyKey::new("oc-d1")).unwrap();
+    let d2 = k.dispatch(&ctl, &t2, IdempotencyKey::new("oc-d2")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d1).unwrap().status == DispatchStatus::Running
+            && k.get_dispatch(&d2).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    // A second control session must not reach into a run it does not own.
+    assert!(matches!(
+        k.cancel_dispatch(&other, &d1),
+        Err(KernelError::Forbidden(_))
+    ));
+
+    // The short-lived CLI/MCP path: explicit id, no ownership acquired.
+    let obs = k.observer_session();
+    k.cancel_dispatch(&obs, &d1).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d1).unwrap().status == DispatchStatus::Cancelled,
+        Duration::from_secs(5)
+    ));
+    drop(obs);
+    // One command returning must not cancel anything else.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(k.get_dispatch(&d2).unwrap().status, DispatchStatus::Running);
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Active);
+
+    // Observers still cannot create work.
+    let obs2 = k.observer_session();
+    assert!(matches!(
+        k.create_run(&obs2, "g", IdempotencyKey::new("oc-obs-run")),
+        Err(KernelError::NeedsControl(_))
+    ));
+    assert!(matches!(
+        k.add_task(&obs2, &run, task_spec(&work), IdempotencyKey::new("oc-obs-task")),
+        Err(KernelError::NeedsControl(_))
+    ));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+    std::fs::remove_dir_all(&work2).ok();
+}
+
+// ---------- cancellation semantics (P0.1 / P0.3) ----------
+
+#[test]
+fn cancelling_a_dispatch_invalidates_its_pending_approvals() {
+    let dir = tmpdir("cancel-appr");
+    let f = factory();
+    f.push_script(vec![
+        FakeStep::Ask(ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: None,
+            description: "write file".into(),
+        }),
+        FakeStep::Emit(vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "wrote".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ]),
+    ]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-cancel-appr");
+    let (_run, task) = run_task(&k, &ctl, &work, "ca1");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-ca1")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&ctl)[0].clone();
+    let stale_version = appr.grant_version;
+
+    k.cancel_dispatch(&ctl, &d).unwrap();
+
+    // The pending request dies with the attempt and its version is bumped.
+    let rec = k.approval(&appr.id).unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.grant_version > stale_version);
+    // A late answer — old or new version — must not release the worker.
+    assert!(k.respond_approval(&ctl, &appr.id, stale_version, true).is_err());
+    assert!(k.respond_approval(&ctl, &appr.id, rec.grant_version, true).is_err());
+    // And the attempt never settles as a success.
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status != DispatchStatus::Running,
+        Duration::from_secs(5)
+    ));
+    assert_ne!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Succeeded);
+    assert_ne!(k.task(&task).unwrap().status, TaskStatus::Settled);
+    assert!(k
+        .events_since(EventCursor(0))
+        .iter()
+        .any(|e| matches!(e.event, KernelEvent::ApprovalInvalidated { .. })));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn cancelling_a_run_without_dispatches_reaches_cancelled() {
+    let dir = tmpdir("empty-cancel");
+    let k = open(&dir, factory());
+    let ctl = k.control_session();
+    let work = tmpdir("work-empty");
+    let (run, task) = run_task(&k, &ctl, &work, "ec");
+
+    k.cancel_run(&ctl, &run).unwrap();
+
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelled);
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::Cancelled);
+    assert!(k
+        .events_since(EventCursor(0))
+        .iter()
+        .any(|e| matches!(e.event, KernelEvent::TaskTransition { .. })));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn late_result_after_cancel_is_dropped_and_reviewed_not_settled() {
+    let dir = tmpdir("late-result");
+    let f = factory();
+    f.push_script(vec![FakeStep::WaitThen {
+        ms: 60_000,
+        on_done: vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "too late".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ],
+    }]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-late");
+    let (run, task) = run_task(&k, &ctl, &work, "lr");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-lr")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    k.cancel_dispatch(&ctl, &d).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status != DispatchStatus::CancelRequested,
+        Duration::from_secs(5)
+    ));
+
+    let rec = k.get_dispatch(&d).unwrap();
+    assert_ne!(rec.status, DispatchStatus::Succeeded);
+    assert_eq!(rec.status, DispatchStatus::NeedsReview);
+    assert!(rec.outcome.is_none());
+    assert_ne!(k.task(&task).unwrap().status, TaskStatus::Settled);
+    // Only the dispatch was cancelled; a run with an unreviewed attempt must
+    // not be reported as finished.
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Active);
+    assert!(wait_for(
+        || k.events_since(EventCursor(0))
+            .iter()
+            .any(|e| matches!(e.event, KernelEvent::LateEventDropped { .. })),
+        Duration::from_secs(5)
+    ));
+    let late = k
+        .events_since(EventCursor(0))
+        .iter()
+        .filter(|e| matches!(e.event, KernelEvent::LateEventDropped { .. }))
+        .count();
+    assert_eq!(late, 1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- idempotency ownership ----------
+
+#[test]
+fn idempotency_key_reused_across_entities_is_a_conflict() {
+    let dir = tmpdir("idem-conflict");
+    let f = factory();
+    f.push_script(vec![FakeStep::WaitThen { ms: 60_000, on_done: vec![] }]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-idem-conflict");
+    let (run, t1) = run_task(&k, &ctl, &work, "ic1");
+    let t2 = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-ic2"))
+        .unwrap();
+
+    let d1 = k.dispatch(&ctl, &t1, IdempotencyKey::new("same-key")).unwrap();
+    // Same key on another task must NOT replay another task's dispatch.
+    let err = k.dispatch(&ctl, &t2, IdempotencyKey::new("same-key")).unwrap_err();
+    assert!(matches!(err, KernelError::IdempotencyConflict { .. }), "{err}");
+    assert_eq!(k.task(&t2).unwrap().status, TaskStatus::Ready);
+    assert!(k.get_dispatch(&d1).is_some());
+
+    // The same key bound to another entity kind is a conflict everywhere.
+    assert!(matches!(
+        k.create_run(&ctl, "g", IdempotencyKey::new("same-key")),
+        Err(KernelError::IdempotencyConflict { .. })
+    ));
+    assert!(matches!(
+        k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("same-key")),
+        Err(KernelError::IdempotencyConflict { .. })
+    ));
+
+    // A genuine replay still returns the original entity.
+    assert_eq!(k.dispatch(&ctl, &t1, IdempotencyKey::new("same-key")).unwrap(), d1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- shutdown ----------
+
+/// Factory whose worker never confirms a cancel, never proves an exit and
+/// keeps its event sink open, so the driver cannot observe a closed channel.
+struct StuckFactory {
+    spawned: Arc<AtomicUsize>,
+    reaped: Arc<AtomicUsize>,
+}
+
+struct StuckHandle;
+
+impl WorkerHandle for StuckHandle {
+    fn cancel(&self) {}
+    fn poll_exit(&self) -> WorkerLiveness {
+        WorkerLiveness::Running
+    }
+}
+
+impl AgentFactory for StuckFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        std::mem::forget(sink);
+        Ok(Box::new(StuckHandle))
+    }
+    fn reap_orphans(&self, _data_dir: &Path) {
+        self.reaped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn stuck_factory() -> Arc<StuckFactory> {
+    Arc::new(StuckFactory {
+        spawned: Arc::new(AtomicUsize::new(0)),
+        reaped: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+#[test]
+fn shutdown_refuses_new_work_and_records_unconfirmed_cancels() {
+    let dir = tmpdir("shutdown");
+    let f = stuck_factory();
+    let k = Kernel::open(&dir, vec![f.clone()], KernelConfig {
+        cancel_grace: Duration::from_millis(150),
+        ..KernelConfig::default()
+    })
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-shutdown");
+    let (run, task) = run_task(&k, &ctl, &work, "sd");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-sd")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    let started = Instant::now();
+    k.shutdown();
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "shutdown returned after {:?}",
+        started.elapsed()
+    );
+
+    // Unconfirmed cancels are recorded, not left dangling in CancelRequested.
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+    let worker = k.worker(&k.get_dispatch(&d).unwrap().worker).unwrap();
+    assert_eq!(worker.status, WorkerStatus::CancelUnconfirmed);
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelling);
+
+    // A stopping kernel admits no new work and spawns nothing.
+    assert!(matches!(
+        k.create_run(&ctl, "g", IdempotencyKey::new("after-run")),
+        Err(KernelError::ShuttingDown(_))
+    ));
+    assert!(matches!(
+        k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("after-task")),
+        Err(KernelError::ShuttingDown(_))
+    ));
+    assert!(matches!(
+        k.dispatch(&ctl, &task, IdempotencyKey::new("after-dispatch")),
+        Err(KernelError::ShuttingDown(_))
+    ));
+    assert_eq!(f.spawned.load(Ordering::SeqCst), 1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn reconcile_calls_the_factory_orphan_reaper() {
+    let dir = tmpdir("reap-orphans");
+    let (_run, _task, _dispatch) =
+        seed_crashed(&dir, DispatchStatus::Intent, WorkerStatus::Registered);
+    let f = stuck_factory();
+    let k = Kernel::open(&dir, vec![f.clone()], KernelConfig::default()).unwrap();
+    assert_eq!(f.reaped.load(Ordering::SeqCst), 1);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- run completion ----------
+
+#[test]
+fn run_completes_when_every_task_settles() {
+    let dir = tmpdir("complete");
+    let f = factory();
+    f.push_script(ok_steps());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-complete");
+    let (run, task) = run_task(&k, &ctl, &work, "cp");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-cp")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
+        Duration::from_secs(5)
+    ));
+    assert!(wait_for(
+        || k.run(&run).unwrap().status == RunStatus::Completed,
+        Duration::from_secs(3)
+    ));
+    // Closing the control session must not turn a finished run into Cancelled.
+    ctl.close();
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Completed);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn terminal_run_refuses_new_tasks_and_dispatches() {
+    let dir = tmpdir("terminal-run");
+    let f = factory();
+    f.push_script(ok_steps());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-terminal");
+    let (run, task) = run_task(&k, &ctl, &work, "tr");
+    k.dispatch(&ctl, &task, IdempotencyKey::new("d-tr")).unwrap();
+    assert!(wait_for(
+        || k.run(&run).unwrap().status == RunStatus::Completed,
+        Duration::from_secs(5)
+    ));
+
+    // `Completed` is terminal: new work needs a new run, never a silent
+    // append to a finished one.
+    assert!(matches!(
+        k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("t-tr2")),
+        Err(KernelError::Forbidden(_))
+    ));
+    let run2 = k.create_run(&ctl, "g2", IdempotencyKey::new("run-tr2")).unwrap();
+    let t2 = k.add_task(&ctl, &run2, task_spec(&work), IdempotencyKey::new("t-tr3")).unwrap();
+    assert!(k.dispatch(&ctl, &t2, IdempotencyKey::new("d-tr3")).is_ok());
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- capabilities & approval scope ----------
+
+#[test]
+fn task_requiring_approval_is_refused_without_the_capability() {
+    let dir = tmpdir("nocap");
+    let f = Arc::new(FakeFactory::new(AgentCapabilities {
+        permission_approval: false,
+        ..caps()
+    }));
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-nocap");
+    let run = k.create_run(&ctl, "g", IdempotencyKey::new("nc-run")).unwrap();
+    let mut spec = task_spec(&work);
+    spec.requires_approval = true;
+    let task = k.add_task(&ctl, &run, spec, IdempotencyKey::new("nc-task")).unwrap();
+
+    let err = k.dispatch(&ctl, &task, IdempotencyKey::new("nc-d")).unwrap_err();
+    match err {
+        KernelError::UnsupportedCapability { missing, .. } => {
+            assert_eq!(missing, "permission_approval")
+        }
+        other => panic!("expected UnsupportedCapability, got {other}"),
+    }
+    // Refused before any intent was persisted.
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::Ready);
+    assert!(k.pending_reviews().is_empty());
+
+    // A task that needs no approval still dispatches on the same factory.
+    let t2 = k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("nc-task2")).unwrap();
+    assert!(k.dispatch(&ctl, &t2, IdempotencyKey::new("nc-d2")).is_ok());
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn granted_scope_is_reused_within_the_same_dispatch_only() {
+    let dir = tmpdir("scope-reuse");
+    let f = factory();
+    let scope = ApprovalScope {
+        tool_class: "fs.write".into(),
+        path_prefix: Some(PathBuf::from("/w")),
+        description: String::new(),
+    };
+    f.push_script(vec![
+        FakeStep::Ask(scope.clone()),
+        FakeStep::Ask(scope.clone()),
+        FakeStep::Emit(vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "ok".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ]),
+    ]);
+    f.push_script(vec![
+        FakeStep::Ask(scope.clone()),
+        FakeStep::Emit(vec![WorkerEvent::Exited { code: Some(0) }]),
+    ]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-scope");
+    let (run, task) = run_task(&k, &ctl, &work, "sr1");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-sr1")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let first = k.list_pending_approvals(&ctl)[0].clone();
+    k.respond_approval(&ctl, &first.id, first.grant_version, true).unwrap();
+
+    // The second ask of the SAME attempt is covered: no new Pending record.
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
+        Duration::from_secs(5)
+    ));
+    let events = k.events_since(EventCursor(0));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, KernelEvent::ApprovalRequested { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(
+        |e| matches!(&e.event, KernelEvent::ApprovalResolved { decision, .. } if decision == "scope_reuse")
+    ));
+
+    // A NEW attempt must authorize again — grants never cross dispatches.
+    // The first run is Completed now, so the retry lives in its own run.
+    assert!(wait_for(
+        || k.run(&run).unwrap().status == RunStatus::Completed,
+        Duration::from_secs(3)
+    ));
+    let work2 = tmpdir("work-scope2");
+    assert!(matches!(
+        k.add_task(&ctl, &run, task_spec(&work2), IdempotencyKey::new("t-sr2-done")),
+        Err(KernelError::Forbidden(_))
+    ));
+    let run2 = k.create_run(&ctl, "g2", IdempotencyKey::new("run-sr2")).unwrap();
+    let task2 = k
+        .add_task(&ctl, &run2, task_spec(&work2), IdempotencyKey::new("t-sr2"))
+        .unwrap();
+    let d2 = k.dispatch(&ctl, &task2, IdempotencyKey::new("d-sr2")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let second = k.list_pending_approvals(&ctl)[0].clone();
+    assert_eq!(second.dispatch, d2);
+    assert_ne!(second.id, first.id);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+    std::fs::remove_dir_all(&work2).ok();
+}
+
+#[test]
+fn revoked_grant_is_invalidated_and_cannot_be_answered() {
+    let dir = tmpdir("revoke");
+    let f = factory();
+    f.push_script(vec![
+        FakeStep::Ask(ApprovalScope {
+            tool_class: "terminal.exec".into(),
+            path_prefix: None,
+            description: String::new(),
+        }),
+        FakeStep::Emit(vec![WorkerEvent::Exited { code: Some(0) }]),
+    ]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-revoke");
+    let (_run, task) = run_task(&k, &ctl, &work, "rv");
+    let _d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-rv")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&ctl).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&ctl)[0].clone();
+    k.respond_approval(&ctl, &appr.id, appr.grant_version, true).unwrap();
+    assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Granted);
+
+    k.revoke_approval(&ctl, &appr.id, "user revoked").unwrap();
+    let rec = k.approval(&appr.id).unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Invalidated);
+    assert!(rec.grant_version > appr.grant_version);
+    // Revoking twice is a no-op, and the revoked grant is not answerable.
+    k.revoke_approval(&ctl, &appr.id, "again").unwrap();
+    assert!(k.respond_approval(&ctl, &appr.id, appr.grant_version, true).is_err());
+    assert!(k
+        .events_since(EventCursor(0))
+        .iter()
+        .any(|e| matches!(e.event, KernelEvent::ApprovalInvalidated { .. })));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- crash windows W0 / W5 / W6 ----------
+
+/// Seed a run + task with NO dispatch and no idempotency entry: the W0 shape
+/// (crash before the intent write).
+fn seed_run_and_task(dir: &Path) -> (RunId, TaskId) {
+    let run = RunId::new();
+    let task = TaskId::new();
+    {
+        let mut store = Store::open(dir).unwrap();
+        store.state.runs.push(RunRecord {
+            id: run.clone(),
+            goal: "crashed before intent".into(),
+            control_session: SessionId::new(),
+            status: RunStatus::Active,
+            frozen: false,
+            created_at_ms: 1,
+        });
+        store.state.tasks.push(TaskRecord {
+            id: task.clone(),
+            run: run.clone(),
+            spec: task_spec(&tmpdir("seed-work-w0")),
+            status: TaskStatus::Ready,
+            block_reason: None,
+            result: None,
+            created_at_ms: 1,
+        });
+        store.persist().unwrap();
+    }
+    let fake_owner = serde_json::json!({
+        "owner_id": "own_deadbeef",
+        "pid": 0x3fffffff_u32,
+        "started_at_ms": 1,
+        "protocol_version": 1,
+    });
+    std::fs::write(dir.join("owner.lock"), fake_owner.to_string()).unwrap();
+    (run, task)
+}
+
+#[test]
+fn crash_before_intent_write_leaves_key_unconsumed_and_retryable() {
+    let dir = tmpdir("w0");
+    let (run, task) = seed_run_and_task(&dir);
+    let f = factory();
+    f.push_script(ok_steps());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    k.resume_control(&ctl, &run).unwrap();
+
+    // No dispatch record and no consumed key: the retry is a clean first try.
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("w0-key")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Succeeded,
+        Duration::from_secs(5)
+    ));
+    assert!(k.pending_reviews().is_empty());
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn crash_after_result_before_terminal_write_is_reviewed_not_settled() {
+    let dir = tmpdir("w5");
+    let (run, task, dispatch) =
+        seed_crashed(&dir, DispatchStatus::Running, WorkerStatus::Running);
+    // The result already exists (side effects may have happened) but the
+    // terminal status was never written.
+    {
+        let mut store = Store::open(&dir).unwrap();
+        let d = store.dispatch_mut(&dispatch).unwrap();
+        d.outcome = Some(DispatchOutcome::Succeeded {
+            output: "side effect already happened".into(),
+        });
+        store.persist().unwrap();
+    }
+
+    let k = open(&dir, factory());
+    assert_eq!(k.get_dispatch(&dispatch).unwrap().status, DispatchStatus::NeedsReview);
+    assert_ne!(k.task(&task).unwrap().status, TaskStatus::Settled);
+    assert_eq!(k.pending_reviews().len(), 1);
+
+    let ctl = k.control_session();
+    k.resume_control(&ctl, &run).unwrap();
+    k.resolve_review(&ctl, &dispatch, ReviewVerdict::ConfirmedExited).unwrap();
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::Ready);
+    let d2 = k.dispatch(&ctl, &task, IdempotencyKey::new("w5-retry")).unwrap();
+    assert_ne!(d2, dispatch);
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn event_log_gap_refuses_to_open_instead_of_replaying() {
+    let dir = tmpdir("w6");
+    let (_run, _task, dispatch) =
+        seed_crashed(&dir, DispatchStatus::Succeeded, WorkerStatus::Exited);
+    {
+        let mut store = Store::open(&dir).unwrap();
+        let d = store.dispatch_mut(&dispatch).unwrap();
+        d.outcome = Some(DispatchOutcome::Succeeded { output: "ok".into() });
+        store.persist().unwrap();
+        store.append_event(KernelEvent::StoreError { message: "second".into() }).unwrap();
+    }
+    // Terminal state is on disk but the log lost a line: a seq gap.
+    let path = dir.join("events.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    std::fs::write(&path, lines[1..].join("\n") + "\n").unwrap();
+
+    let err = Kernel::open(&dir, vec![factory()], KernelConfig::default()).unwrap_err();
+    assert!(matches!(err, KernelError::Store(StoreError::Corrupt(_))), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
 }

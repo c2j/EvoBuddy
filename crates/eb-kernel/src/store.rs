@@ -64,6 +64,10 @@ pub struct TaskSpec {
     /// Read-only workers may share a directory with other read-only workers.
     #[serde(default)]
     pub read_only: bool,
+    /// The worker will ask for permission decisions mid-turn. Dispatching such
+    /// a task requires a factory that declares `permission_approval`.
+    #[serde(default)]
+    pub requires_approval: bool,
     #[serde(default)]
     pub meta: serde_json::Value,
 }
