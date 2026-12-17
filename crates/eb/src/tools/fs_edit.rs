@@ -291,3 +291,64 @@ Requires permission; deleting is gated separately from writing."
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(root: &Path, args: serde_json::Value) -> Vec<String> {
+        let (sink, stream) = eb_api::AgentSink::channel();
+        let mut jobs = JobTable::default();
+        let mut ask = |_class: &str, _title: &str| PermissionDecision::Cancelled;
+        let mut ctx = ToolContext {
+            root,
+            sink: &sink,
+            jobs: &mut jobs,
+        };
+        let result = ReplaceInFile.run(&args, &mut ctx, &mut ask);
+        assert!(result.contains("replaced"), "{result}");
+        let mut headers = Vec::new();
+        while let Ok(event) = stream.try_recv() {
+            if let eb_api::AgentEvent::Block {
+                block: eb_api::model::Block::Diff { lines, .. },
+            } = event
+            {
+                headers.extend(lines.iter().filter_map(|line| match line {
+                    eb_api::model::DiffLine::Context(text) => Some(text.clone()),
+                    _ => None,
+                }));
+            }
+        }
+        headers
+    }
+
+    /// Review locates a change from the block the tool reported, so the
+    /// report has to say where the edit landed: a pure deletion leaves
+    /// nothing to match in the new version, and repeated new text matches in
+    /// several places.
+    #[test]
+    fn a_reported_edit_names_the_line_it_landed_on() {
+        let root = std::env::temp_dir().join("eb-fs-edit-lines");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+
+        let deleted = edit(
+            &root,
+            serde_json::json!({ "path": "a.txt", "old_string": "three\n", "new_string": "" }),
+        );
+        assert_eq!(deleted, ["@@ -3,1 +3,0 @@"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\ntwo\nfour\n"
+        );
+
+        let replaced = edit(
+            &root,
+            serde_json::json!({ "path": "a.txt", "old_string": "two\n", "new_string": "TWO\n" }),
+        );
+        assert_eq!(replaced, ["@@ -2,1 +2,1 @@"]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

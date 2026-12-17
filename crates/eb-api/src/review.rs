@@ -1555,6 +1555,152 @@ mod tests {
         assert_eq!(event.notice(), None);
     }
 
+    /// Probe p4: one turn writes a file and then edits it. The edit owns its
+    /// diff; the write keeps its own empty state instead of borrowing the
+    /// edit's text just because the two share a path and a turn.
+    #[test]
+    fn two_changes_to_one_file_in_one_turn_keep_their_own_diff() {
+        let root = tempdir("pairing");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn main() {\n    let v = 1;\n}\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        // write_file: a touch and no diff card.
+        report(&mut app, task, "src/a.rs", FileAction::Write);
+        // replace_in_file: its own touch, then its diff card.
+        std::fs::write(root.join("src/a.rs"), "fn main() {\n    let v = 2;\n}\n").unwrap();
+        report(&mut app, task, "src/a.rs", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "src/a.rs",
+                    vec![
+                        DiffLine::Context("fn main() {".into()),
+                        DiffLine::Remove("    let v = 1;".into()),
+                        DiffLine::Add("    let v = 2;".into()),
+                        DiffLine::Context("}".into()),
+                    ],
+                ),
+            },
+        );
+
+        let files = app.review_files(task);
+        assert_eq!(files.len(), 1, "one file, two changes");
+        let events = &files[0].events;
+        assert_eq!(events.len(), 2, "the write and the edit are two events");
+        assert!(
+            !events[0].has_text(),
+            "the write must not borrow the edit's diff"
+        );
+        assert!(!events[0].jump.is_allowed());
+        assert!(events[1].has_text(), "the edit owns its diff");
+        let target = events[1].jump.target().expect("the edit can jump");
+        assert_eq!((target.start_line, target.end_line), (1, 3));
+    }
+
+    /// Probe p2: a granted file's snapshot taken before the change still
+    /// holds the bytes the change started from. It is the baseline, never the
+    /// target — and only a snapshot loaded after the report may bind a mark.
+    #[test]
+    fn a_granted_snapshot_from_before_the_change_cannot_vouch_for_the_target() {
+        let root = tempdir("granted-root");
+        let outside = tempdir("granted-outside");
+        let path = outside.join("secret.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+
+        let canonical = files::resolve_reported(&root, &path.to_string_lossy()).unwrap();
+        report(&mut app, task, &path.to_string_lossy(), FileAction::Write);
+        assert!(app.grant_artifact_file(task, &canonical), "grantable");
+        app.open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend);
+        let before = app
+            .reading(task)
+            .and_then(|reading| reading.snapshot.as_ref().map(|s| s.version))
+            .expect("the file is open");
+
+        // The agent edits the authorized file and reports it.
+        std::fs::write(&path, "new\n").unwrap();
+        report(&mut app, task, &path.to_string_lossy(), FileAction::Write);
+
+        let event = last_event(&app, task);
+        assert_eq!(
+            event.target.reason().as_deref(),
+            Some(Unverified::Stale.reason().as_str()),
+            "the pre-change snapshot is not the target version"
+        );
+        assert_eq!(
+            event.baseline,
+            Baseline::Verified { version: before },
+            "the same snapshot is the baseline, not an unknown one"
+        );
+        let refusal = app
+            .mark_reviewed(task, &canonical)
+            .expect_err("a stale snapshot cannot be marked");
+        assert!(refusal.contains("查看新版"), "{refusal}");
+
+        // 「查看新版」 loads a snapshot after the report: now the target is
+        // the version the change left behind.
+        app.view_reading_latest(task, &FsBackend);
+        let after = app
+            .reading(task)
+            .and_then(|reading| reading.snapshot.as_ref().map(|s| s.version))
+            .expect("the new version is open");
+        assert_ne!(before, after);
+        let event = last_event(&app, task);
+        assert_eq!(event.target.verified().map(|v| v.version), Some(after));
+        let mark = app.mark_reviewed(task, &canonical).expect("markable");
+        assert_eq!(mark.version, after, "the mark binds the new version");
+    }
+
+    /// Probes p1/p1b: a workspace file whose object was replaced used to be
+    /// refused for good — the entry had no way back and V2 stayed disabled
+    /// even though V1 lets the user simply open the file again. Reopening
+    /// re-anchors the entry to the object that is there now, so a later
+    /// change to that path is verifiable, jumpable and markable.
+    #[test]
+    fn a_replaced_workspace_file_is_verifiable_again_once_it_is_reopened() {
+        let root = tempdir("reanchor");
+        let path = root.join("r.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+        report(&mut app, task, "r.txt", FileAction::Write);
+        let canonical = files::resolve_reported(&root, "r.txt").unwrap();
+
+        // Deleted and recreated: a different object now lives at the path.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "two\n").unwrap();
+        app.refresh_artifact_files(task);
+
+        // The user opens it again — V1 allows that, and the entry re-anchors
+        // to the object that is there now.
+        app.open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend);
+        app.refresh_artifact_files(task);
+
+        std::fs::write(&path, "two\nthree\n").unwrap();
+        report(&mut app, task, "r.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "r.txt",
+                    vec![
+                        DiffLine::Context("two".into()),
+                        DiffLine::Add("three".into()),
+                    ],
+                ),
+            },
+        );
+
+        let event = last_event(&app, task);
+        assert!(
+            event.target.verified().is_some(),
+            "a later change to the re-anchored file is verifiable"
+        );
+        assert!(event.jump.is_allowed(), "{:?}", event.jump.reason());
+        assert!(app.mark_reviewed(task, &canonical).is_ok());
+    }
+
     #[test]
     fn marking_reviewed_needs_a_verifiable_target_version() {
         let root = tempdir("mark");
@@ -1668,6 +1814,96 @@ mod tests {
             task,
             AgentEvent::Block {
                 block: diff("k.txt", vec![DiffLine::Context("let x = 1;".into())]),
+            },
+        );
+
+        let event = one_event(&app, task);
+        assert!(!event.jump.is_allowed());
+        assert!(event.jump.reason().unwrap().contains("多处匹配"));
+    }
+
+    /// Probe p3b: an edit that only deletes lines leaves nothing in the
+    /// target version to match, so the block can only be located by the line
+    /// the tool reported for its own edit — the line that now sits where the
+    /// removed lines began.
+    #[test]
+    fn a_pure_deletion_is_located_by_the_line_the_tool_reported() {
+        let root = tempdir("deletion");
+        std::fs::write(root.join("p.txt"), "one\ntwo\nfour\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+        report(&mut app, task, "p.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "p.txt",
+                    vec![
+                        DiffLine::Context("@@ -3,1 +3,0 @@".into()),
+                        DiffLine::Remove("three".into()),
+                    ],
+                ),
+            },
+        );
+
+        let event = one_event(&app, task);
+        assert!(event.has_text());
+        assert_eq!(event.removed, 1);
+        let target = event
+            .jump
+            .target()
+            .expect("the reported line names the gap the deletion left");
+        assert_eq!((target.start_line, target.end_line), (3, 3));
+    }
+
+    /// Probe p3d: the new text occurs more than once in the target version,
+    /// so the match alone cannot say which occurrence this change is. The
+    /// line the tool reported for its own edit breaks the tie — and a
+    /// reported line that matches nothing still refuses.
+    #[test]
+    fn repeated_new_text_is_located_by_the_line_the_tool_reported() {
+        let root = tempdir("repeated");
+        std::fs::write(root.join("q.txt"), "keep\nlet v = 2;\nlet v = 2;\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+        report(&mut app, task, "q.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "q.txt",
+                    vec![
+                        DiffLine::Context("@@ -3,1 +3,1 @@".into()),
+                        DiffLine::Remove("let v = 1;".into()),
+                        DiffLine::Add("let v = 2;".into()),
+                    ],
+                ),
+            },
+        );
+
+        let event = one_event(&app, task);
+        let target = event
+            .jump
+            .target()
+            .expect("the reported line breaks the tie between two matches");
+        assert_eq!((target.start_line, target.end_line), (3, 3));
+    }
+
+    #[test]
+    fn a_reported_line_that_matches_nothing_does_not_locate_the_change() {
+        let root = tempdir("badhint");
+        std::fs::write(root.join("s.txt"), "keep\nlet v = 2;\nlet v = 2;\n").unwrap();
+        let (mut app, task) = app_with_root(&root);
+        report(&mut app, task, "s.txt", FileAction::Write);
+        app.apply_agent_event(
+            task,
+            AgentEvent::Block {
+                block: diff(
+                    "s.txt",
+                    vec![
+                        DiffLine::Context("@@ -9,1 +9,1 @@".into()),
+                        DiffLine::Remove("let v = 1;".into()),
+                        DiffLine::Add("let v = 2;".into()),
+                    ],
+                ),
             },
         );
 

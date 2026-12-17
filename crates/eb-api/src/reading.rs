@@ -1371,8 +1371,12 @@ impl App {
         };
         reading.status = status;
         reading.snapshot = Some(snapshot);
-        // Only a snapshot this load produced carries the current clock: a
-        // kept or refused reading must stay as old as the bytes it shows.
+        // Only a snapshot this load produced carries a clock of its own, and
+        // that clock has to be strictly newer than every value observed
+        // before the load: a change reported at the clock this load started
+        // from predates these bytes. A kept or refused reading keeps the
+        // clock of the bytes it still shows.
+        self.touch();
         reading.snapshot_clock = self.read_clock;
         reading.object_replaced = object_replaced;
         self.store_reading(task_index, reading);
@@ -2827,6 +2831,84 @@ mod tests {
             assert_eq!(reading.status, ReadStatus::Ready);
             assert!(reading.snapshot.is_some(), "evicted by a doomed load");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document the host rasterizes: plain page dictionaries, one page.
+    fn pdf_bytes(pages: usize) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        for page in 0..pages {
+            out.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Page /MediaBox [0 0 200 100] >>\nendobj\n",
+                    page + 3
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
+    /// A PDF is opened as a document the panel renders, not as text: the
+    /// snapshot carries the parsed document and nothing quotable, so a
+    /// selection can never quote bytes that are not on screen.
+    #[test]
+    fn a_pdf_opens_as_a_document_without_selectable_text() {
+        let root = tempdir("pdf");
+        std::fs::write(root.join("doc.pdf"), pdf_bytes(1)).unwrap();
+        let (mut app, task) = app_with_file(&root, "doc.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("doc.pdf"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("the document is open");
+        let snapshot = reading.snapshot.as_ref().expect("a rendered snapshot");
+        let document = snapshot.pdf.as_ref().expect("a PDF snapshot keeps its document");
+        assert_eq!(document.pages(), 1);
+        assert!(snapshot.image.is_none());
+        assert!(snapshot.text().is_none(), "a rasterized page has no text");
+        assert!(!reading.quotable());
+        assert!(app
+            .quote_reading(
+                task,
+                QuoteRange {
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 0,
+                },
+            )
+            .is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A PDF cut by the read cap is never rendered: a partial document would
+    /// show pages that are not the file's, so the reading refuses with words.
+    #[test]
+    fn a_pdf_the_read_cap_cut_is_refused_with_a_reason() {
+        let root = tempdir("pdf-cut");
+        let mut bytes = pdf_bytes(2);
+        bytes.resize(600 * 1024, b'\n');
+        std::fs::write(root.join("big.pdf"), &bytes).unwrap();
+        let (mut app, task) = app_with_file(&root, "big.pdf");
+
+        let status = app.open_reading(
+            task,
+            &root.join("big.pdf"),
+            ReadIntent::AgentPreview,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Truncated));
+        let reading = app.reading(task).expect("a reading exists");
+        assert!(reading.snapshot.is_none(), "a partial PDF is never rendered");
+        assert!(reading
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("PDF")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
