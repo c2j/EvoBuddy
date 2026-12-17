@@ -20,8 +20,9 @@
 //!   unix, volume+index+creation time on Windows), used only to detect
 //!   replacement. It is not a content version: an in-place rewrite keeps
 //!   the id, a delete + recreate changes it even when the inode is
-//!   recycled. Where btime is unavailable the id is weak and granted
-//!   outside-workspace files fall back to the content stamp.
+//!   recycled. Where btime is unavailable the id is weak: the registry
+//!   reports `Present` and the read path enforces granted files by
+//!   byte-comparing freshly read content against the snapshot version.
 //!
 //! Authorization is per object, not per report: inside the task workspace
 //! the default allows preview; outside, only a user grant bound to the
@@ -93,6 +94,7 @@ pub struct ObjectId {
     /// changes it even when the inode number is reused — the signal that
     /// keeps "rewritten in place" (a new content version) distinct from
     /// "replaced" (a different object) on inode-recycling filesystems.
+    /// Caveat: on macOS `copyfile(3)` can rewrite it on copy-over-write.
     pub btime: u64,
 }
 
@@ -132,9 +134,10 @@ pub struct FileEntry {
     /// the next present object cannot prove it is the same file, even
     /// when the filesystem hands back the same inode.
     seen_missing: bool,
-    /// (size, mtime) last accepted for the live object — a content-version
-    /// hint. On weak-identity filesystems (`btime == 0`) it is also the
-    /// conservative swap signal for granted outside-workspace files.
+    /// (size, mtime secs+nsecs) last accepted for the live object — a
+    /// content-version hint only. Forgeable (`touch -r` reproduces it),
+    /// so it never decides identity; the read path byte-compares content
+    /// for weak-identity granted files instead.
     stamp: Option<(u64, i64, i64)>,
 }
 
@@ -164,8 +167,8 @@ impl FileEntry {
         self.grant
     }
 
-    /// Last accepted (size, mtime) fingerprint — the weak-identity
-    /// fallback signal for filesystems that cannot report btime.
+    /// Last accepted (size, mtime) fingerprint — a content-version hint,
+    /// never an identity decision (forgeable via `touch -r`).
     pub(crate) fn stamp(&self) -> Option<(u64, i64, i64)> {
         self.stamp
     }
@@ -177,9 +180,8 @@ pub(crate) enum Probe {
     Present {
         is_dir: bool,
         object: Option<ObjectId>,
-        /// (size, mtime) fingerprint — a content-version hint, and the
-        /// weak-identity fallback signal for granted files on
-        /// filesystems that cannot report btime.
+        /// (size, mtime secs+nsecs) fingerprint — a content-version
+        /// hint, never an identity decision.
         stamp: (u64, i64, i64),
     },
     /// Stat failed for a reason other than absence; the entry keeps its
@@ -199,15 +201,16 @@ pub(crate) fn probe(path: &Path) -> Probe {
     }
 }
 
-/// (size, mtime) of a probed file — the content-version fingerprint.
-/// Sub-second mtime precision matters: a delete+recreate within the same
-/// second must not look like the same version on weak-identity filesystems.
+/// (size, mtime) of a probed file — a content-version hint, never an
+/// identity decision (forgeable via `touch -r`). Sub-second mtime
+/// precision keeps a delete+recreate inside one second from reading as
+/// the same content version in the best-effort external-open check.
 pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64, i64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Sub-second precision matters: a delete+recreate within the same
-        // second must not look like the same object.
+        // Sub-second precision keeps a same-second recreate from reading
+        // as the same content version.
         (meta.len(), meta.mtime(), meta.mtime_nsec())
     }
     #[cfg(windows)]
@@ -227,8 +230,9 @@ pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64, i64) {
 /// the NTFS creation time as btime.
 ///
 /// Weak identity: `btime == 0` means the platform/filesystem cannot prove
-/// a recreate (no btime support). Callers then fall back to the stamp for
-/// GRANTED outside-workspace files — see [`FileRegistry::apply_probe`].
+/// a recreate (no btime support). The registry then cannot distinguish an
+/// unobserved swap from an in-place write — granted files are enforced on
+/// the read path by byte-comparing content, see [`FileRegistry::apply_probe`].
 pub(crate) fn object_id(path: &Path) -> Option<ObjectId> {
     #[cfg(unix)]
     {
@@ -286,7 +290,16 @@ fn birthtime_ns(path: &Path, meta: &std::fs::Metadata) -> u64 {
     {
         let _ = path;
         use std::os::macos::fs::MetadataExt;
-        ((meta.st_birthtime() as f64) * 1_000_000_000.0) as u64
+        // Whole seconds + nanoseconds kept apart: the f64 seconds alone
+        // cannot represent ~1.7e18 ns, and the nsec half is what
+        // distinguishes recreates inside one second.
+        //
+        // Caveat: `copyfile(3)` (what `std::fs::copy` uses) rewrites the
+        // destination's birthtime toward the SOURCE's, so a copy-over-
+        // write on the same inode reports a different btime. That reads
+        // as `Replaced` — conservative, since a copied-over file is new
+        // content of external provenance anyway.
+        (meta.st_birthtime() as u64) * 1_000_000_000 + meta.st_birthtime_nsec() as u64
     }
     #[cfg(all(
         unix,
@@ -535,6 +548,17 @@ impl FileRegistry {
         }
     }
 
+    /// Flag the entry at canonical `path` as `Replaced` without touching
+    /// `origin`/`object` — used when the read path proves the granted
+    /// object is gone but the registry has not re-observed the path yet,
+    /// so the row and later reloads report the replacement instead of
+    /// degrading to "never authorized".
+    pub(crate) fn mark_replaced_for(&mut self, path: &Path) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == *path) {
+            entry.state = ObjectState::Replaced;
+        }
+    }
+
     /// Probe the entry's path and fold the result into its object state.
     fn observe(&mut self, index: usize) {
         let path = self.entries[index].path.clone();
@@ -548,16 +572,19 @@ impl FileRegistry {
     ///
     /// Identity is (object id incl. btime, observation history) — issue
     /// #54: object identity is not a content version. The stamp is a
-    /// content-version hint that never decides identity on strong
-    /// platforms: the same object id with no observed missing period IS
-    /// the same object, however its bytes changed. On weak identity
-    /// (`btime == 0`) the stamp becomes the conservative swap signal for
-    /// GRANTED files only — see the `weak_grant_suspect` rule below.
-    /// Known limitation: an unobserved delete+recreate that reproduces
-    /// the whole object id (inode reuse inside one btime tick, or a
-    /// no-btime filesystem for workspace files) is indistinguishable;
-    /// the mitigation is that refresh/report probes do observe the
-    /// Missing→Present window whenever the swap is seen.
+    /// content-version hint that never decides identity: the same object
+    /// id with no observed missing period IS the same object, however its
+    /// bytes changed. On weak identity (`btime == 0`) an unobserved
+    /// delete+recreate that reproduces the whole object id is
+    /// indistinguishable from an in-place write — the registry cannot
+    /// see content, so it reports `Present` and keeps the grant; the
+    /// read path enforces weak-identity granted files by comparing the
+    /// freshly read bytes against the snapshot's content version
+    /// (issue #54, fix round 4). Residual limits: a same-tick recreate
+    /// can still collide on coarse-clock btime (Linux reports ~1–10 ms
+    /// ticks), and a swap to byte-identical content is undetectable —
+    /// harmless, since identical bytes carry no new information. The
+    /// stronger fd+nlink check is future work.
     fn apply_probe(&mut self, index: usize, found: Probe) {
         match found {
             Probe::Missing => {
@@ -594,29 +621,19 @@ impl FileRegistry {
                     entry.origin = Some(object);
                 }
                 entry.object = Some(object);
-                // The stamp tracks the latest observed content version in
-                // BOTH branches — a stale pre-replacement stamp must not
-                // linger and veto a later re-grant.
-                let old_stamp = entry.stamp.replace(stamp);
+                // The stamp tracks the latest observed content version
+                // in BOTH branches — a stale pre-replacement stamp must
+                // not linger and veto a later re-grant. It is a hint
+                // only; identity is the object id plus observation
+                // history (a forgeable stamp — `touch -r` reproduces
+                // size+mtime — never decides anything here).
+                entry.stamp = Some(stamp);
                 let same_object = entry.origin == Some(object);
                 // A missing period between the origin object and this one
                 // breaks continuity: even a reused inode cannot prove this
                 // is the same file, so it reads as `Replaced` (issue #54).
                 let continuous = !entry.seen_missing || !had_origin;
-                // Weak identity (`btime == 0`: filesystems without
-                // creation-time support, or platforms that cannot report
-                // one): an unobserved delete + recreate that reuses the
-                // inode is indistinguishable from an in-place write.
-                // Workspace files keep the content-version reading (same
-                // inode IS the same object); a GRANTED outside-workspace
-                // file gets the conservative one — any stamp change may
-                // be a swap, so the grant is revoked and the user must
-                // re-authorize. Better one extra grant prompt than one
-                // leaked read.
-                let weak_grant_suspect = object.btime == 0
-                    && entry.grant.is_some()
-                    && old_stamp.is_some_and(|old| old != stamp);
-                if same_object && continuous && !weak_grant_suspect {
+                if same_object && continuous {
                     entry.state = ObjectState::Present;
                     entry.seen_missing = false;
                 } else {
@@ -1168,12 +1185,35 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "two").unwrap();
         let second = object_id(&file).expect("file exists");
-        if first.btime != 0 {
-            // btime precision is filesystem-dependent (seconds on some
-            // volumes), so the recreate signal is the WHOLE object id.
-            // Inode reuse inside one btime tick is the residual weak
+        // btime is the recreate signal, and on platforms whose probe MUST
+        // report it — Linux (statx) and macOS (st_birthtime) — a zero here
+        // means the runner filesystem lacks creation times and the
+        // strong-identity path is silently dead. Fail loudly: a green CI
+        // must prove statx/st_birthtime actually returned a value. Other
+        // unixes may legitimately degrade to weak identity; they warn.
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        {
+            assert_ne!(
+                first.btime, 0,
+                "btime missing on this filesystem: {}",
+                file.display()
+            );
+            // btime precision is filesystem-dependent (coarse ticks on
+            // some volumes), so the recreate signal is the WHOLE object
+            // id. Inode reuse inside one btime tick is the residual weak
             // spot — the same class of limitation as btime == 0.
             assert_ne!(first, second, "recreate must change object identity");
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        {
+            if first.btime != 0 {
+                assert_ne!(first, second, "recreate must change object identity");
+            } else {
+                eprintln!(
+                    "warning: no btime on {} — weak identity, recreate-id check skipped",
+                    file.display()
+                );
+            }
         }
         // An in-place rewrite keeps BOTH the inode and the birth time —
         // same object, new content version.
@@ -1184,12 +1224,13 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Weak identity (`btime == 0`): the stamp is the only swap signal
-    /// left, and it is trusted ONLY for granted outside-workspace files —
-    /// a stamp change reads as a possible replacement and revokes the
-    /// grant. Workspace files keep the content-version semantics.
+    /// Weak identity (`btime == 0`): the registry sees metadata only, so
+    /// the stamp NEVER decides identity — a stamp change on the same
+    /// object id is a content version and the grant stands. Swap
+    /// detection for granted files moved to the read path, which
+    /// byte-compares freshly read content against the snapshot version.
     #[test]
-    fn weak_identity_still_protects_granted_external_files() {
+    fn weak_identity_keeps_the_grant_and_defers_to_the_read_path() {
         let root = tempdir("weak");
         let outside = tempdir("weak-out");
         let file = outside.join("f.txt");
@@ -1222,19 +1263,20 @@ mod tests {
             Access::Granted
         );
 
-        // Same weak object, CHANGED stamp: on a no-btime filesystem this
-        // may be an unobserved delete+recreate — conservative: Replaced,
-        // grant revoked, re-authorization required.
+        // Same weak object, CHANGED stamp: still the same object id with
+        // no observed missing period — a content version, grant kept.
+        // Whether the new bytes are a swap is decided when the file is
+        // actually read (byte-compare against the snapshot), not here.
         inject(
             &mut registry,
             0,
             weak,
             (stamp.0 + 1, stamp.1 + 1, stamp.2 + 1),
         );
-        assert_eq!(registry.entries()[0].state, ObjectState::Replaced);
+        assert_eq!(registry.entries()[0].state, ObjectState::Present);
         assert_eq!(
             registry.entries()[0].access(registry.root().unwrap()),
-            Access::External
+            Access::Granted
         );
 
         // A workspace file on the same weak identity keeps the

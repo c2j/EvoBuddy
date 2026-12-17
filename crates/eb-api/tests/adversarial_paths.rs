@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eb_api::files::{FileAction, FileTouch};
+use eb_api::files::{FileAction, FileTouch, ObjectState};
 use eb_api::model::{App, Workspace, WorkspaceState};
 use eb_api::reading::{FsBackend, ReadIntent, ReadStatus, SnapshotBudget};
 
@@ -83,6 +83,17 @@ fn snapshot_text(app: &App, task: usize) -> String {
             .clone(),
     )
     .unwrap()
+}
+
+/// Object state of the registry entry for `path`.
+fn entry_state(app: &App, task: usize, path: &Path) -> ObjectState {
+    app.tasks[task]
+        .files
+        .entries()
+        .iter()
+        .find(|entry| entry.path == path)
+        .expect("the path is registered")
+        .state
 }
 
 /// Review bypass (a): in-workspace file read, then the original renamed
@@ -228,4 +239,134 @@ fn dangling_symlink_reload_is_refused() {
     assert_ne!(status, Some(ReadStatus::Ready), "dangling symlink reload must refuse");
     // Old snapshot bytes stay on screen.
     assert_eq!(snapshot_text(&app, task), "body");
+}
+
+/// Review fix 2 (round 4): an UNOBSERVED swap must mark the entry
+/// `Replaced` at the first refused reload. Otherwise 「查看新版」 clicked
+/// a second time — the shell callback does not refresh the registry
+/// first — degrades to "never authorized", and the Files row keeps
+/// showing `Present`.
+#[test]
+fn unobserved_swap_stays_replaced_across_reloads() {
+    let temp = TempDir::new("repeat-reload");
+    let outside = TempDir::new("repeat-reload-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "GRANTED ORIGINAL").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    // Deleted and recreated with NO observation in between.
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, "UNGRANTED REPLACEMENT").unwrap();
+
+    let first = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(first, Some(ReadStatus::Unauthorized));
+    let detail = app.reading(task).unwrap().detail.clone().unwrap_or_default();
+    assert!(detail.contains("replaced"), "first detail was: {detail}");
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+
+    // Second 「查看新版」, still no refresh in between: same replacement
+    // notice, never "outside the workspace", entry still Replaced.
+    let second = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(second, Some(ReadStatus::Unauthorized));
+    let detail = app.reading(task).unwrap().detail.clone().unwrap_or_default();
+    assert!(detail.contains("replaced"), "second detail was: {detail}");
+    assert!(
+        !detail.contains("outside the workspace"),
+        "second detail degraded: {detail}"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(!snapshot_text(&app, task).contains("UNGRANTED REPLACEMENT"));
+}
+
+/// Rewrite `path` in place with `content` and restore its mtime — the
+/// object id (same inode, same birth time) and the whole (size, mtime)
+/// stamp triple come out identical, which is what `touch -r` gives an
+/// attacker on a filesystem that reports no btime.
+fn rewrite_restoring_mtime(path: &Path, content: &str) {
+    let mtime = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, content).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+/// Review fix 4 (round 4): on a weak-identity platform (`btime == 0`)
+/// the object id cannot prove a recreate and the stamp is forgeable, so
+/// the read path byte-compares the fresh read against the snapshot's
+/// content version. A same-size, mtime-restored replacement with
+/// different bytes must cost the grant.
+#[test]
+fn weak_identity_same_stamp_swap_with_new_bytes_needs_a_fresh_grant() {
+    let temp = TempDir::new("weak-swap");
+    let outside = TempDir::new("weak-swap-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "AAAA").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+    assert_eq!(snapshot_text(&app, task), "AAAA");
+
+    // Same size, same mtime, same object id — only the bytes differ.
+    rewrite_restoring_mtime(&file, "BBBB");
+
+    let status = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(
+        status,
+        Some(ReadStatus::Unauthorized),
+        "a forged-stamp swap must not read through the old grant"
+    );
+    let detail = app.reading(task).unwrap().detail.clone().unwrap_or_default();
+    assert!(detail.contains("replaced"), "detail was: {detail}");
+    assert!(
+        !snapshot_text(&app, task).contains("BBBB"),
+        "the replacement bytes must not be shown"
+    );
+    assert!(app.external_open_target(task).is_err());
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+}
+
+/// The other half of fix 4: byte-identical content passes the compare —
+/// a same-content swap carries no new information, so refusing it would
+/// only cost the user a pointless re-authorization.
+#[test]
+fn weak_identity_identical_bytes_reload_keeps_the_grant() {
+    let temp = TempDir::new("weak-same");
+    let outside = TempDir::new("weak-same-out");
+    let file = outside.path().join("ext.txt");
+    fs::write(&file, "AAAA").unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    rewrite_restoring_mtime(&file, "AAAA");
+
+    let status = app.view_reading_latest(task, &FsBackend);
+    assert_eq!(status, Some(ReadStatus::Ready));
+    assert_eq!(snapshot_text(&app, task), "AAAA");
+    assert!(app.external_open_target(task).is_ok());
 }

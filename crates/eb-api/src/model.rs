@@ -329,6 +329,10 @@ pub struct App {
     pub read_budget: crate::reading::SnapshotBudget,
     /// Logical clock stamping `Reading::last_viewed` for LRU eviction.
     pub read_clock: u64,
+    /// Test hook: treat every probed object as weak identity (`btime == 0`)
+    /// so the granted-file byte-compare path can be exercised on
+    /// btime-capable filesystems. Always `false` in production.
+    pub force_weak_identity: bool,
 }
 
 impl App {
@@ -365,6 +369,7 @@ impl App {
             connector_test: None,
             read_budget: crate::reading::SnapshotBudget::default(),
             read_clock: 0,
+            force_weak_identity: false,
         }
     }
 

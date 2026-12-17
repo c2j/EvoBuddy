@@ -901,11 +901,13 @@ impl App {
                     _ => true,
                 };
                 // Weak identity on a GRANTED file (`btime == 0`): the
-                // stamp is the only remaining swap signal, so it must
-                // match too. Workspace files keep object-only semantics
-                // — same inode is a content version there.
+                // stamp is forgeable (`touch -r` reproduces size+mtime),
+                // so this is only a best-effort conservative check — the
+                // reload path byte-compares content, which is the real
+                // enforcement. Erring toward refusal is the safe
+                // direction for an external open.
                 let stamp_ok = !(access == Access::Granted
-                    && now_object.is_some_and(|object| object.btime == 0))
+                    && now_object.is_some_and(|object| self.weak_identity(&object)))
                     || expected_stamp.is_none_or(|expected| expected == now_stamp);
                 if object_ok && stamp_ok {
                     Ok(path)
@@ -1054,32 +1056,35 @@ impl App {
         // a reason instead of reading something other than what was
         // authorized or shown.
         let found = files::probe(&canon);
+        // Weak identity (`btime == 0`, or the test override): the object
+        // id cannot prove a recreate, so a granted file's swap check is
+        // deferred to a byte-compare of the fresh read against the
+        // snapshot's content version below — the stamp is forgeable and
+        // decides nothing.
+        let weak_granted = access == Access::Granted
+            && matches!(
+                &found,
+                files::Probe::Present {
+                    object: Some(object),
+                    ..
+                } if self.weak_identity(object)
+            );
         if access == Access::Granted {
             let granted = entry_pos.and_then(|index| {
                 self.tasks[task_index].files.entries()[index].granted_object()
             });
             if let (Some(granted), files::Probe::Present {
-                object: Some(now),
-                stamp: now_stamp,
-                ..
+                object: Some(now), ..
             }) = (granted, &found)
             {
                 // Object identity (dev + ino + btime) is the primary
                 // signal: a stamp change on the same object is a new
                 // content version, not a replacement — the grant stands.
-                // Weak identity (`btime == 0`, no creation time on this
-                // filesystem): inode reuse makes an unobserved swap
-                // indistinguishable from an in-place write, so a granted
-                // file must ALSO match the accepted stamp — any change
-                // may be a swap and re-authorization is the fix.
-                let weak_bad = now.btime == 0
-                    && entry_pos
-                        .and_then(|index| {
-                            self.tasks[task_index].files.entries()[index].stamp()
-                        })
-                        .is_some_and(|accepted| accepted != *now_stamp);
-                if granted != *now || weak_bad {
+                // On weak identity the byte-compare after the read is
+                // the swap check instead.
+                if granted != *now {
                     self.tasks[task_index].files.clear_grant_for(&canon);
+                    self.tasks[task_index].files.mark_replaced_for(&canon);
                     return self.store_failure(
                         task_index,
                         old,
@@ -1154,6 +1159,37 @@ impl App {
             );
         };
 
+        // Weak identity: the object id could not prove the granted file
+        // was not swapped, so on a RELOAD (`view_reading_latest`) the
+        // fresh bytes' content version is compared against the snapshot's.
+        // Identical bytes pass — a same-content swap carries no new
+        // information; anything else may be a replacement, so the grant
+        // is revoked and re-authorization required. The accepted
+        // conservative trade: a legitimate rewrite costs one extra grant
+        // on weak-identity platforms. Reloads only — an explicit open
+        // follows a fresh grant and becomes the new baseline (comparing
+        // there would refuse forever against the stale pre-revocation
+        // snapshot). Residual: byte-identical swaps are undetectable
+        // (and harmless), and a reload with no snapshot left to compare
+        // against has no baseline; the stronger held-fd + nlink check is
+        // future work — see files.rs.
+        if weak_granted && same_path && !replace_slot {
+            if let Some(prev) = old.as_ref().and_then(|r| r.snapshot.as_ref()) {
+                if prev.version != snapshot.version {
+                    self.tasks[task_index].files.clear_grant_for(&canon);
+                    self.tasks[task_index].files.mark_replaced_for(&canon);
+                    return self.store_failure(
+                        task_index,
+                        old,
+                        same_path && !replace_slot,
+                        reading,
+                        ReadStatus::Unauthorized,
+                        Some("the granted file was replaced; authorize it again".into()),
+                    );
+                }
+            }
+        }
+
         // The slot being replaced frees its old bytes first; the budget
         // only has to find room for the delta plus evictions elsewhere.
         if had_snapshot {
@@ -1203,6 +1239,12 @@ impl App {
         reading.object_replaced = object_replaced;
         self.store_reading(task_index, reading);
         Some(status)
+    }
+
+    /// Whether the probed object counts as weak identity — `btime == 0`
+    /// on the filesystem, or the test-only `force_weak_identity` hook.
+    fn weak_identity(&self, object: &files::ObjectId) -> bool {
+        object.btime == 0 || self.force_weak_identity
     }
 
     /// Store a failed load. When the failure keeps the previous snapshot
@@ -1908,8 +1950,16 @@ mod tests {
             .unwrap()
             .version;
 
-        // Replace v1.png with the huge-dims version and reload the same path.
-        std::fs::copy(root.join("dense.png"), root.join("v1.png")).unwrap();
+        // Replace v1.png with the huge-dims version and reload the same
+        // path. Written in place — NOT fs::copy: copyfile_3 on macOS
+        // rewrites the destination's birthtime to the source's, which
+        // would (correctly) read as a different object, not a new
+        // content version of the same one.
+        std::fs::write(
+            root.join("v1.png"),
+            std::fs::read(root.join("dense.png")).unwrap(),
+        )
+        .unwrap();
         let status = app.view_reading_latest(task, &FsBackend);
         assert_eq!(status, Some(ReadStatus::OverBudget));
         // The previous snapshot survives — nothing was silently dropped.
