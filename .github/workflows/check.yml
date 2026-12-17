@@ -33,3 +33,84 @@ jobs:
 
       - name: Test the workspace
         run: cargo test --workspace
+
+  # The release workflow proves the Linux *bundle* on a bare Debian 10, but only
+  # when a v* tag is cut. This job is the per-push guard for the platform the
+  # app is developed on least: build the debug binary against the runner's own
+  # GTK 3 and run the geometry selftest under Xvfb, so a Linux-only regression
+  # in the shell shows up on the branch that caused it.
+  linux-smoke:
+    name: linux smoke (xvfb selftest)
+    runs-on: ubuntu-latest
+    # A harness that never attaches leaves the window up and the job silent
+    # until GitHub's 6h ceiling; fail it instead.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Keyed on Cargo.lock, so a dependency bump rebuilds and everything else
+      # only recompiles what changed. target/ is cached too: the workspace is
+      # large enough that a cold debug build is most of this job's time.
+      - name: Cache cargo registry, git and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # libgtk-3-dev is the README's Linux requirement and pulls the Pango,
+      # Cairo and glib headers the gtk-rs crates need. build-essential and
+      # pkg-config are not optional either: crates/eb/build.rs compiles
+      # src/preview_helper_linux.c with `cc` and `pkg-config gtk+-3.0`, and
+      # panics when either is missing. xvfb + xauth are what `xvfb-run` needs,
+      # dbus-x11 gives the app a session bus (gtk::Application registers on
+      # one; a runner step has none), and the fonts are the same set
+      # packaging/linux/Dockerfile.build installs, because the asserted
+      # geometry is measured on text-bearing fixed blocks.
+      #
+      # No WebKitGTK package on purpose: nothing links it at build time (wry is
+      # a Windows-only dependency of crates/eb), and the selftest never opens
+      # the web preview, whose helper dlopens libwebkit2gtk-4.0.so.37 — an API
+      # ubuntu-24.04 no longer ships, so installing "webkit" here would only
+      # add a package that cannot satisfy it.
+      - name: Install GTK 3, Xvfb and the session bits
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev \
+            xvfb xauth dbus-x11 \
+            fonts-dejavu-core fonts-noto-core fonts-wqy-microhei
+
+      - name: Build the debug binary
+        run: cargo build -p evobuddy --bin evobuddy
+
+      # EB_ASSERT=1 is what turns the printed report into an exit status — the
+      # same pair packaging/linux/verify.sh runs on the bundle. The greps are
+      # not a second, weaker check: they fail the job if the harness never
+      # attached at all, which would otherwise pass as a silent zero-exit run.
+      - name: "Smoke: geometry selftest under Xvfb"
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/evobuddy-selftest.log"
+          timeout 600 xvfb-run -a --server-args="-screen 0 1920x1080x24" \
+            dbus-run-session -- env EB_SELFTEST=1 EB_ASSERT=1 ./target/debug/evobuddy 2>&1 | tee "$log"
+          grep -q 'css: parsed' "$log"
+          grep -q 'selftest: window' "$log"
+          grep -q 'selftest: assertions passed' "$log"
+
+      - name: Upload the selftest log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evobuddy-linux-selftest-log
+          path: ${{ runner.temp }}/evobuddy-selftest.log
+          if-no-files-found: warn
+
+      - name: Test the workspace
+        run: cargo test --workspace
