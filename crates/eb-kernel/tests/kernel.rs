@@ -1742,3 +1742,264 @@ fn settled_dispatch_with_unconfirmed_exit_is_surfaced_not_reviewed() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
 }
+
+// ---------- event stream must never contradict persisted state ----------
+
+fn worker_transitions(k: &Kernel) -> Vec<(u64, WorkerStatus, WorkerStatus)> {
+    k.events_since(EventCursor(0))
+        .iter()
+        .filter_map(|e| match &e.event {
+            KernelEvent::WorkerTransition { from, to, .. } => Some((e.seq, *from, *to)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Worker that ignores `cancel()`, keeps its sink open for `hold`, then drops
+/// it: a channel close that is NOT exit proof.
+struct IgnoreCancelFactory {
+    hold: Duration,
+}
+
+impl AgentFactory for IgnoreCancelFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        let hold = self.hold;
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(sink);
+        });
+        Ok(Box::new(StuckHandle))
+    }
+}
+
+/// `spawn()` blocks, then hands back a worker that keeps its sink for `hold`.
+struct SlowSpawnHoldFactory {
+    delay: Duration,
+    hold: Duration,
+}
+
+impl AgentFactory for SlowSpawnHoldFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        std::thread::sleep(self.delay);
+        let hold = self.hold;
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(sink);
+        });
+        Ok(Box::new(StuckHandle))
+    }
+}
+
+/// `spawn()` blocks, then fails: definite proof that no worker exists.
+struct SlowFailFactory {
+    delay: Duration,
+}
+
+impl AgentFactory for SlowFailFactory {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, _sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        std::thread::sleep(self.delay);
+        Err("backend refused to start".into())
+    }
+}
+
+/// Probe P1: the grace already escalated the attempt to review; the channel
+/// closing afterwards must not rewrite the worker through an illegal edge.
+#[test]
+fn channel_close_never_rewrites_a_worker_that_awaits_a_cancel_verdict() {
+    let dir = tmpdir("p1");
+    let k = Kernel::open(
+        &dir,
+        vec![Arc::new(IgnoreCancelFactory { hold: Duration::from_millis(300) })],
+        KernelConfig {
+            cancel_grace: Duration::from_millis(60),
+            ..KernelConfig::default()
+        },
+    )
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-p1");
+    let (_run, task) = run_task(&k, &ctl, &work, "p1");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-p1")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    k.cancel_dispatch(&ctl, &d).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::NeedsReview,
+        Duration::from_secs(3)
+    ));
+    let worker_id = k.get_dispatch(&d).unwrap().worker;
+    assert_eq!(k.worker(&worker_id).unwrap().status, WorkerStatus::CancelUnconfirmed);
+
+    // The sink closes after the escalation: the driver must leave the pending
+    // review alone instead of re-announcing it as a settled-but-unexited one.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(k.worker(&worker_id).unwrap().status, WorkerStatus::CancelUnconfirmed);
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+    assert_eq!(k.pending_reviews().len(), 1);
+    assert!(!worker_transitions(&k)
+        .iter()
+        .any(|(_, _, to)| *to == WorkerStatus::ExitUnconfirmed));
+    assert!(!k
+        .events_since(EventCursor(0))
+        .iter()
+        .any(|e| matches!(e.event, KernelEvent::WorkerExitUnconfirmed { .. })));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// Probe P2: `shutdown()` converged while `spawn()` was still running, so the
+/// worker record already says `CancelUnconfirmed` — the returning `spawn()`
+/// must not announce a `Registered → Running` that never happened.
+#[test]
+fn spawn_returning_after_shutdown_never_announces_a_running_worker() {
+    let dir = tmpdir("p2");
+    let k = Kernel::open(
+        &dir,
+        vec![Arc::new(SlowSpawnHoldFactory {
+            delay: Duration::from_millis(350),
+            hold: Duration::from_millis(300),
+        })],
+        KernelConfig {
+            cancel_grace: Duration::from_millis(100),
+            ..KernelConfig::default()
+        },
+    )
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-p2");
+    let (_run, task) = run_task(&k, &ctl, &work, "p2");
+
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-p2")).unwrap());
+        assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
+        let d = intent_dispatch(&k).unwrap();
+
+        k.shutdown();
+        joined.join().unwrap();
+        // Let the driver observe the channel close too.
+        std::thread::sleep(Duration::from_millis(500));
+
+        let worker_id = k.get_dispatch(&d).unwrap().worker;
+        assert_eq!(k.worker(&worker_id).unwrap().status, WorkerStatus::CancelUnconfirmed);
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+
+        let transitions = worker_transitions(&k);
+        assert!(
+            !transitions.iter().any(|(_, _, to)| *to == WorkerStatus::Running),
+            "bogus running transition: {transitions:?}"
+        );
+        // The event stream ends where the persisted state is.
+        assert_eq!(transitions.last().map(|(_, _, to)| *to), Some(WorkerStatus::CancelUnconfirmed));
+    });
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// Probe P3: a `Cancelling` run refuses new dispatch, so `ConfirmedExited`
+/// must not park the task in `Ready` — it lands terminal and the run closes.
+#[test]
+fn confirmed_exited_in_a_cancelling_run_lands_the_task_terminal() {
+    let dir = tmpdir("p3");
+    let k = Kernel::open(
+        &dir,
+        vec![Arc::new(IgnoreCancelFactory { hold: Duration::from_secs(60) })],
+        KernelConfig {
+            cancel_grace: Duration::from_millis(60),
+            ..KernelConfig::default()
+        },
+    )
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-p3");
+    let (run, task) = run_task(&k, &ctl, &work, "p3");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-p3")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    k.cancel_run(&ctl, &run).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::NeedsReview,
+        Duration::from_secs(3)
+    ));
+
+    k.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited).unwrap();
+    let task_status = k.task(&task).unwrap().status;
+    assert_ne!(task_status, TaskStatus::Ready, "unadvanceable task in a cancelling run");
+    assert!(task_status.is_terminal() && task_status != TaskStatus::NeedsReview);
+    assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelled);
+    assert!(k.pending_reviews().is_empty());
+    // The task move is visible in the log, not just in the snapshot.
+    assert!(k.events_since(EventCursor(0)).iter().any(|e| matches!(
+        &e.event,
+        KernelEvent::TaskTransition { to, .. } if *to == TaskStatus::Cancelled
+    )));
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// Probe P4: `spawn()` failing after `shutdown()` already escalated is proof
+/// that no worker exists — the attempt must settle, not hold resources in
+/// review forever.
+#[test]
+fn spawn_failure_after_shutdown_convergence_settles_instead_of_staying_in_review() {
+    let dir = tmpdir("p4");
+    let k = Kernel::open(
+        &dir,
+        vec![Arc::new(SlowFailFactory { delay: Duration::from_millis(350) })],
+        KernelConfig {
+            cancel_grace: Duration::from_millis(100),
+            ..KernelConfig::default()
+        },
+    )
+    .unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-p4");
+    let (run, task) = run_task(&k, &ctl, &work, "p4");
+
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-p4")).unwrap());
+        assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
+        let d = intent_dispatch(&k).unwrap();
+
+        k.shutdown();
+        joined.join().unwrap();
+
+        assert_ne!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Failed);
+        let worker_id = k.get_dispatch(&d).unwrap().worker;
+        assert_eq!(k.worker(&worker_id).unwrap().status, WorkerStatus::Exited);
+        let task_status = k.task(&task).unwrap().status;
+        assert!(task_status.is_terminal() && task_status != TaskStatus::NeedsReview);
+        assert!(k.pending_reviews().is_empty());
+        assert_eq!(k.run(&run).unwrap().status, RunStatus::Cancelled);
+    });
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}

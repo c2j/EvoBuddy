@@ -670,16 +670,22 @@ impl Kernel {
                 // One store lock decides everything: a cancel recorded while
                 // `spawn()` was running left the attempt in `CancelRequested`,
                 // and the normal Running path must never overwrite that.
-                let started = {
+                let (started, worker_move, under_review) = {
                     let mut store = self.inner.store.lock().unwrap();
                     let status = store.dispatch(&dispatch_id).map(|d| d.status);
-                    match status {
+                    let mut worker_move = None;
+                    let started = match status {
                         Some(DispatchStatus::Intent) => {
                             let d = store.dispatch_mut(&dispatch_id).unwrap();
                             d.status = DispatchStatus::Intent.transition(DispatchStatus::Starting)?;
                             d.status = d.status.transition(DispatchStatus::Running)?;
                             let w = store.worker_mut(&worker_id).unwrap();
-                            w.status = w.status.transition(WorkerStatus::Running)?;
+                            let from = w.status;
+                            let to = from.transition(WorkerStatus::Running)?;
+                            w.status = to;
+                            if to != from {
+                                worker_move = Some((from, to));
+                            }
                             store.persist()?;
                             true
                         }
@@ -688,27 +694,41 @@ impl Kernel {
                         // converge through the cancel grace — never Running.
                         _ => {
                             if let Some(w) = store.worker_mut(&worker_id) {
-                                if w.status == WorkerStatus::Registered {
-                                    w.status = w
-                                        .status
-                                        .transition(WorkerStatus::Running)
-                                        .unwrap_or(w.status);
+                                let from = w.status;
+                                if from == WorkerStatus::Registered {
+                                    if let Ok(to) = from.transition(WorkerStatus::Running) {
+                                        w.status = to;
+                                        worker_move = Some((from, to));
+                                    }
                                 }
                             }
                             store.persist()?;
                             false
                         }
-                    }
+                    };
+                    (started, worker_move, status == Some(DispatchStatus::NeedsReview))
                 };
                 if started {
                     self.emit_dispatch_transition(&dispatch_id, DispatchStatus::Intent, DispatchStatus::Running)?;
                 } else {
+                    // The handle is the only way to reach a backend that started
+                    // anyway, so it is always cancelled. The grace convergence
+                    // is NOT repeated when the attempt already escalated: a
+                    // second thread would only re-announce the same review.
                     if let Some(handle) = self.inner.handles.lock().unwrap().get(&dispatch_id) {
                         handle.cancel();
                     }
-                    self.spawn_cancel_grace(&dispatch_id);
+                    if !under_review {
+                        self.spawn_cancel_grace(&dispatch_id);
+                    }
                 }
-                self.emit_worker_transition(&worker_id, WorkerStatus::Registered, WorkerStatus::Running).ok();
+                // Only a transition that actually happened is announced: a
+                // worker already moved to `CancelUnconfirmed` by shutdown must
+                // never get a bogus `Registered → Running` line contradicting
+                // the persisted state.
+                if let Some((from, to)) = worker_move {
+                    self.emit_worker_transition(&worker_id, from, to).ok();
+                }
                 let inner = self.inner.clone();
                 let did = dispatch_id.clone();
                 std::thread::Builder::new()
@@ -724,15 +744,18 @@ impl Kernel {
     }
 
     /// Terminal failure for an attempt that never produced a result (spawn
-    /// refused, admission race). Only called while the dispatch is still in a
-    /// pre-result status.
+    /// refused, admission race). `spawn()` returning `Err` is definite proof
+    /// that no worker exists, so this also settles an attempt that already
+    /// escalated to `NeedsReview`: leaving it there would hold concurrency
+    /// quota and directory admission forever on something nobody can adjudicate.
     fn fail_dispatch(&self, dispatch: &DispatchId, reason: String) -> Result<(), KernelError> {
         let outcome = DispatchOutcome::Failed { reason };
         let mut store = self.inner.store.lock().unwrap();
         let Some(d) = store.dispatch(dispatch) else { return Ok(()) };
         let from = d.status;
         let task_id = d.task.clone();
-        if from.is_terminal() {
+        let worker_id = d.worker.clone();
+        if from.is_terminal() && from != DispatchStatus::NeedsReview {
             return Ok(());
         }
         let Ok(failed) = from.transition(DispatchStatus::Failed) else {
@@ -749,15 +772,38 @@ impl Kernel {
             d.settled_at_ms = Some(now_ms());
         }
         store.mark_settled(dispatch, &outcome);
+        let mut task_move = None;
         if let Some(t) = store.task_mut(&task_id) {
-            if t.status == TaskStatus::InProgress {
-                t.status = t.status.transition(TaskStatus::Failed).unwrap_or(t.status);
-                t.result = Some(outcome.clone());
+            let task_from = t.status;
+            if matches!(task_from, TaskStatus::InProgress | TaskStatus::NeedsReview) {
+                if let Ok(to) = task_from.transition(TaskStatus::Failed) {
+                    t.status = to;
+                    t.result = Some(outcome.clone());
+                    task_move = Some((task_from, to));
+                }
+            }
+        }
+        // No process was ever created: the worker record releases its resources.
+        let mut worker_move = None;
+        if let Some(w) = store.worker_mut(&worker_id) {
+            let worker_from = w.status;
+            if worker_from != WorkerStatus::Exited {
+                if let Ok(to) = worker_from.transition(WorkerStatus::Exited) {
+                    w.status = to;
+                    worker_move = Some((worker_from, to));
+                }
             }
         }
         let run = store.task(&task_id).map(|t| t.run.clone());
         store.persist()?;
         drop(store);
+        self.emit_dispatch_transition(dispatch, from, failed).ok();
+        if let Some((task_from, task_to)) = task_move {
+            self.emit_task_transition(&task_id, task_from, task_to).ok();
+        }
+        if let Some((worker_from, worker_to)) = worker_move {
+            self.emit_worker_transition(&worker_id, worker_from, worker_to).ok();
+        }
         self.emit(KernelEvent::DispatchSettled {
             dispatch: dispatch.clone(),
             outcome,
@@ -1005,11 +1051,14 @@ impl Kernel {
             }
             (d.task.clone(), d.worker.clone())
         };
-        let run = {
+        let run_state = {
             let store = self.inner.store.lock().unwrap();
-            store.task(&task_id).and_then(|t| store.run(&t.run)).map(|r| r.id.clone())
+            store
+                .task(&task_id)
+                .and_then(|t| store.run(&t.run))
+                .map(|r| (r.id.clone(), r.status))
         };
-        let Some(run) = run else {
+        let Some((run, run_status)) = run_state else {
             return Err(KernelError::NotFound(format!("run for task {task_id}")));
         };
         self.require_run_owner(session, &run)?;
@@ -1017,27 +1066,50 @@ impl Kernel {
         match verdict {
             ReviewVerdict::ConfirmedExited => {
                 // Old attempt is provably dead: record it failed-for-review,
-                // free the worker, return the task to Ready for a NEW
-                // DispatchId. Late events from the old id are dropped.
+                // free the worker, and let the task retry under a NEW
+                // DispatchId — but only while its run can still dispatch. A
+                // `Cancelling`/terminal run refuses new dispatch, so a `Ready`
+                // task there could neither start nor be cancelled again: it
+                // lands terminal instead of becoming unadvanceable.
                 let outcome = DispatchOutcome::Failed {
                     reason: "review: confirmed exited".into(),
                 };
-                let mut store = self.inner.store.lock().unwrap();
-                if let Some(d) = store.dispatch_mut(dispatch) {
-                    d.status = DispatchStatus::NeedsReview.transition(DispatchStatus::Failed)?;
-                    d.outcome = Some(outcome.clone());
-                    d.settled_at_ms = Some(now_ms());
-                    store.mark_settled(dispatch, &outcome);
-                }
-                if let Some(w) = store.worker_mut(&worker_id) {
-                    w.status = w.status.transition(WorkerStatus::Exited).unwrap_or(w.status);
-                }
-                if let Some(t) = store.task_mut(&task_id) {
-                    t.status = t.status.transition(TaskStatus::Ready)?;
-                    t.result = None;
-                }
-                store.persist()?;
-                drop(store);
+                let task_target = if run_status == RunStatus::Active {
+                    TaskStatus::Ready
+                } else {
+                    TaskStatus::Cancelled
+                };
+                let (worker_move, task_move) = {
+                    let mut store = self.inner.store.lock().unwrap();
+                    if let Some(d) = store.dispatch_mut(dispatch) {
+                        d.status = DispatchStatus::NeedsReview.transition(DispatchStatus::Failed)?;
+                        d.outcome = Some(outcome.clone());
+                        d.settled_at_ms = Some(now_ms());
+                        store.mark_settled(dispatch, &outcome);
+                    }
+                    let mut worker_move = None;
+                    if let Some(w) = store.worker_mut(&worker_id) {
+                        let from = w.status;
+                        if let Ok(to) = from.transition(WorkerStatus::Exited) {
+                            w.status = to;
+                            if to != from {
+                                worker_move = Some((from, to));
+                            }
+                        }
+                    }
+                    let mut task_move = None;
+                    if let Some(t) = store.task_mut(&task_id) {
+                        let from = t.status;
+                        let to = from.transition(task_target)?;
+                        t.status = to;
+                        t.result = None;
+                        if to != from {
+                            task_move = Some((from, to));
+                        }
+                    }
+                    store.persist()?;
+                    (worker_move, task_move)
+                };
                 self.emit(KernelEvent::ReviewResolved {
                     dispatch: dispatch.clone(),
                     verdict: ReviewVerdict::ConfirmedExited,
@@ -1046,6 +1118,12 @@ impl Kernel {
                     dispatch: dispatch.clone(),
                     outcome,
                 })?;
+                if let Some((from, to)) = worker_move {
+                    self.emit_worker_transition(&worker_id, from, to).ok();
+                }
+                if let Some((from, to)) = task_move {
+                    self.emit_task_transition(&task_id, from, to).ok();
+                }
             }
             ReviewVerdict::StillRunning => {
                 // Adopt: the dispatch returns to Running supervision. Phase 1
@@ -1394,11 +1472,16 @@ impl Kernel {
 
     /// Run completion:
     /// - a `Cancelling` run becomes `Cancelled` once every dispatch is
-    ///   terminal, none awaits review and no task still rides a live attempt
-    ///   (a run with zero dispatches already satisfies this — P0.1: never
-    ///   claim all stopped early, but never hang on nothing either);
+    ///   terminal, none awaits review and every task reached a terminal state
+    ///   (a run with zero tasks already satisfies this — P0.1: never claim all
+    ///   stopped early, but never hang on nothing either);
     /// - an `Active` run becomes `Completed` once every task reached a real
     ///   terminal state with nothing left to review.
+    ///
+    /// Both use the same task predicate on purpose: a task left `Ready` in a
+    /// `Cancelling` run can neither dispatch (non-`Active` run) nor be
+    /// cancelled again, so it must block convergence instead of being
+    /// silently abandoned.
     fn maybe_finish_run(&self, run: &RunId) {
         let mut store = self.inner.store.lock().unwrap();
         let Some(r) = store.run(run) else { return };
@@ -1411,18 +1494,12 @@ impl Kernel {
         let dispatches_clean = dispatches
             .iter()
             .all(|d| d.status.is_terminal() && d.status != DispatchStatus::NeedsReview);
-        let task_riding = tasks
+        let tasks_settled = tasks
             .iter()
-            .any(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::NeedsReview));
+            .all(|t| t.status.is_terminal() && t.status != TaskStatus::NeedsReview);
         let to = match from {
-            RunStatus::Cancelling if dispatches_clean && !task_riding => RunStatus::Cancelled,
-            RunStatus::Active
-                if !tasks.is_empty()
-                    && dispatches_clean
-                    && tasks
-                        .iter()
-                        .all(|t| t.status.is_terminal() && t.status != TaskStatus::NeedsReview) =>
-            {
+            RunStatus::Cancelling if dispatches_clean && tasks_settled => RunStatus::Cancelled,
+            RunStatus::Active if !tasks.is_empty() && dispatches_clean && tasks_settled => {
                 RunStatus::Completed
             }
             _ => return,
@@ -1931,55 +2008,79 @@ fn drive_worker(inner: Arc<Inner>, dispatch: DispatchId, rx: mpsc::Receiver<Work
             kernel.worker_exited(&dispatch, code);
         }
     }
-    let (dispatch_holds, worker_unexited) = kernel.with_store(|s| {
+    // A dispatch already awaiting a human verdict is NOT reprocessed here:
+    // `ReviewRequired` was emitted when it escalated, and its worker keeps the
+    // unconfirmed status it already has.
+    let needs_attention = kernel.with_store(|s| {
         let d = s.dispatch(&dispatch);
         let w = d.and_then(|d| s.worker(&d.worker));
-        (
-            d.map(|d| d.status.holds_resources()).unwrap_or(false),
-            w.map(|w| w.status != WorkerStatus::Exited).unwrap_or(false),
-        )
+        match d.map(|d| d.status) {
+            None | Some(DispatchStatus::NeedsReview) => false,
+            Some(status) => {
+                status.holds_resources() || w.map(|w| w.status != WorkerStatus::Exited).unwrap_or(false)
+            }
+        }
     });
-    if dispatch_holds || worker_unexited {
+    if needs_attention {
         kernel.invalidate_approvals_for_dispatch(&dispatch, "worker exit unconfirmed");
-        let (escalated, from, worker_id, worker_from, task_move) = {
+        let (from, worker_id, worker_move, task_move, settled, worker_unexited) = {
             let mut store = inner.store.lock().unwrap();
             let Some(d) = store.dispatch(&dispatch) else { return };
             let from = d.status;
             let worker_id = d.worker.clone();
             let task_id = d.task.clone();
-            // Only an attempt that still holds resources can be escalated; an
-            // already-settled one has nothing left to adjudicate.
-            let escalated = from.holds_resources() && !from.is_terminal();
-            let mut worker_from = None;
+            if from == DispatchStatus::NeedsReview {
+                return;
+            }
+            // Every worker move goes through `transition()`: an illegal edge
+            // leaves the record untouched instead of rewriting it, and only a
+            // status that actually changed is announced.
+            let mut worker_move = None;
+            let mut worker_unexited = false;
             if let Some(w) = store.worker_mut(&worker_id) {
-                if w.status != WorkerStatus::Exited {
-                    worker_from = Some(w.status);
-                    w.status = WorkerStatus::ExitUnconfirmed;
+                let worker_from = w.status;
+                if worker_from != WorkerStatus::Exited {
+                    worker_unexited = true;
+                    if let Ok(to) = worker_from.transition(WorkerStatus::ExitUnconfirmed) {
+                        w.status = to;
+                        if to != worker_from {
+                            worker_move = Some((worker_from, to));
+                        }
+                    }
                 }
             }
+            // A settled attempt has nothing left to adjudicate; anything else
+            // still occupying resources escalates to review.
+            let settled = from.is_terminal();
             let mut task_move = None;
-            if escalated {
-                if let Ok(to) = from.transition(DispatchStatus::NeedsReview) {
-                    store.dispatch_mut(&dispatch).unwrap().status = to;
-                }
+            if !settled {
+                let Ok(to) = from.transition(DispatchStatus::NeedsReview) else { return };
+                store.dispatch_mut(&dispatch).unwrap().status = to;
                 if let Some(t) = store.task_mut(&task_id) {
                     if t.status == TaskStatus::InProgress {
-                        if let Ok(to) = t.status.transition(TaskStatus::NeedsReview) {
-                            t.status = to;
-                            task_move = Some((task_id, to));
+                        if let Ok(task_to) = t.status.transition(TaskStatus::NeedsReview) {
+                            t.status = task_to;
+                            task_move = Some((task_id, task_to));
                         }
                     }
                 }
             }
             store.persist().ok();
-            (escalated, from, worker_id, worker_from, task_move)
+            (from, worker_id, worker_move, task_move, settled, worker_unexited)
         };
-        if let Some(worker_from) = worker_from {
-            kernel
-                .emit_worker_transition(&worker_id, worker_from, WorkerStatus::ExitUnconfirmed)
-                .ok();
+        if let Some((worker_from, worker_to)) = worker_move {
+            kernel.emit_worker_transition(&worker_id, worker_from, worker_to).ok();
         }
-        if escalated {
+        if settled {
+            if worker_unexited {
+                kernel
+                    .emit(KernelEvent::WorkerExitUnconfirmed {
+                        dispatch: dispatch.clone(),
+                        worker: worker_id,
+                    })
+                    .ok();
+            }
+        } else {
             kernel.emit(KernelEvent::ReviewRequired { dispatch: dispatch.clone() }).ok();
             kernel.emit_dispatch_transition(&dispatch, from, DispatchStatus::NeedsReview).ok();
             if let Some((task, to)) = task_move {
@@ -1988,13 +2089,6 @@ fn drive_worker(inner: Arc<Inner>, dispatch: DispatchId, rx: mpsc::Receiver<Work
             if let Some(run) = kernel.run_of_dispatch(&dispatch) {
                 kernel.maybe_finish_run(&run);
             }
-        } else {
-            kernel
-                .emit(KernelEvent::WorkerExitUnconfirmed {
-                    dispatch: dispatch.clone(),
-                    worker: worker_id,
-                })
-                .ok();
         }
     }
     inner.handles.lock().unwrap().remove(&dispatch);

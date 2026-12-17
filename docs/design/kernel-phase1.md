@@ -190,6 +190,10 @@ Frozen: Owner 崩溃恢复后、控制会话失效的 Run = Active 但 dispatch 
 `Completed` 的判定与实现一致（`maybe_finish_run`）：Run 下**全部 Task 处于终态**
 （`Settled`/`Failed`/`Cancelled`）且全部 Dispatch 终态、无一处于 `NeedsReview`；
 `Failed`/`Cancelled` 的 Task 同样让 Run 收敛，spawn 被拒的尝试也不例外。
+`Cancelling → Cancelled` 用**同一个 Task 判定**（全部 Task 终态且无一 `NeedsReview`）：
+`Cancelling`/`Cancelled` 的 Run 拒绝新派发，留下一个 `Ready` Task 会既不能派发、
+也不能再被 `cancel_undispatched_tasks` 取消——Run 不允许在存在这种不可推进 Task 时
+宣称 `Cancelled`。
 
 ### 4.2 Task
 
@@ -202,6 +206,8 @@ Pending ──deps_met──▶ Ready ──dispatch──▶ InProgress
    ▼                    ▼
  Blocked(reason)    （依赖未满足/共享目录排队）
 Ready/InProgress 任意非终态 + owner 崩溃reconcile ──▶ NeedsReview
+NeedsReview ──resolve_review(ConfirmedExited) 且 Run 仍 Active──▶ Ready
+NeedsReview ──resolve_review(ConfirmedExited) 且 Run 非 Active──▶ Cancelled
 终态: Settled | Failed | Cancelled | NeedsReview(需人工)
 ```
 
@@ -228,13 +234,21 @@ Intent(persisted) ──spawn──▶ Starting ──worker_registered──▶
 宽限收敛，绝不进入 `Running` 正常路径；`cancel_dispatch`/`cancel_run` 在取消无法登记
 （已终态或待核查）时返回 `NotCancellable{dispatch,status}`，不返回 `Ok`。
 
+`spawn()` 返回时按**锁定块内真实发生的迁移**发事件：只有真的 `Registered → Running`
+才落 `WorkerTransition`。若 `shutdown()` 已在 spawn 在途期间把该尝试收敛
+（Dispatch `NeedsReview`、Worker `CancelUnconfirmed`），`spawn()` 返回 `Ok` 后只取消句柄，
+**不再起第二个宽限线程**、不再补发与持久化状态矛盾的 `Registered → Running`。
+若 `spawn()` 返回 `Err`（确定没有 worker 存在），即使该尝试已 `NeedsReview` 也直接结算为
+`Failed`（`NeedsReview → Failed` 合法），Worker 记录转 `Exited` 释放额度与目录准入，
+Task 落终态、Run 收敛——不把「确定未启动」当成未知执行状态永久挂起。
+
 关键点：`NeedsReview` **对自动结算与自动重派是终态**——`is_terminal()` 为真，
 `settle_dispatch`/新派发一律拒绝（迟到事件记 `LateEventDropped`），Run 也不会在
 存在待核查 Dispatch 时收敛；**只有 `resolve_review(dispatch, verdict)` 能离开它**：
 
 ```rust
 pub enum ReviewVerdict {
-    ConfirmedExited,   // 可证明原执行已退出 → Task 回 Ready，可重新 dispatch（新 DispatchId）
+    ConfirmedExited,   // 可证明原执行已退出 → Task 回 Ready（Run 非 Active 时落 Cancelled）
     StillRunning,      // 采纳为仍在运行 → Dispatch 回 Running
     Abandon,           // 放弃该尝试 → Task Failed(reason=abandoned)
 }
@@ -269,6 +283,14 @@ Registered ──▶ Running ──▶ Exited{code}
 **不发 `ReviewRequired`**（否则消费方拿到一个 `pending_reviews()` 为空、
 `resolve_review` 报 `NotUnderReview` 的假待核查）。资源是否释放仍然未知，
 因此额度与目录准入继续占用，下一次 owner 核对会把它变成可裁决状态。
+
+通道关闭路径的三条硬规则：
+- **已 `NeedsReview` 的 Dispatch 不重复处理**：`ReviewRequired` 在它升级时已经发过，
+  Worker 保持原样（通常是 `CancelUnconfirmed`），不会再被改写成 `ExitUnconfirmed`，
+  也不会发语义为「已结算但退出未确认」的 `WorkerExitUnconfirmed`。
+- **Worker 的一切迁移走 `transition()`**：`CancelUnconfirmed → ExitUnconfirmed` 不是
+  合法边（`WORKER_TABLE` 无此边），非法就保持原状、绝不直接赋值。
+- **只有状态真的变了才发 `WorkerTransition`**，事件流不得与持久化状态相互矛盾。
 
 ## 5. 派发持久化时点与崩溃窗口（P0.2）
 
@@ -541,6 +563,12 @@ src/
 - spawn 被拒（`AcpStubFactory`）→ Dispatch `Failed`、Task `Failed`、Run `Completed`
   （不永久停在 `Active`）；已结算但退出未确认 → `WorkerExitUnconfirmed`，
   `pending_reviews()` 为空、`resolve_review` 返回 `NotUnderReview`
+- 事件流与持久化状态一致：宽限已升级为 `NeedsReview` 后通道关闭，Worker 保持
+  `CancelUnconfirmed`、无非法 `WorkerTransition`、无 `WorkerExitUnconfirmed`；
+  `shutdown()` 收敛后 `spawn()` 才返回 `Ok` 时不补发伪造的 `Registered → Running`；
+  `Cancelling` Run 中 `resolve_review(ConfirmedExited)` 让 Task 落终态、Run 收敛到
+  `Cancelled`（不留不可推进的 `Ready`）；`shutdown()` 收敛后 `spawn()` 返回 `Err`
+  直接结算为 `Failed`（Worker `Exited`、不留 `NeedsReview` 占额度）
 
 ## 12. 接口签名速查（骨架实现）
 
@@ -556,7 +584,7 @@ let d = kernel.dispatch(&ctl, &task, key("d-1"))?;    // Intent 落盘后才 spa
 
 kernel.cancel_run(&ctl, &run)?;                       // 或 obs + 显式 run_id
 kernel.cancel_dispatch(&ctl, &d)?;                    // 或 obs + 显式 dispatch_id；无法登记时 NotCancellable
-kernel.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited)?; // 允许新 DispatchId 重试；非 NeedsReview 时 NotUnderReview
+kernel.resolve_review(&ctl, &d, ReviewVerdict::ConfirmedExited)?; // Run 仍 Active 时允许新 DispatchId 重试；非 NeedsReview 时 NotUnderReview
 
 let pending = kernel.list_pending_approvals(&obs);
 kernel.respond_approval(&obs, &pending[0].id, pending[0].grant_version, true)?;

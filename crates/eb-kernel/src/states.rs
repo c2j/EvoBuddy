@@ -112,6 +112,9 @@ const TASK_TABLE: &[(TaskStatus, TaskStatus)] = &[
     (TaskStatus::InProgress, TaskStatus::NeedsReview),
     (TaskStatus::NeedsReview, TaskStatus::Ready),  // ConfirmedExited → retry allowed
     (TaskStatus::NeedsReview, TaskStatus::Failed), // Abandon
+    // ConfirmedExited while the run can no longer dispatch (Cancelling /
+    // terminal): a `Ready` task there could never start nor be cancelled.
+    (TaskStatus::NeedsReview, TaskStatus::Cancelled),
     (TaskStatus::NeedsReview, TaskStatus::InProgress), // StillRunning adopted
 ];
 
@@ -316,6 +319,28 @@ mod tests {
         assert_eq!(
             WorkerStatus::Registered.transition(WorkerStatus::CancelUnconfirmed).unwrap(),
             WorkerStatus::CancelUnconfirmed
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_cancel_never_becomes_an_unconfirmed_exit() {
+        // `CancelUnconfirmed → ExitUnconfirmed` is not an edge: a channel close
+        // must not rewrite a worker that is already awaiting a cancel verdict.
+        assert!(WorkerStatus::CancelUnconfirmed
+            .transition(WorkerStatus::ExitUnconfirmed)
+            .is_err());
+        // A definite spawn failure still releases the worker record.
+        assert_eq!(
+            WorkerStatus::CancelUnconfirmed.transition(WorkerStatus::Exited).unwrap(),
+            WorkerStatus::Exited
+        );
+    }
+
+    #[test]
+    fn a_reviewed_task_can_be_cancelled_when_its_run_can_no_longer_dispatch() {
+        assert_eq!(
+            TaskStatus::NeedsReview.transition(TaskStatus::Cancelled).unwrap(),
+            TaskStatus::Cancelled
         );
     }
 }
