@@ -707,6 +707,63 @@ fn weak_identity_undisplayable_image_grant_refuses_a_later_displayable_swap() {
     );
 }
 
+/// Review fix (round 8, probe J): the baseline used to be a content
+/// version that depends on the read cap, so a 512 KiB agent preview of an
+/// unchanged 600 KiB file hashed differently from its 5 MiB baseline and
+/// was misread as a replacement — revoking a grant for a file nobody
+/// touched. Evidence is compared over the part a read actually covers:
+/// unchanged bytes never look replaced, a change inside the read prefix
+/// still does.
+#[test]
+fn weak_identity_agent_preview_of_unchanged_large_file_keeps_the_grant() {
+    let temp = TempDir::new("weak-preview");
+    let outside = TempDir::new("weak-preview-out");
+    let file = outside.path().join("big.txt");
+    // More than the agent preview cap, less than the explicit read cap.
+    let original = vec![b'A'; 600 * 1024];
+    fs::write(&file, &original).unwrap();
+
+    let (mut app, task) = app_with_workspace(temp.path(), SnapshotBudget::default());
+    app.force_weak_identity = true;
+    let canonical = files_canonicalized(&file);
+    register_outside(&mut app, task, &canonical, FileAction::Write);
+    assert!(app.grant_artifact_file(task, &canonical));
+
+    // The grant binds its baseline from an explicit (5 MiB) read.
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::Explicit, &FsBackend)
+        .unwrap();
+    assert_eq!(status, ReadStatus::Ready);
+
+    // Same bytes, agent preview cap: a truncated preview, not a swap.
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::AgentPreview, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Truncated,
+        "an unchanged file must never be judged replaced, whatever the cap"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Present);
+    assert!(app.external_open_target(task).is_ok());
+
+    // A change inside the previewed prefix must still be caught.
+    let mut swapped = original.clone();
+    swapped[100 * 1024] = b'B';
+    rewrite_restoring_mtime(&file, &swapped);
+
+    let status = app
+        .open_reading(task, &canonical, ReadIntent::AgentPreview, &FsBackend)
+        .unwrap();
+    assert_eq!(
+        status,
+        ReadStatus::Unauthorized,
+        "a change inside the read prefix must still read as a swap"
+    );
+    assert_eq!(entry_state(&app, task, &canonical), ObjectState::Replaced);
+    assert!(app.external_open_target(task).is_err());
+}
+
 /// Review fix 2 (round 6, probe D): a re-grant acknowledges what is on
 /// disk at that moment, so the baseline is bound there — a further swap
 /// before the next read must not be accepted as "the new baseline".

@@ -23,10 +23,10 @@
 //!   recycled. Where btime is unavailable the id is weak: the registry
 //!   reports `Present`, and every read path (explicit open as well as
 //!   reload) enforces granted files against the entry's `granted_baseline`
-//!   — the content version the grant acknowledged, or an undisplayable
-//!   tag when that content could not be shown at all. Recorded on the
-//!   entry, so navigation, refreshes and snapshot eviction cannot drop it,
-//!   and only a new grant resets it.
+//!   — cap-independent evidence of the content the grant acknowledged, or
+//!   an undisplayable tag when that content could not be shown at all.
+//!   Recorded on the entry, so navigation, refreshes and snapshot eviction
+//!   cannot drop it, and only a new grant resets it.
 //!
 //! Authorization is per object, not per report: inside the task workspace
 //! the default allows preview; outside, only a user grant bound to the
@@ -114,18 +114,79 @@ pub enum Access {
     External,
 }
 
+/// Bytes per [`ContentEvidence`] block. Both read caps
+/// ([`AGENT_PREVIEW_CAP`](crate::reading::AGENT_PREVIEW_CAP) and
+/// [`USER_READ_CAP`](crate::reading::USER_READ_CAP)) are whole multiples of
+/// it, so a read at either cap verifies every block it covers.
+const EVIDENCE_BLOCK: usize = 64 * 1024;
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cap-independent evidence of the bytes a grant acknowledged.
+///
+/// A single content version cannot serve as the weak-identity baseline:
+/// it depends on the cap the read happened at, so an unchanged file
+/// previewed at 512 KiB would hash differently from its 5 MiB baseline and
+/// be misread as a replacement. The evidence therefore hashes the raw
+/// bytes in fixed blocks and remembers how many it covered, and a later
+/// read — at any cap — is checked against the blocks it actually covers.
+/// Unchanged bytes never look replaced; a change anywhere inside the part
+/// that was read always does. It is a hash list, not a snapshot: at most
+/// `USER_READ_CAP / EVIDENCE_BLOCK` words per granted file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ContentEvidence {
+    /// Bytes the acknowledged read covered.
+    len: usize,
+    /// FNV-1a per [`EVIDENCE_BLOCK`] block; the last one may be short.
+    blocks: Vec<u64>,
+}
+
+impl ContentEvidence {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        ContentEvidence {
+            len: bytes.len(),
+            blocks: bytes.chunks(EVIDENCE_BLOCK).map(fnv1a).collect(),
+        }
+    }
+
+    /// Whether a later read's evidence agrees with this one over the part
+    /// both cover.
+    pub(crate) fn matches(&self, fresh: &ContentEvidence) -> bool {
+        if fresh.len > self.len {
+            // The file is longer than what was acknowledged: content the
+            // grant never saw, so it is not the acknowledged file.
+            return false;
+        }
+        if fresh.len == self.len {
+            return self.blocks == fresh.blocks;
+        }
+        // A shorter (truncated) read: every whole block it covers must
+        // agree. The sub-block remainder after its cut is the only part a
+        // truncated read cannot vouch for.
+        let whole = fresh.len / EVIDENCE_BLOCK;
+        self.blocks[..whole] == fresh.blocks[..whole]
+    }
+}
+
 /// What a grant was acknowledged against — the weak-identity baseline.
-/// The variants are a domain tag: a displayable content version can never
-/// be confused with "content that could not be displayed", so no read can
+/// The variants are a domain tag: acknowledged content can never be
+/// confused with "content that could not be displayed", so no read can
 /// re-anchor a baseline to bytes the user never acknowledged.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum GrantedBaseline {
     /// The grant has not bound a baseline yet — only the instant between
     /// `grant()` and its binding read.
     Unbound,
-    /// The version of content that was displayable when acknowledged; a
-    /// later read must reproduce it.
-    Version(u64),
+    /// Evidence of the content that was displayable when acknowledged; a
+    /// later read must agree with it over the part it covers.
+    Content(ContentEvidence),
     /// The acknowledged content cannot be read or displayed at all
     /// (non-UTF-8 bytes, a corrupt or oversized image, a failed read).
     /// Nothing displayable can be that content, so any later displayable
@@ -605,7 +666,7 @@ impl FileRegistry {
         self.entries
             .iter()
             .find(|entry| entry.path == *path)
-            .map(|entry| entry.granted_baseline)
+            .map(|entry| entry.granted_baseline.clone())
             .unwrap_or(GrantedBaseline::Unbound)
     }
 
@@ -641,9 +702,9 @@ impl FileRegistry {
     /// see content, so it reports `Present` and keeps the grant; the
     /// read path enforces weak-identity granted files on EVERY read
     /// (explicit open and reload) against the entry's `granted_baseline`,
-    /// and revokes the grant when the freshly read content version differs
-    /// or when the new content cannot be read or displayed at all (issue
-    /// #54, fix rounds 4-7). The baseline lives on the entry, not on the
+    /// and revokes the grant when the fresh read disagrees with the
+    /// acknowledged bytes or when they cannot be read at all (issue #54,
+    /// fix rounds 4-8). The baseline lives on the entry, not on the
     /// task's single reading slot, so ordinary navigation, refreshes and
     /// snapshot eviction cannot drop it; only a new `grant()` resets it.
     ///
@@ -653,11 +714,18 @@ impl FileRegistry {
     /// equal it and the first such read is refused as a swap instead of
     /// whitewashing itself into the baseline (fix round 7).
     ///
+    /// The evidence is cap-independent (fix round 8): an unchanged file
+    /// previewed at 512 KiB must not look replaced against a 5 MiB
+    /// baseline, so a read is compared against the acknowledged blocks it
+    /// actually covers — while any change inside that covered part is
+    /// still detected.
+    ///
     /// Residual limits: a same-tick recreate can still collide on
     /// coarse-clock btime (Linux reports ~1–10 ms ticks); a swap to
     /// byte-identical content is undetectable — harmless, since identical
-    /// bytes carry no new information; and the grant's probe and its
-    /// binding read are two syscalls, so a swap landing between them
+    /// bytes carry no new information; a truncated read cannot vouch for
+    /// the sub-block remainder after its cut; and the grant's probe and
+    /// its binding read are two syscalls, so a swap landing between them
     /// binds the replacement — a window far narrower than the old
     /// grant-to-first-read one, closed for good only by reading content
     /// through the probe's own handle. The stronger fd+nlink check is
