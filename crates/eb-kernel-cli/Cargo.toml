@@ -1,0 +1,18 @@
+[package]
+name = "eb-kernel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless entry point for the EvoBuddy kernel: data-dir lock, run/task/dispatch, event stream, approval answering, cancel, shutdown (FEAT#55 phase 1)"
+
+[dependencies]
+eb-kernel = { path = "../eb-kernel" }
+serde_json = "1"
+
+[lib]
+name = "eb_kernel_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eb-kernel-cli"
+path = "src/main.rs"

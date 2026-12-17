@@ -84,6 +84,15 @@ pub enum KernelError {
     /// The idempotency key is already bound to a different entity/target, so
     /// replaying it would silently swallow a distinct request.
     IdempotencyConflict { key: String, detail: String },
+    /// A migrated legacy plan grant is not in a state that allows this.
+    LegacyGrantState { grant: LegacyGrantId, status: LegacyGrantStatus },
+    /// The answer carries a `grant_version` older than the record's current one.
+    LegacyGrantStale { grant: LegacyGrantId, expected: u64, got: u64 },
+    /// The proposed scope authorizes more than the migrated baseline allows:
+    /// history may be narrowed by a re-confirmation, never widened.
+    LegacyGrantWidensScope { grant: LegacyGrantId, detail: String },
+    /// The grant was migrated but never re-confirmed, so it authorizes nothing.
+    LegacyGrantUnconfirmed { grant: LegacyGrantId },
 }
 
 impl std::fmt::Display for KernelError {
@@ -123,6 +132,20 @@ impl std::fmt::Display for KernelError {
             KernelError::IdempotencyConflict { key, detail } => {
                 write!(f, "idempotency key {key} conflict: {detail}")
             }
+            KernelError::LegacyGrantState { grant, status } => {
+                write!(f, "legacy plan grant {grant} is {status:?}")
+            }
+            KernelError::LegacyGrantStale { grant, expected, got } => write!(
+                f,
+                "legacy plan grant {grant} version mismatch: have {got}, current {expected}"
+            ),
+            KernelError::LegacyGrantWidensScope { grant, detail } => {
+                write!(f, "legacy plan grant {grant} cannot be widened: {detail}")
+            }
+            KernelError::LegacyGrantUnconfirmed { grant } => write!(
+                f,
+                "legacy plan grant {grant} has no re-confirmed scope yet"
+            ),
         }
     }
 }
@@ -491,6 +514,53 @@ impl Kernel {
         task_id: &TaskId,
         key: IdempotencyKey,
     ) -> Result<DispatchId, KernelError> {
+        match self.plan_dispatch(session, task_id, key)? {
+            DispatchPlan::Replay(id) => Ok(id),
+            DispatchPlan::Start(planned) => {
+                let id = planned.dispatch.clone();
+                self.start_dispatch(planned)?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Plan every dispatch first, then start them. All intents are durable
+    /// before the first backend worker exists, so independent tasks really
+    /// overlap: no attempt can settle before the last intent is on disk.
+    /// A refused item leaves the others untouched; results keep input order.
+    pub fn dispatch_batch(
+        &self,
+        session: &SessionHandle,
+        items: &[(TaskId, IdempotencyKey)],
+    ) -> Vec<Result<DispatchId, KernelError>> {
+        let mut results: Vec<Result<DispatchId, KernelError>> = Vec::with_capacity(items.len());
+        let mut pending: Vec<(usize, PlannedDispatch)> = Vec::new();
+        for (index, (task_id, key)) in items.iter().enumerate() {
+            match self.plan_dispatch(session, task_id, key.clone()) {
+                Ok(DispatchPlan::Replay(id)) => results.push(Ok(id)),
+                Ok(DispatchPlan::Start(planned)) => {
+                    results.push(Ok(planned.dispatch.clone()));
+                    pending.push((index, planned));
+                }
+                Err(error) => results.push(Err(error)),
+            }
+        }
+        for (index, planned) in pending {
+            if let Err(error) = self.start_dispatch(planned) {
+                results[index] = Err(error);
+            }
+        }
+        results
+    }
+
+    /// Validation, admission and intent persistence. No backend process
+    /// exists when this returns: the intent is the crash boundary.
+    fn plan_dispatch(
+        &self,
+        session: &SessionHandle,
+        task_id: &TaskId,
+        key: IdempotencyKey,
+    ) -> Result<DispatchPlan, KernelError> {
         self.require_control(session, "dispatch")?;
         self.require_live("dispatch")?;
         if let Some((target, _)) = self.with_store(|s| s.idem_lookup(&key)) {
@@ -501,7 +571,7 @@ impl Kernel {
                 IdemTarget::Dispatch(id) => {
                     let bound_task = self.with_store(|s| s.dispatch(&id).map(|d| d.task.clone()));
                     match bound_task {
-                        Some(t) if &t == task_id => return Ok(id),
+                        Some(t) if &t == task_id => return Ok(DispatchPlan::Replay(id)),
                         Some(t) => format!("dispatch {id} belongs to task {t}, not {task_id}"),
                         None => return Err(KernelError::NotFound(format!("dispatch {id}"))),
                     }
@@ -548,6 +618,38 @@ impl Kernel {
                 .any(|d| d.status == DispatchStatus::NeedsReview);
             if has_review {
                 return Err(KernelError::BlockedByReview { run: run.id.clone() });
+            }
+            // P0.3: a task carrying a migrated legacy plan grant is authorized
+            // only by a scope the user re-confirmed. An unconfirmed grant
+            // authorizes nothing, and the task's directory must stay inside the
+            // confirmed scope.
+            if let Some(grant_id) = &task.spec.legacy_grant {
+                let grant = store.legacy_grant(grant_id).ok_or_else(|| {
+                    KernelError::NotFound(format!("legacy plan grant {grant_id}"))
+                })?;
+                if !grant.status.authorizes_dispatch() {
+                    return Err(legacy_grant_refusal(grant_id, grant.status));
+                }
+                let scope = grant.confirmed_scope.as_ref().ok_or_else(|| {
+                    KernelError::LegacyGrantState {
+                        grant: grant_id.clone(),
+                        status: grant.status,
+                    }
+                })?;
+                if let Some(prefix) = &scope.path_prefix {
+                    let workdir = normalize_dir(&task.spec.workdir);
+                    let prefix = normalize_dir(prefix);
+                    if !workdir.starts_with(&prefix) {
+                        return Err(KernelError::LegacyGrantWidensScope {
+                            grant: grant_id.clone(),
+                            detail: format!(
+                                "task workdir {} is outside the confirmed scope {}",
+                                workdir.display(),
+                                prefix.display()
+                            ),
+                        });
+                    }
+                }
             }
             (run.id.clone(), task.spec.clone())
         };
@@ -619,6 +721,21 @@ impl Kernel {
         let worker_id = WorkerId::new();
         {
             let mut store = self.inner.store.lock().unwrap();
+            // The one-shot legacy confirmation is re-read under THIS lock: a
+            // revoke or a concurrent dispatch between validation and here must
+            // not let two attempts spend the same confirmation.
+            let legacy = match &spec.legacy_grant {
+                Some(id) => {
+                    let grant = store.legacy_grant(id).cloned().ok_or_else(|| {
+                        KernelError::NotFound(format!("legacy plan grant {id}"))
+                    })?;
+                    if !grant.status.authorizes_dispatch() {
+                        return Err(legacy_grant_refusal(id, grant.status));
+                    }
+                    Some(grant)
+                }
+                None => None,
+            };
             store.state.dispatches.push(DispatchRecord {
                 id: dispatch_id.clone(),
                 task: task_id.clone(),
@@ -642,6 +759,29 @@ impl Kernel {
                 let task = store.task_mut(task_id).unwrap();
                 task.status = task.status.transition(TaskStatus::InProgress)?;
             }
+            if let Some(grant) = &legacy {
+                // The re-confirmed scope becomes this attempt's authorization:
+                // bound to this dispatch and worker, expiring with the operator
+                // ceiling, and dying with the attempt like any other grant.
+                let now = now_ms();
+                store.state.approvals.push(ApprovalRecord {
+                    id: ApprovalId::new(),
+                    dispatch: dispatch_id.clone(),
+                    worker: worker_id.clone(),
+                    scope: grant
+                        .confirmed_scope
+                        .clone()
+                        .expect("a confirmed grant carries its scope"),
+                    status: ApprovalStatus::Granted,
+                    grant_version: 1,
+                    created_at_ms: now,
+                    expires_at_ms: now + self.inner.config.approval_ttl.as_millis() as u64,
+                    requester_session: Some(session.id.clone()),
+                });
+                let record = store.legacy_grant_mut(&grant.id).unwrap();
+                record.status = LegacyGrantStatus::Consumed;
+                record.consumed_by = Some(dispatch_id.clone());
+            }
             store.idem_insert(&key, IdemTarget::Dispatch(dispatch_id.clone()), dispatch_id.to_string());
             store.persist()?;
         }
@@ -650,7 +790,25 @@ impl Kernel {
             task: task_id.clone(),
             worker: worker_id.clone(),
         })?;
+        if let Some(grant_id) = &spec.legacy_grant {
+            self.emit(KernelEvent::LegacyGrantConsumed {
+                grant: grant_id.clone(),
+                dispatch: dispatch_id.clone(),
+            })?;
+        }
+        Ok(DispatchPlan::Start(PlannedDispatch {
+            dispatch: dispatch_id,
+            worker: worker_id,
+            spec,
+            factory,
+        }))
+    }
 
+    /// Start a planned dispatch: spawn the backend, register the handle, move
+    /// the attempt to Running and hand its event channel to a driver thread.
+    /// Returns as soon as the worker exists — never at the end of its life.
+    fn start_dispatch(&self, planned: PlannedDispatch) -> Result<(), KernelError> {
+        let PlannedDispatch { dispatch: dispatch_id, worker: worker_id, spec, factory } = planned;
         // ---- execution: intent is durable, now spawn ----
         let (sink, rx) = WorkerEventSink::channel(256);
         let worker_spec = WorkerSpec {
@@ -740,7 +898,7 @@ impl Kernel {
                 self.fail_dispatch(&dispatch_id, format!("spawn failed: {message}"))?;
             }
         }
-        Ok(dispatch_id)
+        Ok(())
     }
 
     /// Terminal failure for an attempt that never produced a result (spawn
@@ -1341,6 +1499,169 @@ impl Kernel {
         Ok(())
     }
 
+    // ---------- legacy AllowPlan migration (P0.3) ----------
+
+    /// Migrate one legacy `AllowPlan` approval into the authorization model.
+    ///
+    /// The result is a **question**, never a grant: the record lands in
+    /// `ScopeUnconfirmed`, and a task that references it cannot be dispatched
+    /// until [`Kernel::confirm_legacy_grant_scope`] records a user answer.
+    /// History is used only to bound what the re-confirmation may ask for
+    /// ([`approvals::legacy_baseline_scope`]) — it never authorizes anything by
+    /// itself and never widens what was recorded.
+    ///
+    /// This is the kernel-side entry point the chat integration will call; it
+    /// carries no chat-specific knowledge.
+    pub fn migrate_legacy_plan_grant(
+        &self,
+        session: &SessionHandle,
+        legacy: LegacyPlanGrant,
+        key: IdempotencyKey,
+    ) -> Result<LegacyGrantId, KernelError> {
+        self.require_control(session, "migrate_legacy_plan_grant")?;
+        self.require_live("migrate_legacy_plan_grant")?;
+        if let Some((target, _)) = self.with_store(|s| s.idem_lookup(&key)) {
+            let detail = match target {
+                IdemTarget::LegacyGrant(id) => {
+                    let plan = self.with_store(|s| s.legacy_grant(&id).map(|g| g.plan_id.clone()));
+                    match plan {
+                        Some(p) if p == legacy.plan_id => return Ok(id),
+                        Some(p) => format!("grant {id} was migrated from plan {p}, not {}", legacy.plan_id),
+                        None => return Err(KernelError::NotFound(format!("legacy plan grant {id}"))),
+                    }
+                }
+                other => format!("key already bound to {other:?}"),
+            };
+            return Err(KernelError::IdempotencyConflict { key: key.to_string(), detail });
+        }
+        let id = LegacyGrantId::new();
+        let baseline = approvals::legacy_baseline_scope(&legacy);
+        let summary = scope_summary(&baseline);
+        {
+            let mut store = self.inner.store.lock().unwrap();
+            store.state.legacy_grants.push(LegacyGrantRecord {
+                id: id.clone(),
+                plan_id: legacy.plan_id.clone(),
+                workspace: legacy.workspace.clone(),
+                legacy_approved_at_ms: legacy.approved_at_ms,
+                baseline_scope: baseline,
+                status: LegacyGrantStatus::ScopeUnconfirmed,
+                confirmed_scope: None,
+                grant_version: 1,
+                created_at_ms: now_ms(),
+                confirmed_at_ms: None,
+                consumed_by: None,
+            });
+            store.idem_insert(&key, IdemTarget::LegacyGrant(id.clone()), id.to_string());
+            store.persist()?;
+        }
+        self.emit(KernelEvent::LegacyGrantMigrated {
+            grant: id.clone(),
+            plan_id: legacy.plan_id,
+            scope_summary: summary,
+        })?;
+        Ok(id)
+    }
+
+    /// Answer a migrated grant with the scope the user re-confirms.
+    ///
+    /// The scope must stay within the migrated baseline: a re-confirmation may
+    /// narrow what history recorded, never grow it. Any live session may answer
+    /// — the record plus its `grant_version` is the authorization, exactly as
+    /// for a pending approval.
+    pub fn confirm_legacy_grant_scope(
+        &self,
+        _session: &SessionHandle,
+        grant: &LegacyGrantId,
+        grant_version: u64,
+        scope: ApprovalScope,
+    ) -> Result<(), KernelError> {
+        let summary = {
+            let mut store = self.inner.store.lock().unwrap();
+            let record = store
+                .legacy_grant(grant)
+                .cloned()
+                .ok_or_else(|| KernelError::NotFound(format!("legacy plan grant {grant}")))?;
+            if grant_version != record.grant_version {
+                return Err(KernelError::LegacyGrantStale {
+                    grant: grant.clone(),
+                    expected: record.grant_version,
+                    got: grant_version,
+                });
+            }
+            if record.status != LegacyGrantStatus::ScopeUnconfirmed {
+                return Err(KernelError::LegacyGrantState {
+                    grant: grant.clone(),
+                    status: record.status,
+                });
+            }
+            if let Some(detail) = approvals::scope_widening(&scope, &record.baseline_scope) {
+                return Err(KernelError::LegacyGrantWidensScope {
+                    grant: grant.clone(),
+                    detail,
+                });
+            }
+            let summary = scope_summary(&scope);
+            let record = store.legacy_grant_mut(grant).unwrap();
+            record.status = LegacyGrantStatus::Confirmed;
+            record.confirmed_scope = Some(scope);
+            record.confirmed_at_ms = Some(now_ms());
+            store.persist()?;
+            summary
+        };
+        self.emit(KernelEvent::LegacyGrantConfirmed {
+            grant: grant.clone(),
+            scope_summary: summary,
+        })?;
+        Ok(())
+    }
+
+    /// Refuse or revoke a migrated grant. Bumps `grant_version`, so a late
+    /// confirmation carrying the old version is stale. Idempotent on an
+    /// already-rejected record; a spent (`Consumed`) grant cannot be revoked
+    /// — its authorization died with the attempt that consumed it.
+    pub fn revoke_legacy_grant(
+        &self,
+        session: &SessionHandle,
+        grant: &LegacyGrantId,
+        reason: &str,
+    ) -> Result<(), KernelError> {
+        self.require_control(session, "revoke_legacy_grant")?;
+        {
+            let mut store = self.inner.store.lock().unwrap();
+            let record = store
+                .legacy_grant(grant)
+                .cloned()
+                .ok_or_else(|| KernelError::NotFound(format!("legacy plan grant {grant}")))?;
+            if record.status == LegacyGrantStatus::Rejected {
+                return Ok(());
+            }
+            if record.status == LegacyGrantStatus::Consumed {
+                return Err(KernelError::LegacyGrantState {
+                    grant: grant.clone(),
+                    status: record.status,
+                });
+            }
+            let record = store.legacy_grant_mut(grant).unwrap();
+            record.status = LegacyGrantStatus::Rejected;
+            record.grant_version += 1;
+            store.persist()?;
+        }
+        self.emit(KernelEvent::LegacyGrantRejected {
+            grant: grant.clone(),
+            reason: reason.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn legacy_grant(&self, id: &LegacyGrantId) -> Option<LegacyGrantRecord> {
+        self.with_store(|s| s.legacy_grant(id).cloned())
+    }
+
+    pub fn list_legacy_grants(&self) -> Vec<LegacyGrantRecord> {
+        self.with_store(|s| s.state.legacy_grants.clone())
+    }
+
     // ---------- queries ----------
 
     pub fn run(&self, id: &RunId) -> Option<RunRecord> {
@@ -1762,7 +2083,7 @@ impl Kernel {
         self.emit(KernelEvent::ApprovalRequested {
             approval,
             dispatch: dispatch.clone(),
-            scope_summary: format!("{} {:?}", scope.tool_class, scope.path_prefix),
+            scope_summary: scope_summary(&scope),
         })
         .ok();
     }
@@ -2007,6 +2328,38 @@ impl Kernel {
         if let Some(run) = self.run_of_dispatch(dispatch) {
             self.maybe_finish_run(&run);
         }
+    }
+}
+
+/// Audit-friendly one-line rendering of a scope (never a full tool payload).
+fn scope_summary(scope: &ApprovalScope) -> String {
+    format!("{} {:?}", scope.tool_class, scope.path_prefix)
+}
+
+/// A dispatch whose intent is durable and whose worker has not been started.
+/// The two phases exist so a caller can make several intents durable before
+/// any backend process exists.
+struct PlannedDispatch {
+    dispatch: DispatchId,
+    worker: WorkerId,
+    spec: TaskSpec,
+    factory: Arc<dyn AgentFactory>,
+}
+
+enum DispatchPlan {
+    Start(PlannedDispatch),
+    /// The idempotency key already bound this task to a dispatch: no second
+    /// side effect, and no second start.
+    Replay(DispatchId),
+}
+
+/// Why a legacy grant cannot authorize a dispatch right now.
+fn legacy_grant_refusal(grant: &LegacyGrantId, status: LegacyGrantStatus) -> KernelError {
+    match status {
+        LegacyGrantStatus::ScopeUnconfirmed => {
+            KernelError::LegacyGrantUnconfirmed { grant: grant.clone() }
+        }
+        status => KernelError::LegacyGrantState { grant: grant.clone(), status },
     }
 }
 

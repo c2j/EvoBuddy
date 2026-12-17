@@ -56,6 +56,7 @@ fn task_spec(dir: &Path) -> TaskSpec {
         agent_factory: "fake".into(),
         read_only: false,
         requires_approval: false,
+        legacy_grant: None,
         meta: serde_json::Value::Null,
     }
 }
@@ -2153,5 +2154,127 @@ fn confirmed_exited_never_parks_a_ready_task_in_a_concurrently_cancelled_run() {
         }
         drop(k);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+// ---------- batch dispatch ----------
+
+/// A batch makes every intent durable before the first backend worker exists,
+/// so a worker that finishes instantly can never settle before the last
+/// intent is on disk. Sequential `dispatch()` calls cannot promise that: the
+/// first worker's driver thread competes for the store lock with the second
+/// intent write.
+#[test]
+fn a_batch_persists_every_intent_before_any_worker_settles() {
+    for round in 0..25 {
+        let dir = tmpdir("batch");
+        let f = factory();
+        f.push_script(ok_steps());
+        f.push_script(ok_steps());
+        let k = open(&dir, f.clone());
+        let ctl = k.control_session();
+        let work_a = tmpdir("batch-a");
+        let work_b = tmpdir("batch-b");
+        let run = k
+            .create_run(&ctl, "goal", IdempotencyKey::new("run-batch"))
+            .unwrap();
+        let task_a = k
+            .add_task(&ctl, &run, task_spec(&work_a), IdempotencyKey::new("task-batch-a"))
+            .unwrap();
+        let task_b = k
+            .add_task(&ctl, &run, task_spec(&work_b), IdempotencyKey::new("task-batch-b"))
+            .unwrap();
+
+        let results = k.dispatch_batch(
+            &ctl,
+            &[
+                (task_a.clone(), IdempotencyKey::new("d-batch-a")),
+                (task_b.clone(), IdempotencyKey::new("d-batch-b")),
+            ],
+        );
+        let ids: Vec<DispatchId> = results
+            .into_iter()
+            .map(|result| result.expect("both tasks are admissible"))
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(
+            wait_for(
+                || ids.iter().all(|id| k
+                    .get_dispatch(id)
+                    .map(|d| d.status == DispatchStatus::Succeeded)
+                    .unwrap_or(false)),
+                Duration::from_secs(5)
+            ),
+            "round {round}: both dispatches must settle"
+        );
+
+        let events = k.events_since(EventCursor(0));
+        let last_intent = events
+            .iter()
+            .rposition(|e| matches!(e.event, KernelEvent::DispatchIntent { .. }))
+            .expect("dispatch intents");
+        let first_settle = events
+            .iter()
+            .position(|e| matches!(e.event, KernelEvent::DispatchSettled { .. }))
+            .expect("a settle");
+        assert!(
+            last_intent < first_settle,
+            "round {round}: an intent landed after a settle"
+        );
+
+        drop(k);
+        for path in [&dir, &work_a, &work_b] {
+            std::fs::remove_dir_all(path).ok();
+        }
+    }
+}
+
+/// P0.4 holds inside a batch: the first planned intent already claims its
+/// directory, so a second writable task on the same directory is refused
+/// while the first one still runs.
+#[test]
+fn a_batch_refuses_a_second_writable_task_in_the_same_directory() {
+    let dir = tmpdir("batch-shared");
+    let f = factory();
+    f.push_script(ok_steps());
+    f.push_script(ok_steps());
+    let k = open(&dir, f.clone());
+    let ctl = k.control_session();
+    let work = tmpdir("batch-shared-work");
+    let run = k
+        .create_run(&ctl, "goal", IdempotencyKey::new("run-shared"))
+        .unwrap();
+    let task_a = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-shared-a"))
+        .unwrap();
+    let task_b = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-shared-b"))
+        .unwrap();
+
+    let results = k.dispatch_batch(
+        &ctl,
+        &[
+            (task_a.clone(), IdempotencyKey::new("d-shared-a")),
+            (task_b.clone(), IdempotencyKey::new("d-shared-b")),
+        ],
+    );
+    assert!(results[0].is_ok(), "{:?}", results[0]);
+    match &results[1] {
+        Err(KernelError::DirConflict { .. }) => {}
+        other => panic!("expected a directory conflict, got {other:?}"),
+    }
+    assert_eq!(k.task(&task_b).unwrap().status, TaskStatus::Ready);
+
+    let intents = k
+        .events_since(EventCursor(0))
+        .iter()
+        .filter(|e| matches!(e.event, KernelEvent::DispatchIntent { .. }))
+        .count();
+    assert_eq!(intents, 1, "the refused task must leave no attempt behind");
+
+    drop(k);
+    for path in [&dir, &work] {
+        std::fs::remove_dir_all(path).ok();
     }
 }

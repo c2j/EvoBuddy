@@ -47,7 +47,10 @@ impl ApprovalScope {
             return false;
         }
         match (&self.path_prefix, path) {
-            (Some(prefix), Some(p)) => normalize(p).starts_with(prefix),
+            // Both sides go through `normalize_dir`, so a symlinked alias
+            // (`/tmp` vs `/private/tmp`) cannot make a covered path look
+            // outside the grant — nor an outside path look covered.
+            (Some(prefix), Some(p)) => normalize_dir(p).starts_with(normalize_dir(prefix)),
             (Some(_), None) => false,
             (None, _) => true,
         }
@@ -72,9 +75,122 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Normalize a directory for admission/scope checks: canonicalize when it
-/// exists (resolves symlinks), else lexical normalize.
+/// exists (resolves symlinks), else canonicalize the deepest existing ancestor
+/// and re-attach the remainder lexically. The fallback matters: a grant over
+/// `/w` must still cover `/w/new-file` before that file exists, and on macOS
+/// `/var` → `/private/var` would otherwise make an in-scope path look outside.
 pub fn normalize_dir(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| normalize(path))
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let lexical = normalize(path);
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = lexical.clone();
+    while let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) {
+        let name = name.to_os_string();
+        let parent = parent.to_path_buf();
+        remainder.push(name);
+        probe = parent;
+        if let Ok(canon) = probe.canonicalize() {
+            let mut out = canon;
+            for part in remainder.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+    }
+    lexical
+}
+
+/// A legacy `AllowPlan` approval as the chat path recorded it. It is history,
+/// not authorization: migrating one can only produce a question the user has to
+/// answer again (P0.3 — history never widens permission).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyPlanGrant {
+    /// Identity of the legacy plan item; opaque to the kernel.
+    pub plan_id: String,
+    /// Workspace the legacy plan was approved for.
+    pub workspace: PathBuf,
+    /// When the legacy approval happened. Audit only — it never authorizes.
+    pub approved_at_ms: u64,
+    /// Scope the legacy record actually carried. `None` is the old `AllowPlan`
+    /// path: every tool was allowed and no scope was ever recorded.
+    #[serde(default)]
+    pub explicit_scope: Option<ApprovalScope>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyGrantStatus {
+    /// Migrated, waiting for the user to re-confirm a scope. NOT an
+    /// authorization: a task that references it cannot be dispatched.
+    ScopeUnconfirmed,
+    /// The user re-confirmed a scope no wider than the migrated baseline.
+    Confirmed,
+    /// The one-shot confirmation was spent by exactly one dispatch.
+    Consumed,
+    /// Refused or revoked. Terminal.
+    Rejected,
+}
+
+impl LegacyGrantStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, LegacyGrantStatus::Consumed | LegacyGrantStatus::Rejected)
+    }
+    /// Only a re-confirmed grant may authorize a dispatch.
+    pub fn authorizes_dispatch(self) -> bool {
+        self == LegacyGrantStatus::Confirmed
+    }
+}
+
+/// The widest scope a re-confirmation of `legacy` may produce. A legacy record
+/// that carried a scope keeps exactly that scope; one that carried none (the
+/// `AllowPlan` path) asks the `*`-inside-the-workspace question from
+/// [`ApprovalScope::from_legacy_plan`]. Migration never derives anything wider
+/// than what was recorded.
+pub fn legacy_baseline_scope(legacy: &LegacyPlanGrant) -> ApprovalScope {
+    match &legacy.explicit_scope {
+        Some(scope) => ApprovalScope {
+            tool_class: scope.tool_class.clone(),
+            path_prefix: scope.path_prefix.as_deref().map(normalize_dir),
+            description: scope.description.clone(),
+        },
+        None => ApprovalScope::from_legacy_plan(&legacy.workspace),
+    }
+}
+
+/// Why `candidate` would authorize more than `baseline` allows, or `None` when
+/// it stays within it. Widening is refused: a different tool class is not a
+/// subset of a specific one, and dropping the path prefix removes the only
+/// constraint the baseline had.
+pub fn scope_widening(candidate: &ApprovalScope, baseline: &ApprovalScope) -> Option<String> {
+    let class_ok = baseline.tool_class == "*" || candidate.tool_class == baseline.tool_class;
+    if !class_ok {
+        return Some(format!(
+            "tool_class '{}' is not covered by '{}'",
+            candidate.tool_class, baseline.tool_class
+        ));
+    }
+    match (&baseline.path_prefix, &candidate.path_prefix) {
+        (None, _) => None,
+        (Some(base), None) => Some(format!(
+            "path_prefix is unconstrained where the baseline limited it to {}",
+            base.display()
+        )),
+        (Some(base), Some(candidate)) => {
+            let candidate = normalize_dir(candidate);
+            let base = normalize_dir(base);
+            if candidate.starts_with(&base) {
+                None
+            } else {
+                Some(format!(
+                    "path {} is outside the baseline {}",
+                    candidate.display(),
+                    base.display()
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +354,15 @@ mod tests {
     }
 
     #[test]
+    fn a_path_that_does_not_exist_yet_inherits_its_ancestors_symlinks() {
+        // A grant covers files the worker has not created yet; those cannot be
+        // canonicalized, so their symlinked ancestors must still be resolved.
+        let base = normalize_dir(Path::new("/tmp"));
+        let child = normalize_dir(Path::new("/tmp/eb-kernel-absent/inner"));
+        assert!(child.starts_with(&base), "{child:?} must be under {base:?}");
+    }
+
+    #[test]
     fn invalidation_bumps_version() {
         let mut rs = vec![rec(), rec()];
         rs[1].status = ApprovalStatus::Granted;
@@ -256,5 +381,100 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(rs.iter().all(|r| r.status == ApprovalStatus::Invalidated));
         assert!(rs.iter().all(|r| r.grant_version == 4));
+    }
+
+    fn legacy(explicit: Option<ApprovalScope>) -> LegacyPlanGrant {
+        LegacyPlanGrant {
+            plan_id: "plan-1".into(),
+            workspace: PathBuf::from("/w"),
+            approved_at_ms: 7,
+            explicit_scope: explicit,
+        }
+    }
+
+    #[test]
+    fn a_scopeless_legacy_plan_asks_the_workspace_wildcard_question() {
+        let baseline = legacy_baseline_scope(&legacy(None));
+        assert_eq!(baseline.tool_class, "*");
+        assert_eq!(baseline.path_prefix, Some(normalize_dir(Path::new("/w"))));
+    }
+
+    #[test]
+    fn a_scoped_legacy_plan_keeps_exactly_the_scope_it_recorded() {
+        let recorded = ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: Some(PathBuf::from("/w/sub")),
+            description: "recorded".into(),
+        };
+        let baseline = legacy_baseline_scope(&legacy(Some(recorded.clone())));
+        assert_eq!(baseline.tool_class, "fs.write");
+        assert_eq!(baseline.path_prefix, Some(normalize_dir(Path::new("/w/sub"))));
+        assert_eq!(baseline.description, "recorded");
+    }
+
+    #[test]
+    fn widening_a_migrated_scope_is_detected() {
+        let baseline = legacy_baseline_scope(&legacy(Some(ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: Some(PathBuf::from("/w")),
+            description: String::new(),
+        })));
+        // Another tool class is not a subset of the recorded one.
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "terminal.exec".into(), path_prefix: Some("/w".into()), description: String::new() },
+            &baseline
+        )
+        .is_some());
+        // A wildcard is wider than a specific class.
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "*".into(), path_prefix: Some("/w".into()), description: String::new() },
+            &baseline
+        )
+        .is_some());
+        // Dropping the path constraint removes the only limit the baseline had.
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "fs.write".into(), path_prefix: None, description: String::new() },
+            &baseline
+        )
+        .is_some());
+        // A path outside the baseline prefix is outside the grant.
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "fs.write".into(), path_prefix: Some("/other".into()), description: String::new() },
+            &baseline
+        )
+        .is_some());
+        // Equal and narrower scopes stay inside it.
+        assert!(scope_widening(&baseline, &baseline).is_none());
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "fs.write".into(), path_prefix: Some("/w/deep".into()), description: String::new() },
+            &baseline
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_wildcard_baseline_still_bounds_the_path() {
+        let baseline = legacy_baseline_scope(&legacy(None));
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "fs.write".into(), path_prefix: Some("/w/a".into()), description: String::new() },
+            &baseline
+        )
+        .is_none());
+        assert!(scope_widening(
+            &ApprovalScope { tool_class: "*".into(), path_prefix: Some("/elsewhere".into()), description: String::new() },
+            &baseline
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn only_a_reconfirmed_grant_authorizes_a_dispatch() {
+        assert!(!LegacyGrantStatus::ScopeUnconfirmed.authorizes_dispatch());
+        assert!(LegacyGrantStatus::Confirmed.authorizes_dispatch());
+        assert!(!LegacyGrantStatus::Consumed.authorizes_dispatch());
+        assert!(!LegacyGrantStatus::Rejected.authorizes_dispatch());
+        assert!(LegacyGrantStatus::Consumed.is_terminal());
+        assert!(LegacyGrantStatus::Rejected.is_terminal());
+        assert!(!LegacyGrantStatus::ScopeUnconfirmed.is_terminal());
     }
 }

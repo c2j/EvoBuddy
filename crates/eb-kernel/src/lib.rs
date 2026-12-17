@@ -8,6 +8,7 @@
 //!
 //! No GTK/glib/rutis dependencies; everything here runs headless.
 
+pub mod acp;
 pub mod agent;
 pub mod approvals;
 pub mod events;
@@ -19,6 +20,7 @@ pub mod states;
 pub mod store;
 pub mod workdir;
 
+pub use acp::{AcpConfig, AcpFactory};
 pub use agent::*;
 pub use approvals::*;
 pub use events::*;

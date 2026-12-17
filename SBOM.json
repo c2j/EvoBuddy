@@ -784,6 +784,18 @@
    "version": "0.7.42"
   },
   {
+   "bom-ref": "pkg:cargo/eb-kernel-cli@0.7.42",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "name": "eb-kernel-cli",
+   "purl": "pkg:cargo/eb-kernel-cli@0.7.42",
+   "type": "library",
+   "version": "0.7.42"
+  },
+  {
    "bom-ref": "pkg:cargo/eb-plugin-ext-loader@0.7.42",
    "licenses": [
     {

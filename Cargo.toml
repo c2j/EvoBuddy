@@ -13,6 +13,7 @@ members = [
     "crates/eb",
     "crates/eb-api",
     "crates/eb-kernel",
+    "crates/eb-kernel-cli",
     "crates/plugins/eb-plugin-nav",
     "crates/plugins/eb-plugin-notices",
     "crates/plugins/eb-plugin-composer",
