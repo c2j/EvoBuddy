@@ -495,7 +495,10 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<RawRequest,
 /// unauthenticated slots.
 fn gate(ctx: &Ctx, raw: &RawRequest) -> Result<(), Response> {
     let host = raw.headers.get("host").map(String::as_str).unwrap_or("");
-    if host != format!("127.0.0.1:{}", ctx.port) && host != format!("[::1]:{}", ctx.port) {
+    // The listener is IPv4 loopback only, so the one accepted Host form is the
+    // one that can actually reach it: every IPv6 form, `[::1]:{port}` included,
+    // is answered 400 rather than carried as an allowance nothing can use.
+    if host != format!("127.0.0.1:{}", ctx.port) {
         return Err(text(400, "bad host"));
     }
     if raw.method != "POST" {
@@ -528,8 +531,7 @@ fn gate(ctx: &Ctx, raw: &RawRequest) -> Result<(), Response> {
     }
     if let Some(origin) = raw.headers.get("origin") {
         let own = format!("http://127.0.0.1:{}", ctx.port);
-        let own_v6 = format!("http://[::1]:{}", ctx.port);
-        if origin != &own && origin != &own_v6 {
+        if origin != &own {
             return Err(text(403, "bad origin"));
         }
     }
@@ -2072,6 +2074,93 @@ mod tests {
         // plane, and it is the one thing here that is audited.
         let (status, _, value) = rpc(port, None, serde_json::from_str(&body).unwrap());
         assert_eq!(status, 400, "{value}");
+        let lines = audit_since(&kernel, 0);
+        assert_eq!(lines.len(), 1, "{lines:?} response={value}");
+        assert!(!lines[0].allowed);
+        assert_eq!(lines[0].target, "kernel_status");
+
+        drop(entry);
+        kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_bound_ipv4_host_and_origin_pass_the_gate() {
+        let dir = temp_dir("host-origin");
+        let kernel = bare_kernel(&dir.join("kernel"));
+        let entry = McpEntry::start(kernel.clone(), 0, TOKEN).unwrap();
+        let port = entry.port();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "kernel_status", "arguments": {} }
+        })
+        .to_string();
+
+        let request = |host_line: &str, extra: &str| {
+            format!(
+                "POST /t/{TOKEN}/mcp HTTP/1.1\r\n{host_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                body.len()
+            )
+        };
+
+        // The listener is IPv4 loopback, so anything but the one bound form is
+        // refused before the token is even compared — IPv6 included.
+        for host in [
+            format!("127.0.0.01:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+            format!("[::ffff:127.0.0.1]:{port}"),
+            "127.0.0.1".to_string(),
+            String::new(),
+        ] {
+            let (status, _, response) = raw(port, &request(&format!("Host: {host}\r\n"), ""));
+            assert_eq!(status, 400, "host {host:?}");
+            assert_eq!(response, "bad host", "host {host:?}");
+        }
+
+        // No Host header at all is the same refusal.
+        let (status, _, response) = raw(port, &request("", ""));
+        assert_eq!(status, 400);
+        assert_eq!(response, "bad host");
+
+        for origin in [
+            format!("http://[::1]:{port}"),
+            format!("http://127.0.0.01:{port}"),
+            format!("http://localhost:{port}"),
+        ] {
+            let (status, _, response) = raw(
+                port,
+                &request(
+                    &format!("Host: 127.0.0.1:{port}\r\n"),
+                    &format!("Origin: {origin}\r\n"),
+                ),
+            );
+            assert_eq!(status, 403, "origin {origin}");
+            assert_eq!(response, "bad origin", "origin {origin}");
+        }
+
+        // A gate refusal never becomes a request, so it may not grow the log.
+        assert!(
+            audit_since(&kernel, 0).is_empty(),
+            "{:?}",
+            audit_since(&kernel, 0)
+        );
+
+        // The bound pair still passes the gate: this reaches the dispatch and
+        // is refused for carrying no session, which is a JSON-RPC body and the
+        // one audited attempt.
+        let (status, _, response) = raw(
+            port,
+            &request(
+                &format!("Host: 127.0.0.1:{port}\r\n"),
+                &format!("Origin: http://127.0.0.1:{port}\r\n"),
+            ),
+        );
+        assert_eq!(status, 400, "{response}");
+        let value: Value = serde_json::from_str(&response).expect("a JSON-RPC error body");
+        assert!(value["error"]["code"].is_i64(), "{value}");
         let lines = audit_since(&kernel, 0);
         assert_eq!(lines.len(), 1, "{lines:?} response={value}");
         assert!(!lines[0].allowed);
