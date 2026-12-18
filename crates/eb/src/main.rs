@@ -87,6 +87,11 @@ mod widgets;
 mod workspace;
 mod workspace_ui;
 
+// Real external-LLM acceptance for #55 P1: test-only, so it never ships in
+// the binary and never costs a call unless ZAI_API_KEY is set.
+#[cfg(test)]
+mod external_llm_acceptance;
+
 use std::rc::Rc;
 use std::time::Duration;
 
