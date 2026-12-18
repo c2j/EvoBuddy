@@ -121,7 +121,7 @@ pub enum Access {
 /// tail.
 const EVIDENCE_BLOCK: usize = 64 * 1024;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
         hash ^= u64::from(byte);
@@ -157,16 +157,9 @@ pub(crate) struct ContentEvidence {
 
 impl ContentEvidence {
     pub(crate) fn of(bytes: &[u8]) -> Self {
-        let mut blocks = Vec::with_capacity(bytes.len() / EVIDENCE_BLOCK);
-        let mut rest = bytes;
-        while rest.len() >= EVIDENCE_BLOCK {
-            blocks.push(fnv1a(&rest[..EVIDENCE_BLOCK]));
-            rest = &rest[EVIDENCE_BLOCK..];
-        }
-        ContentEvidence {
-            blocks,
-            tail: rest.to_vec(),
-        }
+        let mut builder = EvidenceBuilder::new();
+        builder.update(bytes);
+        builder.finish()
     }
 
     /// Bytes this evidence covers.
@@ -204,6 +197,53 @@ impl ContentEvidence {
             return false;
         }
         self.tail.len() >= fresh.tail.len() && self.tail[..fresh.tail.len()] == fresh.tail[..]
+    }
+
+    /// A short, stable label for this evidence — the same bytes always
+    /// produce the same value, so a bound version can be shown and compared
+    /// without holding the bytes.
+    pub(crate) fn digest(&self) -> u64 {
+        let mut hash = fnv1a(&self.tail);
+        for block in &self.blocks {
+            hash ^= *block;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^ (self.len() as u64)
+    }
+}
+
+/// Streaming accumulator for [`ContentEvidence`]: a whole file can be
+/// evidenced without ever holding its bytes, which is what makes binding a
+/// delivery version cheap for a file of any size.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EvidenceBuilder {
+    blocks: Vec<u64>,
+    tail: Vec<u8>,
+}
+
+impl EvidenceBuilder {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = EVIDENCE_BLOCK - self.tail.len();
+            let take = room.min(bytes.len());
+            self.tail.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.tail.len() == EVIDENCE_BLOCK {
+                self.blocks.push(fnv1a(&self.tail));
+                self.tail.clear();
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> ContentEvidence {
+        ContentEvidence {
+            blocks: self.blocks,
+            tail: self.tail,
+        }
     }
 }
 
@@ -545,6 +585,9 @@ pub struct FileRegistry {
     /// V2 change review: the reported change events and the reviewed marks,
     /// keyed by the same canonical identity the entries merge by.
     review: crate::review::ReviewLog,
+    /// V3 delivery: the final-artifact marks and the verifiable complete
+    /// versions bound to them, keyed by the same canonical identity.
+    delivery: crate::delivery::DeliveryPlan,
 }
 
 impl FileRegistry {
@@ -555,6 +598,15 @@ impl FileRegistry {
 
     pub(crate) fn review_mut(&mut self) -> &mut crate::review::ReviewLog {
         &mut self.review
+    }
+
+    /// The task's delivery plan (read-only).
+    pub fn delivery(&self) -> &crate::delivery::DeliveryPlan {
+        &self.delivery
+    }
+
+    pub(crate) fn delivery_mut(&mut self) -> &mut crate::delivery::DeliveryPlan {
+        &mut self.delivery
     }
 
     /// Register one reliable report. `root` is the task workspace root the

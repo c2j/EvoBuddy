@@ -151,6 +151,9 @@ pub struct Views {
     pub reveals: RefCell<Vec<gtk::Button>>,
     /// Owns the in-flight agent turn and its event drain loop.
     pub agent: Rc<Runner>,
+    /// The last V3 export's per-item account, with the task it belongs to.
+    /// The delivery page paints it; switching tasks drops it.
+    delivery_report: Rc<RefCell<Option<(usize, eb_api::delivery::ExportReport)>>>,
     refresher: Refresher,
     /// Sidebar row click: show that task's conversation. Public so the switch
     /// harness can drive the same path a click does.
@@ -1741,6 +1744,85 @@ pub fn build(
         },
         pending_range,
     };
+    // The V3 delivery page's store callbacks. Marking, binding and exporting
+    // are explicit user actions; the model re-verifies at action time and the
+    // result comes back through the next refresh. The export keeps its report
+    // in a shared cell so the refresh can hand the same account to the page.
+    let delivery_report: Rc<RefCell<Option<(usize, eb_api::delivery::ExportReport)>>> =
+        Rc::new(RefCell::new(None));
+    let delivery_wiring = crate::delivery_view::DeliveryWiring {
+        mark: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: std::path::PathBuf, final_artifact: bool| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                let result = app.mark_delivery_final(index, &path, final_artifact);
+                drop(app);
+                refresher.request();
+                result
+            })
+        },
+        bind: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: std::path::PathBuf| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                let result = app.bind_delivery_version(index, &path).map(|_| ());
+                drop(app);
+                refresher.request();
+                result
+            })
+        },
+        reconfirm: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: std::path::PathBuf| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                let result = app.reconfirm_delivery_version(index, &path).map(|_| ());
+                drop(app);
+                refresher.request();
+                result
+            })
+        },
+        clear: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            Rc::new(move |path: std::path::PathBuf| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return;
+                };
+                app.clear_delivery_version(index, &path);
+                drop(app);
+                refresher.request();
+            })
+        },
+        export: {
+            let store = store.clone();
+            let refresher = refresher.clone();
+            let report_cell = delivery_report.clone();
+            Rc::new(move |destination: std::path::PathBuf| {
+                let mut app = store.borrow_mut();
+                let Route::Task(index) = app.route.clone() else {
+                    return Err("no task is open".to_string());
+                };
+                let report = app.export_delivery(index, &destination);
+                drop(app);
+                *report_cell.borrow_mut() = Some((index, report));
+                refresher.request();
+                Ok(())
+            })
+        },
+    };
     let detail = detail::build(
         &detail::Wiring {
             close: hide_detail.clone(),
@@ -1749,6 +1831,7 @@ pub fn build(
             plugin: open_feedback,
             files: files_wiring,
             review: review_wiring,
+            delivery: delivery_wiring,
         },
         contribs,
     );
@@ -1850,6 +1933,7 @@ pub fn build(
         chat_composer,
         reveals: RefCell::new(reveals),
         agent,
+        delivery_report: delivery_report.clone(),
         refresher,
         open_task,
         toggle_artifact,
@@ -2853,7 +2937,11 @@ impl Views {
         // the only content (a task that only reported files), and drops back
         // when the registry empties. An explicit toggle is not second-guessed
         // while real content exists for the other page.
-        if detail::page(&self.detail) == detail::PanelPage::Files && !has_files {
+        if matches!(
+            detail::page(&self.detail),
+            detail::PanelPage::Files | detail::PanelPage::Delivery
+        ) && !has_files
+        {
             detail::set_page(&self.detail, detail::PanelPage::Artifacts);
         } else if detail::page(&self.detail) == detail::PanelPage::Artifacts
             && has_files
@@ -2865,7 +2953,9 @@ impl Views {
         }
         let files_page = matches!(
             detail::page(&self.detail),
-            detail::PanelPage::Files | detail::PanelPage::Review
+            detail::PanelPage::Files
+                | detail::PanelPage::Review
+                | detail::PanelPage::Delivery
         );
         if show_webview {
             // The host was presented above. The native editor stays detached.
@@ -2875,6 +2965,17 @@ impl Views {
                     .map(|index| app.review_files(index))
                     .unwrap_or_default();
                 detail::fill_review(&self.detail, &reviews);
+                detail::show_host(&self.detail, false);
+            } else if detail::page(&self.detail) == detail::PanelPage::Delivery {
+                let rows = current_task
+                    .map(|index| app.delivery_rows(index))
+                    .unwrap_or_default();
+                let report = self.delivery_report.borrow();
+                let report = report
+                    .as_ref()
+                    .filter(|(task, _)| Some(*task) == current_task)
+                    .map(|(_, report)| report);
+                detail::fill_delivery(&self.detail, &rows, report);
                 detail::show_host(&self.detail, false);
             } else if files_page {
                 let current_reading =

@@ -139,13 +139,26 @@ pub struct Snapshot {
     /// at all — lives in [`crate::pdf`]. The host rasterizes; nothing here
     /// decodes a page.
     pub pdf: Option<crate::pdf::PdfDocument>,
+    /// Set for DOCX snapshots. `bytes` then holds the container; the block
+    /// model lives in [`crate::office`]. A container cut by the read cap is
+    /// refused rather than half-parsed, so this is only ever a whole
+    /// document.
+    pub office: Option<crate::office::DocxDocument>,
+    /// Set for HTML and SVG snapshots. `bytes` then holds the source; the
+    /// blocks and the list of what was deliberately not shown live in
+    /// [`crate::web`]. Nothing in that module executes or loads.
+    pub web: Option<crate::web::WebDocument>,
 }
 
 impl Snapshot {
-    /// Display text for text snapshots; `None` for image and PDF snapshots,
-    /// whose bytes are not selectable text.
+    /// Display text for text snapshots; `None` for image, PDF, document and
+    /// markup snapshots, whose bytes are not selectable text.
     pub fn text(&self) -> Option<&str> {
-        if self.image.is_some() || self.pdf.is_some() {
+        if self.image.is_some()
+            || self.pdf.is_some()
+            || self.office.is_some()
+            || self.web.is_some()
+        {
             return None;
         }
         std::str::from_utf8(&self.bytes).ok()
@@ -348,6 +361,8 @@ fn snapshot_of(raw: RawRead, intent: ReadIntent) -> Snapshot {
         file_size: raw.size,
         image: None,
         pdf: None,
+        office: None,
+        web: None,
     }
 }
 
@@ -381,7 +396,36 @@ fn version_bytes(raw: &RawRead) -> Option<Vec<u8>> {
             PdfRoute::Refused(_, _) => None,
         };
     }
+    // A container or a markup preview only exists when it parsed whole, so a
+    // refused read hashes to nothing rather than to bytes nothing displays.
+    if crate::office::routes_to_docx(&raw.path, &raw.bytes) {
+        return office_document(raw).is_ready().then(|| raw.bytes.clone());
+    }
+    if let Some(kind) = crate::web::routes_to_web(&raw.path, &raw.bytes) {
+        return web_document(kind, raw).is_ready().then(|| raw.bytes.clone());
+    }
     utf8_text_bytes(&raw.bytes, raw.truncated)
+}
+
+/// The DOCX preview this raw read yields, or the refusal that says why it
+/// yields none.
+fn office_document(raw: &RawRead) -> crate::office::DocxDocument {
+    crate::office::DocxDocument::parse(
+        &raw.bytes,
+        raw.truncated,
+        &crate::office::DocxLimits::default(),
+    )
+}
+
+/// The markup preview this raw read yields, or the refusal that says why it
+/// yields none.
+fn web_document(kind: crate::web::WebKind, raw: &RawRead) -> crate::web::WebDocument {
+    crate::web::WebDocument::parse_bytes(
+        kind,
+        &raw.bytes,
+        raw.truncated,
+        &crate::web::WebLimits::default(),
+    )
 }
 
 /// The content version a raw read proves, computed exactly the way a
@@ -393,9 +437,14 @@ pub(crate) fn read_version(raw: &RawRead) -> Option<u64> {
 }
 
 /// The display text of a raw read: the same bytes a text snapshot would
-/// keep. `None` for image and PDF payloads and non-UTF-8 content.
+/// keep. `None` for image, PDF, document and markup payloads, and for
+/// non-UTF-8 content.
 pub(crate) fn read_text(raw: &RawRead) -> Option<String> {
-    if media::image_format(&raw.bytes).is_some() || is_pdf_document(raw) {
+    if media::image_format(&raw.bytes).is_some()
+        || is_pdf_document(raw)
+        || crate::office::routes_to_docx(&raw.path, &raw.bytes)
+        || crate::web::routes_to_web(&raw.path, &raw.bytes).is_some()
+    {
         return None;
     }
     utf8_text_bytes(&raw.bytes, raw.truncated).and_then(|bytes| String::from_utf8(bytes).ok())
@@ -424,6 +473,42 @@ fn payload_of(raw: RawRead, intent: ReadIntent) -> (Option<Snapshot>, ReadStatus
             }
             PdfRoute::Text => text_payload(raw, intent),
             PdfRoute::Refused(status, reason) => (None, status, Some(reason)),
+        };
+    }
+    if crate::office::routes_to_docx(&raw.path, &raw.bytes) {
+        let document = office_document(&raw);
+        return match document.status() {
+            crate::office::DocxStatus::Ready => {
+                let mut snapshot = snapshot_of(raw, intent);
+                snapshot.office = Some(document);
+                (Some(snapshot), ReadStatus::Ready, None)
+            }
+            crate::office::DocxStatus::Truncated => (
+                None,
+                ReadStatus::Truncated,
+                Some("文档超过读取上限，只读到前一部分，无法预览".to_string()),
+            ),
+            crate::office::DocxStatus::Refused(reason) => {
+                (None, ReadStatus::Unreadable, Some(reason.clone()))
+            }
+        };
+    }
+    if let Some(kind) = crate::web::routes_to_web(&raw.path, &raw.bytes) {
+        let document = web_document(kind, &raw);
+        return match document.status() {
+            crate::web::WebStatus::Ready => {
+                let mut snapshot = snapshot_of(raw, intent);
+                snapshot.web = Some(document);
+                (Some(snapshot), ReadStatus::Ready, None)
+            }
+            crate::web::WebStatus::Truncated => (
+                None,
+                ReadStatus::Truncated,
+                Some("文件超过读取上限，只读到前一部分，无法预览".to_string()),
+            ),
+            crate::web::WebStatus::Refused(reason) => {
+                (None, ReadStatus::Unreadable, Some(reason.clone()))
+            }
         };
     }
     text_payload(raw, intent)
@@ -3041,6 +3126,119 @@ mod tests {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.contains("PDF")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    /// V3 format extension: a DOCX read becomes a document preview, and its
+    /// bytes are never offered as selectable text.
+    #[test]
+    fn a_docx_read_becomes_a_document_snapshot_rather_than_text() {
+        let root = tempdir("docx");
+        let archive = crate::office::fixture::document(
+            "<w:p><w:r><w:t>Report</w:t></w:r></w:p>",
+        );
+        std::fs::write(root.join("report.docx"), &archive).unwrap();
+        let (mut app, task) = app_with_file(&root, "report.docx");
+
+        let status = app.open_reading(
+            task,
+            &root.join("report.docx"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("a reading exists");
+        let snapshot = reading.snapshot.as_ref().expect("a snapshot exists");
+        let document = snapshot.office.as_ref().expect("a document preview");
+        assert!(document.is_ready(), "{:?}", document.status());
+        assert_eq!(document.text(), "Report\n");
+        assert!(snapshot.text().is_none(), "container bytes are not text");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A container cut by the read cap is refused with words: half a ZIP is
+    /// not a document, and inventing the rest would show content the file
+    /// never held.
+    #[test]
+    fn a_docx_the_read_cap_cut_is_refused_with_a_reason() {
+        let root = tempdir("docx-cut");
+        let body = crate::office::fixture::body_xml("<w:p><w:r><w:t>hi</w:t></w:r></w:p>");
+        let padding = vec![0u8; 600 * 1024];
+        let archive = crate::office::fixture::zip(&[
+            crate::office::fixture::stored("word/document.xml", &body),
+            crate::office::fixture::stored("padding.bin", &padding),
+        ]);
+        std::fs::write(root.join("big.docx"), &archive).unwrap();
+        let (mut app, task) = app_with_file(&root, "big.docx");
+
+        let status = app.open_reading(
+            task,
+            &root.join("big.docx"),
+            ReadIntent::AgentPreview,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Truncated));
+        let reading = app.reading(task).expect("a reading exists");
+        assert!(reading.snapshot.is_none(), "a partial container is never parsed");
+        assert!(reading.detail.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// V3 format extension: an HTML read becomes a static preview that says
+    /// what it refused to run.
+    #[test]
+    fn an_html_read_becomes_a_static_preview_that_lists_what_it_dropped() {
+        let root = tempdir("html");
+        std::fs::write(
+            root.join("page.html"),
+            "<h1>Report</h1><script>alert(1)</script><img src=\"https://example.com/a.png\" alt=\"chart\">",
+        )
+        .unwrap();
+        let (mut app, task) = app_with_file(&root, "page.html");
+
+        let status = app.open_reading(
+            task,
+            &root.join("page.html"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("a reading exists");
+        let snapshot = reading.snapshot.as_ref().expect("a snapshot exists");
+        let preview = snapshot.web.as_ref().expect("a markup preview");
+        assert!(preview.is_ready(), "{:?}", preview.status());
+        assert!(preview.text().contains("Report"));
+        assert!(!preview.text().contains("alert"));
+        assert!(preview
+            .dropped()
+            .iter()
+            .any(|item| matches!(item, crate::web::Dropped::Script { .. })));
+        assert!(preview
+            .dropped()
+            .iter()
+            .any(|item| matches!(item, crate::web::Dropped::Resource { .. })));
+        assert!(snapshot.text().is_none(), "markup source is not the preview");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A file merely named `.html` is text. Routing it into the markup
+    /// preview would show an empty page and hide the content for good.
+    #[test]
+    fn a_file_named_html_that_is_not_markup_stays_text() {
+        let root = tempdir("html-plain");
+        std::fs::write(root.join("notes.html"), "just some notes\n").unwrap();
+        let (mut app, task) = app_with_file(&root, "notes.html");
+
+        let status = app.open_reading(
+            task,
+            &root.join("notes.html"),
+            ReadIntent::Explicit,
+            &FsBackend,
+        );
+        assert_eq!(status, Some(ReadStatus::Ready));
+        let reading = app.reading(task).expect("a reading exists");
+        let snapshot = reading.snapshot.as_ref().expect("a snapshot exists");
+        assert!(snapshot.web.is_none());
+        assert_eq!(snapshot.text(), Some("just some notes\n"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

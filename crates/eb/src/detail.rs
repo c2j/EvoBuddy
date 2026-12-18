@@ -22,11 +22,13 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::delivery_view::{self, DeliveryWiring};
 use crate::model::Artifact;
 use crate::review_view::{self, ReviewWiring};
 use crate::structured_view::{self, StructuredView};
 use crate::widgets::*;
 use eb_api::contrib::Contribs;
+use eb_api::delivery::{DeliveryRow, ExportReport};
 use eb_api::files::Access;
 use eb_api::media::ImageFormat;
 use eb_api::reading::{FileRow, QuoteRange, ReadStatus, Reading};
@@ -41,6 +43,9 @@ pub enum PanelPage {
     Files,
     /// V2 change review: one card per reported change event.
     Review,
+    /// V3 delivery: the final-artifact marks, their bound versions, and the
+    /// batch export with its per-item account.
+    Delivery,
 }
 
 /// Actions the files page needs from the shell: every one is an explicit
@@ -91,6 +96,8 @@ pub struct Wiring {
     pub files: FilesWiring,
     /// The V2 change-review page's store callbacks.
     pub review: ReviewWiring,
+    /// The V3 delivery page's store callbacks.
+    pub delivery: DeliveryWiring,
 }
 
 pub struct Detail {
@@ -141,6 +148,12 @@ struct ArtifactView {
     review_rows: Vec<FileReview>,
     review_key: Option<String>,
     review_wiring: ReviewWiring,
+    /// V3 delivery rows the last `fill_delivery` saw, the signature they came
+    /// with, and the last export's per-item account.
+    delivery_rows: Vec<DeliveryRow>,
+    delivery_key: Option<String>,
+    delivery_report: Option<ExportReport>,
+    delivery_wiring: DeliveryWiring,
     /// 结构化/原文 mode for the current CSV/JSON reading, keyed on the path
     /// so an agent update does not flip the user's chosen view back.
     structured_mode: Option<(String, StructuredView)>,
@@ -190,6 +203,11 @@ struct FilesReading {
     text: Option<Rc<str>>,
     image: Option<FilesImage>,
     pdf: Option<FilesPdf>,
+    /// A DOCX read-only preview; the host paints the model, never the file.
+    office: Option<eb_api::office::DocxDocument>,
+    /// An HTML/SVG static preview plus the list of what it refused to run
+    /// or load.
+    web: Option<eb_api::web::WebDocument>,
     /// `.md`/`.markdown`/`.mdown`/`.mkd` — earns the 成品/源码 toggle.
     is_markdown: bool,
 }
@@ -236,6 +254,8 @@ fn files_reading_of(reading: &Reading) -> FilesReading {
                 document,
             })
         }),
+        office: snapshot.and_then(|s| s.office.clone()),
+        web: snapshot.and_then(|s| s.web.clone()),
         is_markdown: is_markdown_path(&reading.path),
     }
 }
@@ -253,7 +273,7 @@ fn files_signature(rows: &[FileRow], reading: Option<&Reading>) -> String {
     if let Some(reading) = reading {
         let snap = reading.snapshot.as_ref();
         key.push_str(&format!(
-            "R|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+            "R|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             reading.path.display(),
             reading.label,
             reading.status,
@@ -266,6 +286,8 @@ fn files_signature(rows: &[FileRow], reading: Option<&Reading>) -> String {
             snap.map(|s| s.bytes.len()).unwrap_or(0),
             snap.is_some_and(|s| s.image.is_some()),
             snap.is_some_and(|s| s.pdf.is_some()),
+            snap.is_some_and(|s| s.office.is_some()),
+            snap.is_some_and(|s| s.web.is_some()),
         ));
     }
     key
@@ -456,6 +478,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
         review_rows: Vec::new(),
         review_key: None,
         review_wiring: wiring.review.clone(),
+        delivery_rows: Vec::new(),
+        delivery_key: None,
+        delivery_report: None,
+        delivery_wiring: wiring.delivery.clone(),
         structured_mode: None,
         built: None,
     }));
@@ -472,13 +498,30 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
             let page = match view.borrow().page {
                 PanelPage::Artifacts => PanelPage::Files,
                 PanelPage::Files => PanelPage::Artifacts,
-                PanelPage::Review => PanelPage::Files,
+                PanelPage::Review | PanelPage::Delivery => PanelPage::Files,
             };
             view.borrow_mut().page = page;
             rebuild_current(&view);
         }
     });
     actions.pack_start(&files_toggle, false, false, 0);
+
+    // The V3 delivery page toggle: the panel's fourth page. Marking, binding
+    // and exporting all live behind it.
+    let delivery_toggle = icon_button("⤓", "eb-icon", "Delivery");
+    delivery_toggle.connect_clicked({
+        let view = Rc::downgrade(&view);
+        move |_| {
+            let Some(view) = view.upgrade() else { return };
+            let page = match view.borrow().page {
+                PanelPage::Delivery => PanelPage::Artifacts,
+                _ => PanelPage::Delivery,
+            };
+            view.borrow_mut().page = page;
+            rebuild_current(&view);
+        }
+    });
+    actions.pack_start(&delivery_toggle, false, false, 0);
 
     // The V2 review page toggle: the panel's third page, beside the files
     // toggle. Switching back leaves through the same button.
@@ -674,6 +717,87 @@ fn rebuild_current(view: &Rc<RefCell<ArtifactView>>) {
         PanelPage::Artifacts => rebuild(view),
         PanelPage::Files => rebuild_files(view),
         PanelPage::Review => rebuild_review(view),
+        PanelPage::Delivery => rebuild_delivery(view),
+    }
+}
+
+/// Feed the delivery page the task's registry rows and the last export's
+/// account. Like the other pages, the tree only rebuilds when the painted
+/// signature changes.
+pub fn fill_delivery(detail: &Detail, rows: &[DeliveryRow], report: Option<&ExportReport>) {
+    let key = delivery_signature(rows, report);
+    {
+        let mut view = detail.view.borrow_mut();
+        if view.delivery_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        view.delivery_rows = rows.to_vec();
+        view.delivery_report = report.cloned();
+        view.delivery_key = Some(key);
+    }
+    if page(detail) == PanelPage::Delivery {
+        rebuild_delivery(&detail.view);
+    }
+}
+
+fn delivery_signature(rows: &[DeliveryRow], report: Option<&ExportReport>) -> String {
+    let mut key = String::new();
+    for row in rows {
+        key.push_str(&format!(
+            "{}|{}|{:?}|{:?}|{}|{:?}|{:?}\n",
+            row.path.display(),
+            row.label,
+            row.access,
+            row.state,
+            row.final_artifact,
+            row.bound.as_ref().map(|bound| bound.version),
+            row.blocked,
+        ));
+    }
+    if let Some(report) = report {
+        key.push_str(&format!(
+            "X|{}|{}|{}|{}\n",
+            report.destination.display(),
+            report.published(),
+            report.conflicts(),
+            report.failures()
+        ));
+        for item in &report.items {
+            key.push_str(&format!(
+                "I|{}|{:?}|{:?}\n",
+                item.label,
+                item.target,
+                item.outcome
+            ));
+        }
+    }
+    key
+}
+
+fn rebuild_delivery(view: &Rc<RefCell<ArtifactView>>) {
+    let (body, rows, report, wiring) = {
+        let view = view.borrow();
+        files_chrome(&view);
+        (
+            view.body.clone(),
+            view.delivery_rows.clone(),
+            view.delivery_report.clone(),
+            view.delivery_wiring.clone(),
+        )
+    };
+    clear(&body);
+    body.pack_start(
+        &delivery_view::build(&rows, report.as_ref(), &wiring),
+        true,
+        true,
+        0,
+    );
+    body.show_all();
+    if let Some(window) = body
+        .ancestor(gtk::Window::static_type())
+        .and_then(|widget| widget.downcast::<gtk::Window>().ok())
+    {
+        window.queue_resize();
     }
 }
 
@@ -914,6 +1038,12 @@ fn status_line(reading: &FilesReading) -> String {
     }
     if let Some(image) = &reading.image {
         parts.push(format!("{} {}x{}", image.format, image.width, image.height));
+    }
+    if reading.office.is_some() {
+        parts.push("DOCX 只读预览".into());
+    }
+    if let Some(preview) = &reading.web {
+        parts.push(format!("{} 静态预览（不执行脚本、不加载外部资源）", preview.kind().label()));
     }
     if reading.file_size > 0 && reading.shown_bytes < reading.file_size as usize {
         parts.push(format!(
@@ -1174,6 +1304,12 @@ fn reading_page(
             true,
             0,
         );
+    } else if let Some(document) = &reading.office {
+        view.borrow_mut().code_view = None;
+        column.pack_start(&crate::document_view::docx(document), true, true, 0);
+    } else if let Some(preview) = &reading.web {
+        view.borrow_mut().code_view = None;
+        column.pack_start(&crate::document_view::web(preview), true, true, 0);
     } else if let Some(image) = &reading.image {
         view.borrow_mut().code_view = None;
         let widget = crate::images::widget_for_bytes(&image.bytes);
