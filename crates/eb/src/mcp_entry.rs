@@ -23,7 +23,13 @@
 //!   entry writes nothing more. Everything else — read-only queries, argument
 //!   refusals, unknown tools, unauthenticated calls — writes exactly one line
 //!   through [`Kernel::audit_entry`]. Data is never returned without its line:
-//!   if the audit write fails the call fails.
+//!   if the audit write fails the call fails. A call that is malformed beyond
+//!   use (no `name`, a non-string `name`, a bad `id`, no `params`, a
+//!   notification) is recognised from its method alone, so it too leaves
+//!   exactly one `allowed = false` line before it is refused: a shape the entry
+//!   cannot run is never a shape it can skip auditing. A body that is not JSON
+//!   at all, or not an object, is not identifiable as a `tools/call` and stays
+//!   a transport-level rejection.
 //! * Only **observer-reachable** operations are exposed. Nothing that needs a
 //!   control session (create/adopt/cancel/dispatch/retry/schedule) is in the
 //!   catalog, and a call for such a name is refused *and* audited. Approval
@@ -36,11 +42,20 @@
 //! headers/body/connections. POST only, one JSON-RPC message per request,
 //! plain JSON responses (no SSE, no server-initiated messages, no batching).
 //!
+//! A connection that has not yet proved it holds the token is counted apart
+//! from the ones that have, and every connection has a total deadline from
+//! accept ([`AUTH_DEADLINE`], shortened to [`PROBATION_DEADLINE`] once the
+//! unauthenticated pool is full). `READ_TIMEOUT` alone bounds a single read,
+//! so a peer that drips one byte at a time would otherwise hold a slot
+//! forever; the deadline is what releases it, silently and without an audit
+//! line, since such a connection never became a request.
+//!
 //! The operator supplies both the port and the token, so the whole endpoint
 //! address is known to the client that is configured for it and the host never
 //! has to reveal a secret: the token is never logged, printed or written to
 //! disk. The entry refuses to start without them.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -63,6 +78,18 @@ const HEADER_LIMIT: usize = 16 * 1024;
 /// an attack, never a legitimate call.
 const BODY_LIMIT: usize = 256 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+/// Connections that have not yet proved they hold the token. Counted apart
+/// from the authenticated ones, so peers that never finish a request cannot
+/// crowd out the clients that do.
+const MAX_UNAUTHENTICATED: usize = 8;
+/// Total time a connection has, from accept, to deliver its whole request.
+/// `READ_TIMEOUT` bounds a single read; without a total deadline a peer that
+/// drips one byte at a time never trips it and holds its slot forever.
+const AUTH_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline for a connection admitted while the unauthenticated pool is full.
+/// A client that holds the token finishes in milliseconds, so a short
+/// probation keeps slow peers from filling the slots that are left.
+const PROBATION_DEADLINE: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Concurrent MCP clients. Each one holds a kernel observer session.
@@ -121,14 +148,14 @@ impl McpEntry {
             sessions: Mutex::new(HashMap::new()),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
-        let inflight = Arc::new(AtomicUsize::new(0));
+        let slots = Arc::new(Slots::default());
         let accept_ctx = Arc::clone(&ctx);
         let accept_shutdown = Arc::clone(&shutdown);
-        let accept_inflight = Arc::clone(&inflight);
+        let accept_slots = Arc::clone(&slots);
         let thread = thread::Builder::new()
             .name("eb-mcp-entry".into())
             .spawn(move || {
-                accept_loop(listener, accept_ctx, accept_inflight, accept_shutdown)
+                accept_loop(listener, accept_ctx, accept_slots, accept_shutdown)
             })?;
         Ok(McpEntry {
             port,
@@ -227,38 +254,85 @@ impl Ctx {
 
 // ---------- transport ----------
 
+/// Connection accounting. A connection that has not yet proved it holds the
+/// token is counted apart from the ones that have, so peers which never finish
+/// a request can only ever occupy [`MAX_UNAUTHENTICATED`] long-lived slots.
+#[derive(Default)]
+struct Slots {
+    authenticated: AtomicUsize,
+    unauthenticated: AtomicUsize,
+}
+
+impl Slots {
+    fn total(&self) -> usize {
+        self.authenticated.load(Ordering::SeqCst) + self.unauthenticated.load(Ordering::SeqCst)
+    }
+}
+
+/// One connection's slot. It starts in the unauthenticated pool and moves to
+/// the authenticated one the moment the token checks out.
+struct SlotGuard {
+    slots: Arc<Slots>,
+    authenticated: Cell<bool>,
+}
+
+impl SlotGuard {
+    fn promote(&self) {
+        if !self.authenticated.replace(true) {
+            self.slots.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+            self.slots.authenticated.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.authenticated.get() {
+            self.slots.authenticated.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.slots.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 fn accept_loop(
     listener: TcpListener,
     ctx: Arc<Ctx>,
-    inflight: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                if inflight.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                if slots.total() >= MAX_CONNECTIONS {
                     let _ = write_response(&mut stream, too_many());
                     continue;
                 }
-                inflight.fetch_add(1, Ordering::SeqCst);
-                let guard = Arc::clone(&inflight);
+                // Only the unauthenticated pool grants the long deadline; once
+                // it is full a new connection is on probation, so a slow peer
+                // cannot keep a client that holds the token out of the entry.
+                let deadline = Instant::now()
+                    + if slots.unauthenticated.load(Ordering::SeqCst) < MAX_UNAUTHENTICATED {
+                        AUTH_DEADLINE
+                    } else {
+                        PROBATION_DEADLINE
+                    };
+                slots.unauthenticated.fetch_add(1, Ordering::SeqCst);
+                let guard = Arc::clone(&slots);
                 let ctx = Arc::clone(&ctx);
                 let spawned = thread::Builder::new()
                     .name("eb-mcp-conn".into())
                     .spawn(move || {
-                        struct Guard(Arc<AtomicUsize>);
-                        impl Drop for Guard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _guard = Guard(guard);
-                        let _ = serve_connection(stream, &ctx);
+                        let slot = SlotGuard {
+                            slots: guard,
+                            authenticated: Cell::new(false),
+                        };
+                        let _ = serve_connection(stream, &ctx, deadline, &slot);
                     });
                 if spawned.is_err() {
                     // The connection thread never ran, so its guard never
                     // existed: release the slot here.
-                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    slots.unauthenticated.fetch_sub(1, Ordering::SeqCst);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -270,17 +344,35 @@ fn accept_loop(
     }
 }
 
-fn serve_connection(mut stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
+fn serve_connection(
+    mut stream: TcpStream,
+    ctx: &Ctx,
+    deadline: Instant,
+    slot: &SlotGuard,
+) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let response = match read_request(&mut stream) {
-        Ok(raw) => handle(ctx, &raw),
-        Err(ReadFail::HeaderTooLarge) => text(431, "header too large"),
-        Err(ReadFail::BodyTooLarge) => text(413, "body too large"),
-        Err(ReadFail::LengthRequired) => text(411, "length required"),
-        Err(ReadFail::BadRequest) => text(400, "bad request"),
-        Err(ReadFail::Timeout) | Err(ReadFail::Io) => return Ok(()),
+    let raw = match read_request(&mut stream, deadline) {
+        Ok(raw) => raw,
+        Err(ReadFail::HeaderTooLarge) => return write_response(&mut stream, text(431, "header too large")),
+        Err(ReadFail::BodyTooLarge) => return write_response(&mut stream, text(413, "body too large")),
+        Err(ReadFail::LengthRequired) => return write_response(&mut stream, text(411, "length required")),
+        Err(ReadFail::BadRequest) => return write_response(&mut stream, text(400, "bad request")),
+        // A stalled connection, one that ran out its deadline, and a broken
+        // one are closed without a word: none of them ever became a request.
+        Err(ReadFail::Timeout) | Err(ReadFail::Deadline) | Err(ReadFail::Io) => return Ok(()),
+    };
+    let response = match gate(ctx, &raw) {
+        Err(response) => response,
+        Ok(()) => {
+            // The token checked out: this connection stops competing for the
+            // unauthenticated pool.
+            slot.promote();
+            match serde_json::from_slice::<Value>(&raw.body) {
+                Ok(message) => dispatch_rpc(ctx, &raw, message),
+                Err(_) => rpc_error(400, Value::Null, -32700, "parse error"),
+            }
+        }
     };
     write_response(&mut stream, response)
 }
@@ -294,6 +386,7 @@ struct RawRequest {
 
 enum ReadFail {
     Timeout,
+    Deadline,
     Io,
     HeaderTooLarge,
     BodyTooLarge,
@@ -301,7 +394,18 @@ enum ReadFail {
     BadRequest,
 }
 
-fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, ReadFail> {
+fn read_some(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, ReadFail> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ReadFail::Deadline);
+    }
+    // Each read is still bounded on its own, so a stalled peer cannot hold the
+    // thread; the deadline is what stops one that keeps dripping bytes. Never
+    // zero, which std reads as "no timeout at all".
+    let timeout = remaining.max(Duration::from_millis(1)).min(READ_TIMEOUT);
+    if stream.set_read_timeout(Some(timeout)).is_err() {
+        return Err(ReadFail::Io);
+    }
     match stream.read(buf) {
         Ok(0) => Err(ReadFail::Io),
         Ok(n) => Ok(n),
@@ -315,7 +419,7 @@ fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, ReadFail> 
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<RawRequest, ReadFail> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -325,7 +429,7 @@ fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
         if buf.len() >= HEADER_LIMIT {
             return Err(ReadFail::HeaderTooLarge);
         }
-        let read = read_some(stream, &mut chunk)?;
+        let read = read_some(stream, &mut chunk, deadline)?;
         buf.extend_from_slice(&chunk[..read]);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
@@ -373,7 +477,7 @@ fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
             let _ = stream.flush();
         }
         while body.len() < length {
-            let read = read_some(stream, &mut chunk)?;
+            let read = read_some(stream, &mut chunk, deadline)?;
             body.extend_from_slice(&chunk[..read]);
         }
         body.truncate(length);
@@ -386,24 +490,27 @@ fn read_request(stream: &mut TcpStream) -> Result<RawRequest, ReadFail> {
     })
 }
 
-fn handle(ctx: &Ctx, raw: &RawRequest) -> Response {
+/// Everything that must hold before the body is looked at. Split from the
+/// dispatch so that a connection whose token checks out stops competing for the
+/// unauthenticated slots.
+fn gate(ctx: &Ctx, raw: &RawRequest) -> Result<(), Response> {
     let host = raw.headers.get("host").map(String::as_str).unwrap_or("");
     if host != format!("127.0.0.1:{}", ctx.port) && host != format!("[::1]:{}", ctx.port) {
-        return text(400, "bad host");
+        return Err(text(400, "bad host"));
     }
     if raw.method != "POST" {
         let mut response = text(405, "method not allowed");
         response.headers.push(("Allow".to_string(), "POST".to_string()));
-        return response;
+        return Err(response);
     }
     let Some(rest) = raw.path.strip_prefix("/t/") else {
-        return text(404, "not found");
+        return Err(text(404, "not found"));
     };
     let Some((token, tail)) = rest.split_once('/') else {
-        return text(404, "not found");
+        return Err(text(404, "not found"));
     };
     if tail != "mcp" || !same_bytes(token.as_bytes(), ctx.token.as_bytes()) {
-        return text(404, "not found");
+        return Err(text(404, "not found"));
     }
     let content_type = raw
         .headers
@@ -417,13 +524,13 @@ fn handle(ctx: &Ctx, raw: &RawRequest) -> Response {
         .trim()
         .eq_ignore_ascii_case("application/json")
     {
-        return text(415, "expected application/json");
+        return Err(text(415, "expected application/json"));
     }
     if let Some(origin) = raw.headers.get("origin") {
         let own = format!("http://127.0.0.1:{}", ctx.port);
         let own_v6 = format!("http://[::1]:{}", ctx.port);
         if origin != &own && origin != &own_v6 {
-            return text(403, "bad origin");
+            return Err(text(403, "bad origin"));
         }
     }
     if raw
@@ -431,12 +538,9 @@ fn handle(ctx: &Ctx, raw: &RawRequest) -> Response {
         .get("sec-fetch-site")
         .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
     {
-        return text(403, "cross-site");
+        return Err(text(403, "cross-site"));
     }
-    let Ok(message) = serde_json::from_slice::<Value>(&raw.body) else {
-        return rpc_error(400, Value::Null, -32700, "parse error");
-    };
-    dispatch_rpc(ctx, raw, message)
+    Ok(())
 }
 
 fn dispatch_rpc(ctx: &Ctx, raw: &RawRequest, message: Value) -> Response {
@@ -448,10 +552,16 @@ fn dispatch_rpc(ctx: &Ctx, raw: &RawRequest, message: Value) -> Response {
             "a JSON-RPC message must be an object; batching is not supported",
         );
     };
+    let method = map.get("method").and_then(Value::as_str);
+    if method == Some("tools/call") {
+        // Recognisable from its method alone, so it is routed before any other
+        // field is judged: a malformed call still leaves exactly one audit line.
+        return dispatch_tool_call(ctx, raw, map);
+    }
     if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return rpc_error(400, Value::Null, -32600, "jsonrpc must be \"2.0\"");
     }
-    let Some(method) = map.get("method").and_then(Value::as_str) else {
+    let Some(method) = method else {
         return rpc_error(400, Value::Null, -32600, "method must be a string");
     };
     let id = map.get("id").cloned().unwrap_or(Value::Null);
@@ -474,58 +584,135 @@ fn dispatch_rpc(ctx: &Ctx, raw: &RawRequest, message: Value) -> Response {
         .get("mcp-session-id")
         .map(String::as_str)
         .unwrap_or("");
-    let session = ctx.session(session_id);
-    let Some(session) = session else {
-        if method == "tools/call" {
-            // An unauthenticated tool call is still an attempt against the
-            // control plane: record it on the entry's own observer session.
-            let target = tool_name_of(&params);
-            let reason = "no valid MCP session".to_string();
-            if let Err(error) = ctx.audit(&ctx.anonymous, &target, false, Some(reason.clone())) {
-                return rpc_error(
-                    400,
-                    id,
-                    -32000,
-                    &format!("{reason}; the audit line could not be recorded ({error})"),
-                );
-            }
-        }
+    if ctx.session(session_id).is_none() {
         return rpc_error(400, id, -32000, "no valid MCP session");
-    };
+    }
 
     if !is_request {
-        if method == "tools/call" {
-            let target = tool_name_of(&params);
-            let _ = ctx.audit(
-                &session,
-                &target,
-                false,
-                Some("tools/call must be a request, not a notification".to_string()),
-            );
-        }
         return accepted();
     }
 
     match method {
         "ping" => rpc_result(id, json!({})),
         "tools/list" => rpc_result(id, tool_catalog()),
-        "tools/call" => {
-            let Some(name) = params.get("name").and_then(Value::as_str) else {
-                // No tool name means no target to audit against the caller's
-                // session; refuse it as a protocol error.
-                return rpc_error(400, id, -32602, "tools/call needs a string name");
-            };
-            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-            let reply = call_tool(ctx, &session, name, &arguments);
-            rpc_result(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": reply.text }],
-                    "isError": !reply.ok,
-                }),
+        other => rpc_error(200, id, -32601, &format!("unknown method {other}")),
+    }
+}
+
+/// One `tools/call`, whatever shape it arrived in, leaves exactly one audit line
+/// behind. A call with no usable name has no tool to run, so it is refused after
+/// its line is written; a call that cannot even be answered keeps its line too.
+fn dispatch_tool_call(ctx: &Ctx, raw: &RawRequest, map: &Map<String, Value>) -> Response {
+    let id = map.get("id").cloned().unwrap_or(Value::Null);
+    let params = map.get("params").cloned().unwrap_or(Value::Null);
+    let target = tool_name_of(&params);
+    let session = ctx.session(
+        raw.headers
+            .get("mcp-session-id")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+
+    if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return refuse_tool_call(
+            ctx,
+            session.as_deref(),
+            &target,
+            "jsonrpc must be \"2.0\"",
+            Value::Null,
+            400,
+            -32600,
+        );
+    }
+    let is_request = match &id {
+        Value::Null => false,
+        Value::String(_) | Value::Number(_) => true,
+        _ => {
+            return refuse_tool_call(
+                ctx,
+                session.as_deref(),
+                &target,
+                "id must be a string or a number",
+                Value::Null,
+                400,
+                -32600,
             )
         }
-        other => rpc_error(200, id, -32601, &format!("unknown method {other}")),
+    };
+    let Some(session) = session else {
+        // An unauthenticated tool call is still an attempt against the control
+        // plane: record it on the entry's own observer session.
+        return refuse_tool_call(
+            ctx,
+            None,
+            &target,
+            "no valid MCP session",
+            id,
+            400,
+            -32000,
+        );
+    };
+    if !is_request {
+        return match ctx.audit(
+            &session,
+            &target,
+            false,
+            Some("tools/call must be a request, not a notification".to_string()),
+        ) {
+            Ok(()) => accepted(),
+            Err(error) => rpc_error(
+                400,
+                Value::Null,
+                -32000,
+                &format!("the audit line could not be recorded ({error})"),
+            ),
+        };
+    }
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return refuse_tool_call(
+            ctx,
+            Some(&session),
+            &target,
+            "tools/call needs a string name",
+            id,
+            400,
+            -32602,
+        );
+    };
+    let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let reply = call_tool(ctx, &session, name, &arguments);
+    rpc_result(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": reply.text }],
+            "isError": !reply.ok,
+        }),
+    )
+}
+
+/// Write the one audit line a refused call owes, then answer it. A session that
+/// never existed is recorded on the entry's own observer session.
+fn refuse_tool_call(
+    ctx: &Ctx,
+    session: Option<&SessionHandle>,
+    target: &str,
+    reason: &str,
+    id: Value,
+    status: u16,
+    code: i64,
+) -> Response {
+    let audited = match session {
+        Some(session) => ctx.audit(session, target, false, Some(reason.to_string())),
+        None => ctx.audit(&ctx.anonymous, target, false, Some(reason.to_string())),
+    };
+    match audited {
+        Ok(()) => rpc_error(status, id, code, reason),
+        Err(error) => rpc_error(
+            status,
+            id,
+            code,
+            &format!("{reason}; the audit line could not be recorded ({error})"),
+        ),
     }
 }
 
@@ -1264,6 +1451,7 @@ mod tests {
     use eb_kernel::KernelConfig;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -1289,7 +1477,7 @@ mod tests {
     fn raw(port: u16, request: &str) -> (u16, HashMap<String, String>, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
@@ -2092,6 +2280,251 @@ mod tests {
 
         drop(entry);
         bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_tool_call_still_leaves_exactly_one_audit_line() {
+        let dir = temp_dir("malformed");
+        let kernel = bare_kernel(&dir.join("kernel"));
+        let entry = McpEntry::start(kernel.clone(), 0, TOKEN).unwrap();
+        let port = entry.port();
+        let session = handshake(port);
+
+        // The session a well-formed call lands on. Every malformed shape below
+        // has to land on the same one: a shape the entry cannot run is not a
+        // shape it may skip auditing.
+        let mut audited_on = String::new();
+        let lines = lines_of_one_call(&kernel, || {
+            let (is_error, payload) = call(port, &session, "kernel_status", json!({}));
+            assert!(!is_error, "{payload}");
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        audited_on = lines[0].session.clone();
+
+        // (shape, message, error code, audited target)
+        let shapes = [
+            (
+                "no params at all",
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call" }),
+                -32602,
+                "tools/call",
+            ),
+            (
+                "params without a name",
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {} }),
+                -32602,
+                "tools/call",
+            ),
+            (
+                "a name that is not a string",
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": 42 } }),
+                -32602,
+                "tools/call",
+            ),
+            (
+                "a null name",
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": null } }),
+                -32602,
+                "tools/call",
+            ),
+            (
+                "params that are not an object",
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": 42 }),
+                -32602,
+                "tools/call",
+            ),
+            (
+                "an id that is neither a string nor a number",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": { "forged": true },
+                    "method": "tools/call",
+                    "params": { "name": "kernel_status", "arguments": {} }
+                }),
+                -32600,
+                "kernel_status",
+            ),
+            (
+                "no jsonrpc version",
+                json!({
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "kernel_status", "arguments": {} }
+                }),
+                -32600,
+                "kernel_status",
+            ),
+        ];
+
+        for (label, message, code, target) in shapes {
+            let mut status = 0;
+            let mut response = Value::Null;
+            let lines = lines_of_one_call(&kernel, || {
+                let (code_status, _, value) = rpc(port, Some(&session), message.clone());
+                status = code_status;
+                response = value;
+            });
+            assert_eq!(status, 400, "{label}: {response}");
+            assert_eq!(response["error"]["code"], code, "{label}: {response}");
+            assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+            assert_eq!(lines[0].op, "mcp_tool_call", "{label}: {lines:?}");
+            assert_eq!(lines[0].kind, "observer", "{label}: {lines:?}");
+            assert_eq!(lines[0].target, target, "{label}: {lines:?}");
+            assert!(!lines[0].allowed, "{label}: {lines:?}");
+            assert!(lines[0].reason.is_some(), "{label}: {lines:?}");
+            assert_eq!(lines[0].session, audited_on, "{label}: {lines:?}");
+        }
+
+        // A notification is a `tools/call` too: there is no id to answer on, but
+        // the attempt is still exactly one line.
+        let mut status = 0;
+        let lines = lines_of_one_call(&kernel, || {
+            let (code, _, _) = rpc(
+                port,
+                Some(&session),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": { "name": "kernel_status", "arguments": {} }
+                }),
+            );
+            status = code;
+        });
+        assert_eq!(status, 202);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].allowed);
+        assert_eq!(lines[0].target, "kernel_status");
+        assert_eq!(lines[0].session, audited_on);
+
+        // With no session at all the malformed call is recorded on the entry's
+        // own observer session — never on a client's, and never not at all.
+        let mut status = 0;
+        let lines = lines_of_one_call(&kernel, || {
+            let (code, _, _) = rpc(
+                port,
+                None,
+                json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {} }),
+            );
+            status = code;
+        });
+        assert_eq!(status, 400);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].allowed);
+        assert_ne!(lines[0].session, audited_on);
+
+        drop(entry);
+        kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that drips one byte at a time and never finishes a request. It
+    /// reports once it is connected, then with how long it survived before the
+    /// server hung up on it.
+    fn slow_peer(port: u16) -> (mpsc::Receiver<()>, mpsc::Receiver<Duration>) {
+        let (connected_tx, connected_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let started = Instant::now();
+            let _ = connected_tx.send(());
+            loop {
+                match stream.write_all(b"P") {
+                    Ok(()) => {}
+                    // A write that merely stalled proves nothing; keep going.
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+                // Far inside READ_TIMEOUT: no single read gives this peer away,
+                // which is exactly why a per-read timeout is not a deadline.
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = dropped_tx.send(started.elapsed());
+        });
+        (connected_rx, dropped_rx)
+    }
+
+    #[test]
+    fn a_slow_unauthenticated_connection_cannot_hold_a_slot_forever() {
+        // The probe runs on the production constants: an injectable deadline
+        // would let it pass against a deadline nothing enforces.
+        assert_eq!(AUTH_DEADLINE, Duration::from_secs(30));
+        assert_eq!(PROBATION_DEADLINE, Duration::from_secs(2));
+        assert!(MAX_UNAUTHENTICATED < MAX_CONNECTIONS);
+
+        let dir = temp_dir("slowloris");
+        let kernel = bare_kernel(&dir.join("kernel"));
+        let entry = McpEntry::start(kernel.clone(), 0, TOKEN).unwrap();
+        let port = entry.port();
+        let session = handshake(port);
+        let before = kernel.latest_cursor().0;
+
+        // Fill the unauthenticated pool with peers that never finish a request.
+        let mut pool = Vec::new();
+        for _ in 0..MAX_UNAUTHENTICATED {
+            let (connected, dropped) = slow_peer(port);
+            connected
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the slow peer connected");
+            pool.push(dropped);
+        }
+
+        // A client that holds the token is still served with every
+        // unauthenticated slot occupied. Its answer also proves the accept loop
+        // has taken every peer above: the accept queue is first in, first out,
+        // so a connection that arrived after them cannot be answered before
+        // they are accepted. That is what makes the probation below exact,
+        // without a sleep that only guesses at it.
+        let (is_error, payload) = call(port, &session, "kernel_status", json!({}));
+        assert!(
+            !is_error,
+            "an authenticated client must not be crowded out: {payload}"
+        );
+
+        // One more slow peer is admitted on probation and let go quickly, so the
+        // pool cannot be refilled as fast as it drains.
+        let (connected, probation) = slow_peer(port);
+        connected
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the slow peer connected");
+        let survived = probation
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a peer admitted on probation must be dropped");
+        assert!(
+            survived < AUTH_DEADLINE,
+            "probation must end well inside the pool deadline: {survived:?}"
+        );
+
+        // The pool peers get the long deadline — and then they are dropped too.
+        // The wait is far wider than the deadline on purpose: a loaded machine
+        // can leave the drop late, and the margin must not turn that into a
+        // failure of a deadline that was enforced correctly.
+        for dropped in pool {
+            let survived = dropped
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a slow peer must be dropped when its deadline runs out");
+            assert!(
+                survived >= AUTH_DEADLINE - PROBATION_DEADLINE,
+                "a pool peer must have had the long deadline: {survived:?}"
+            );
+        }
+
+        // None of them ever became a request, so none of them is a tool call.
+        let lines = audit_since(&kernel, before);
+        assert_eq!(
+            lines.len(),
+            1,
+            "only the authenticated call may be audited: {lines:?}"
+        );
+        assert!(lines[0].allowed);
+
+        drop(entry);
+        kernel.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
