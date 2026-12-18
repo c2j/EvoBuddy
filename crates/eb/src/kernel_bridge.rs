@@ -2188,4 +2188,129 @@ mod tests {
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The same isolation guarantee against the real custom-model backend —
+    /// curl + SSE against a local OpenAI-compatible mock — rather than the
+    /// demo plugin: two concurrent turns in independent directories each run
+    /// to their own answer, on their own dispatch.
+    ///
+    /// Plain answers only: a tool round would ask the composer permission
+    /// mode, which parallel tests in this binary mutate, so the workspace
+    /// write path stays covered by the demo-plugin test above.
+    #[test]
+    fn two_real_model_turns_in_independent_directories_stay_isolated() {
+        for tool in ["python3", "curl"] {
+            let available = std::process::Command::new(tool)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !available {
+                eprintln!("skipping: the custom-model backend needs {tool}");
+                return;
+            }
+        }
+        use std::io::BufRead as _;
+
+        let dir = temp_dir("dual-real");
+        let kernel_dir = dir.join("kernel");
+        let first_dir = dir.join("worker-a");
+        let second_dir = dir.join("worker-b");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        let mut server = std::process::Command::new("python3")
+            .args(["tests/fixtures/openai_mock.py"])
+            .env("MOCK_MODE", "plain")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the mock model server");
+        let address = {
+            let stdout = server.stdout.take().expect("mock server stdout");
+            let mut lines = std::io::BufReader::new(stdout).lines();
+            lines
+                .next()
+                .expect("the mock server prints its address")
+                .unwrap()
+        };
+
+        let source: Arc<dyn AnswerSource> = Arc::new(crate::custom_model::CustomModel::new(
+            crate::custom_model::CustomConfig {
+                name: "mock".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-model".into(),
+                context_length: None,
+            },
+        ));
+        let bridge = bridge(&kernel_dir, source);
+        let first = bridge.submit(request("alpha turn", &first_dir));
+        let second = bridge.submit(request("beta turn", &second_dir));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen_first = Vec::new();
+        let mut seen_second = Vec::new();
+        let terminal = |events: &[AgentEvent]| {
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. }))
+        };
+        while !(terminal(&seen_first) && terminal(&seen_second)) {
+            for item in bridge.drain_events() {
+                if item.token == first {
+                    seen_first.push(item.event);
+                } else if item.token == second {
+                    seen_second.push(item.event);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out: first={seen_first:?} second={seen_second:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(seen_first.last(), Some(AgentEvent::Finished)), "{seen_first:?}");
+        assert!(matches!(seen_second.last(), Some(AgentEvent::Finished)), "{seen_second:?}");
+
+        // Answer isolation: the backend echoes the prompt it was handed, so
+        // each turn must carry its own and never the other's.
+        let text = |events: &[AgentEvent]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Delta { text } | AgentEvent::Status { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        let first_text = text(&seen_first);
+        let second_text = text(&seen_second);
+        assert!(first_text.contains("alpha turn"), "{first_text}");
+        assert!(!first_text.contains("beta turn"), "{first_text}");
+        assert!(second_text.contains("beta turn"), "{second_text}");
+        assert!(!second_text.contains("alpha turn"), "{second_text}");
+        for events in [&seen_first, &seen_second] {
+            assert!(
+                !text(events).contains("in use by another turn"),
+                "independent directories must be admitted together: {events:?}"
+            );
+        }
+
+        // Two attempts, two workers — not one shared session.
+        let log = std::fs::read_to_string(kernel_dir.join("events.jsonl")).unwrap_or_default();
+        let dispatches: std::collections::HashSet<&str> = log
+            .lines()
+            .filter(|line| line.contains("\"type\":\"dispatch_intent\""))
+            .filter_map(|line| line.split("\"dispatch\":\"").nth(1))
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(dispatches.len(), 2, "each turn must own its dispatch: {log}");
+
+        bridge.shutdown();
+        let _ = server.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1138,10 +1138,9 @@ mod tests {
     #[test]
     fn tool_calls_execute_in_the_workspace_and_feed_back() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         if !python_available() {
             eprintln!("skipping: python3 not available");
             return;
@@ -1224,7 +1223,6 @@ mod tests {
     fn multi_tool_turn_searches_edits_plans_and_answers() {
         let _guard = mode_lock();
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         if !python_available() {
             eprintln!("skipping: python3 not available");
             return;
@@ -1315,10 +1313,9 @@ mod tests {
     #[test]
     fn the_permission_mode_answers_without_prompting() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         crate::router::set_permission_mode(1); // Auto-approve
         let (sink, _stream) = eb_api::AgentSink::channel();
         let prompts = std::cell::Cell::new(0usize);
@@ -1358,10 +1355,9 @@ hi");
     #[test]
     fn denials_are_reported_as_tool_results() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut denials = 0usize;
         let mut consent = ToolConsent::default();
@@ -1435,11 +1431,9 @@ hi");
     #[test]
     fn always_allow_remembers_the_class_for_the_turn() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
-        std::env::remove_var("EB_PERMISSION_AUTO");
         let (sink, _stream) = eb_api::AgentSink::channel();
         use std::cell::RefCell as RcCell;
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -1620,9 +1614,9 @@ hi");
         assert_eq!(text, "recovered after compaction");
     }
 
-    /// The composer permission mode and the EB_PERMISSION_AUTO env are
-    /// process-global; the tests that touch them serialize on this lock so
-    /// parallel tests cannot answer each other's prompts.
+    /// The composer permission mode is process-global; the tests that touch it
+    /// serialize on this lock so parallel tests cannot answer each other's
+    /// prompts.
     fn mode_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap()
