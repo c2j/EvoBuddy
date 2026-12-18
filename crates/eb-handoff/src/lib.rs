@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -214,6 +216,133 @@ pub fn file_entry(path: impl Into<String>, bytes: &[u8], executable: bool) -> Fi
     }
 }
 
+#[derive(Debug)]
+pub enum CollectionError {
+    Io { path: PathBuf, source: std::io::Error },
+    InvalidRoot(PathBuf),
+    UnsupportedEntry(PathBuf),
+    SourceChanged(PathBuf),
+    Validation(ValidationError),
+}
+
+impl fmt::Display for CollectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "reading {}: {source}", path.display()),
+            Self::InvalidRoot(path) => write!(f, "invalid handoff root {}", path.display()),
+            Self::UnsupportedEntry(path) => write!(f, "unsupported filesystem entry {}", path.display()),
+            Self::SourceChanged(path) => write!(f, "source changed while reading {}", path.display()),
+            Self::Validation(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CollectionError {}
+
+pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec<FileEntry>, CollectionError> {
+    let root_meta = std::fs::symlink_metadata(root).map_err(|source| CollectionError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if !root_meta.is_dir() {
+        return Err(CollectionError::InvalidRoot(root.to_path_buf()));
+    }
+    let mut entries = Vec::new();
+    collect_dir(root, root, limits, &mut entries)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let manifest = HandoffManifest {
+        schema_version: SCHEMA_VERSION,
+        task_id: "collection".into(),
+        execution_id: "collection".into(),
+        migration_id: "collection".into(),
+        source_platform: "unknown".into(),
+        image_digest: format!("sha256:{}", "0".repeat(64)),
+        agent_id: "collection".into(),
+        agent_version: "collection".into(),
+        files: entries.clone(),
+        deleted_paths: Vec::new(),
+    };
+    manifest.validate(limits).map_err(CollectionError::Validation)?;
+    Ok(entries)
+}
+
+fn collect_dir(
+    root: &Path,
+    dir: &Path,
+    limits: ValidationLimits,
+    entries: &mut Vec<FileEntry>,
+) -> Result<(), CollectionError> {
+    let read_dir = std::fs::read_dir(dir).map_err(|source| CollectionError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for item in read_dir {
+        let item = item.map_err(|source| CollectionError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = item.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(|source| CollectionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(CollectionError::UnsupportedEntry(path));
+        }
+        if metadata.is_dir() {
+            collect_dir(root, &path, limits, entries)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            return Err(CollectionError::UnsupportedEntry(path));
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| CollectionError::InvalidRoot(root.to_path_buf()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        validate_logical_path(&relative).map_err(CollectionError::Validation)?;
+        if metadata.len() > limits.max_file_size {
+            return Err(CollectionError::Validation(ValidationError::FileTooLarge {
+                path: relative,
+                actual: metadata.len(),
+                limit: limits.max_file_size,
+            }));
+        }
+        let mut file = std::fs::File::open(&path).map_err(|source| CollectionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.read_to_end(&mut bytes).map_err(|source| CollectionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let after = std::fs::symlink_metadata(&path).map_err(|source| CollectionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !after.is_file() || after.len() != metadata.len() {
+            return Err(CollectionError::SourceChanged(path));
+        }
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            after.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        entries.push(file_entry(relative, &bytes, executable));
+        if entries.len() > limits.max_files {
+            return Err(CollectionError::Validation(ValidationError::TooManyFiles {
+                actual: entries.len(),
+                limit: limits.max_files,
+            }));
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_content(entry: &FileEntry, bytes: &[u8]) -> Result<(), ValidationError> {
     if entry.size != bytes.len() as u64 {
         return Err(ValidationError::ContentSizeMismatch {
@@ -387,6 +516,42 @@ mod tests {
             value.validate(ValidationLimits::default()),
             Err(ValidationError::DuplicatePath(_))
         ));
+    }
+
+    #[test]
+    fn collects_nested_files_and_rejects_symlinks() {
+        let root = std::env::temp_dir().join(format!("eb-handoff-collect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(root.join("README"), b"read me").unwrap();
+        let entries = collect_file_entries(&root, ValidationLimits::default()).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), vec!["README", "src/main.rs"]);
+        assert_eq!(entries[1].sha256, file_entry("x", b"fn main() {}", false).sha256);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("README"), root.join("link")).unwrap();
+            assert!(matches!(
+                collect_file_entries(&root, ValidationLimits::default()),
+                Err(CollectionError::UnsupportedEntry(_))
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collector_enforces_file_and_total_limits() {
+        let root = std::env::temp_dir().join(format!("eb-handoff-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a"), b"123456").unwrap();
+        let limits = ValidationLimits { max_file_size: 5, ..ValidationLimits::default() };
+        assert!(matches!(
+            collect_file_entries(&root, limits),
+            Err(CollectionError::Validation(ValidationError::FileTooLarge { .. }))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
