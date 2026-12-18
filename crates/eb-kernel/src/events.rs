@@ -95,6 +95,23 @@ pub enum KernelEvent {
     /// New owner finished reconciling leftover state after a crash.
     OwnerReconciled { reviews: usize, frozen_runs: usize },
     AdmissionConflict { task: TaskId, holders: Vec<String> },
+    /// The kernel bound an isolated worktree to a task (§6 phase 3).
+    WorktreeAllocated {
+        worktree: WorktreeId,
+        task: TaskId,
+        run: RunId,
+        path: String,
+        branch: String,
+    },
+    /// A worktree was released with the task; `reclaimed` is false when
+    /// uncommitted or unmerged work forced it to be retained.
+    WorktreeReleased {
+        worktree: WorktreeId,
+        task: TaskId,
+        reclaimed: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     StoreError { message: String },
     // ---------- phase 2: mailbox, questions, queue, audit ----------
     /// A message became durable. Delivery, read, handling and settlement are

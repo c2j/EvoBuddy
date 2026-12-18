@@ -18,6 +18,7 @@ use crate::sessions::{self, *};
 use crate::states::*;
 use crate::store::*;
 use crate::workdir::*;
+use crate::worktree::{self, WorktreeRecord, WorktreeStatus};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,6 +143,13 @@ pub enum KernelError {
     },
     /// The task has no attempts left, or is not in a state a retry may reopen.
     NotRetryable { task: TaskId, status: TaskStatus, attempts: u32, max_attempts: u32 },
+    /// A worktree could not be allocated or cleaned up safely (non-git workdir,
+    /// path overlap, git failure). The reason is diagnostic, never a path to
+    /// bypass admission.
+    WorktreeUnavailable { reason: String },
+    /// The task still owns a live or unreviewed attempt, so its worktree may
+    /// not be reclaimed out from under it.
+    WorktreeInUse { worktree: WorktreeId },
 }
 
 impl std::fmt::Display for KernelError {
@@ -218,6 +226,12 @@ impl std::fmt::Display for KernelError {
                 f,
                 "task {task} is {status:?} with {attempts}/{max_attempts} attempts used"
             ),
+            KernelError::WorktreeUnavailable { reason } => {
+                write!(f, "worktree unavailable: {reason}")
+            }
+            KernelError::WorktreeInUse { worktree } => {
+                write!(f, "worktree {worktree} is still in use by its task")
+            }
         }
     }
 }
@@ -281,6 +295,9 @@ pub(crate) struct Inner {
     /// Phase-2 concurrency ceilings. Separate from `KernelConfig` so existing
     /// hosts that build that struct keep compiling unchanged.
     pub limits: ConcurrencyLimits,
+    /// Serializes worktree creation/reclamation so one task never gets two
+    /// worktrees and cleanup never races a fresh allocation.
+    pub worktree_ops: Mutex<()>,
     pub shutdown: AtomicBool,
 }
 
@@ -360,6 +377,7 @@ impl Kernel {
             question_replies: Mutex::new(HashMap::new()),
             config,
             limits,
+            worktree_ops: Mutex::new(()),
             shutdown: AtomicBool::new(false),
         });
         let kernel = Kernel { inner };
@@ -753,7 +771,7 @@ impl Kernel {
         }
 
         // ---- validation phase: nothing persisted yet ----
-        let (_run_id, spec) = {
+        let (run_id, spec, existing_worktree, legacy_prefix) = {
             let store = self.inner.store.lock().unwrap();
             let task = store.task(task_id).ok_or_else(|| {
                 KernelError::NotFound(format!("task {task_id}"))
@@ -790,10 +808,19 @@ impl Kernel {
             if has_review {
                 return Err(KernelError::BlockedByReview { run: run.id.clone() });
             }
+            // A retry reuses the worktree bound to its task: that directory is
+            // the attempt's workspace, so the legacy scope check below applies
+            // to it as well as to the original directory.
+            let existing_worktree = store.active_worktree_of_task(task_id).cloned();
+            let effective_for_scope = existing_worktree
+                .as_ref()
+                .map(|w| w.workdir.clone())
+                .unwrap_or_else(|| task.spec.workdir.clone());
             // P0.3: a task carrying a migrated legacy plan grant is authorized
             // only by a scope the user re-confirmed. An unconfirmed grant
             // authorizes nothing, and the task's directory must stay inside the
             // confirmed scope.
+            let mut legacy_prefix = None;
             if let Some(grant_id) = &task.spec.legacy_grant {
                 let grant = store.legacy_grant(grant_id).ok_or_else(|| {
                     KernelError::NotFound(format!("legacy plan grant {grant_id}"))
@@ -808,7 +835,7 @@ impl Kernel {
                     }
                 })?;
                 if let Some(prefix) = &scope.path_prefix {
-                    let workdir = normalize_dir(&task.spec.workdir);
+                    let workdir = normalize_dir(&effective_for_scope);
                     let prefix = normalize_dir(prefix);
                     if !workdir.starts_with(&prefix) {
                         return Err(KernelError::LegacyGrantWidensScope {
@@ -820,10 +847,15 @@ impl Kernel {
                             ),
                         });
                     }
+                    legacy_prefix = Some(prefix);
                 }
             }
-            (run.id.clone(), task.spec.clone())
+            (run.id.clone(), task.spec.clone(), existing_worktree, legacy_prefix)
         };
+        let mut effective_workdir = existing_worktree
+            .as_ref()
+            .map(|w| w.workdir.clone())
+            .unwrap_or_else(|| spec.workdir.clone());
 
         // Capability + directory admission BEFORE writing intent: a refused
         // or queued dispatch leaves no half-persisted attempt behind.
@@ -877,7 +909,7 @@ impl Kernel {
         if let Err(error) = check_quota(
             &holdings,
             &spec.agent_factory,
-            &spec.workdir,
+            &effective_workdir,
             &self.inner.limits,
             caps.max_concurrent,
         ) {
@@ -891,9 +923,46 @@ impl Kernel {
             return Err(error.into());
         }
         let ro_isolated = caps.workspace_constraint;
-        if let Err(AdmissionError::Conflict { holders }) =
-            check_admission(&active_workers, &spec.workdir, spec.read_only, ro_isolated, self.inner.config.dir_policy)
+        let admission = |dir: &Path| {
+            check_admission(
+                &active_workers,
+                dir,
+                spec.read_only,
+                ro_isolated,
+                self.inner.config.dir_policy,
+            )
+        };
+        let mut conflict = match admission(&effective_workdir) {
+            Ok(()) => None,
+            Err(AdmissionError::Conflict { holders }) => Some(holders),
+        };
+        // Phase-3 upgrade (FEAT#55 §6): under `DirPolicy::Queue`, a writable
+        // task conflicting on a shared directory first gets an independent
+        // kernel worktree. Only when that is impossible (non-git source, root
+        // overlap, legacy scope, admission refusal) does it park Blocked.
+        if conflict.is_some()
+            && self.inner.config.dir_policy == DirPolicy::Queue
+            && existing_worktree.is_none()
+            && !spec.read_only
         {
+            match self.allocate_worktree_with_ops(
+                task_id,
+                &run_id,
+                &spec,
+                legacy_prefix.as_deref(),
+                Some((&active_workers, ro_isolated)),
+            ) {
+                Ok(record) => {
+                    effective_workdir = record.workdir.clone();
+                    conflict = match admission(&effective_workdir) {
+                        Ok(()) => None,
+                        Err(AdmissionError::Conflict { holders }) => Some(holders),
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(holders) = conflict {
             match self.inner.config.dir_policy {
                 DirPolicy::Reject => {
                     self.emit(KernelEvent::AdmissionConflict {
@@ -929,8 +998,21 @@ impl Kernel {
         // ---- intent persistence: the crash boundary ----
         let dispatch_id = DispatchId::new();
         let worker_id = WorkerId::new();
+        let mut launch_spec = spec.clone();
+        launch_spec.workdir = effective_workdir.clone();
         {
             let mut store = self.inner.store.lock().unwrap();
+            // Re-check under the intent lock: two concurrent dispatches of the
+            // same task must not both persist an attempt.
+            let current_status = store.task(task_id).map(|t| t.status).ok_or_else(|| {
+                KernelError::NotFound(format!("task {task_id}"))
+            })?;
+            if current_status != TaskStatus::Ready {
+                return Err(KernelError::BadTaskState {
+                    task: task_id.clone(),
+                    status: current_status,
+                });
+            }
             // The one-shot legacy confirmation is re-read under THIS lock: a
             // revoke or a concurrent dispatch between validation and here must
             // not let two attempts spend the same confirmation.
@@ -959,7 +1041,7 @@ impl Kernel {
                 id: worker_id.clone(),
                 dispatch: dispatch_id.clone(),
                 factory: spec.agent_factory.clone(),
-                workdir: spec.workdir.clone(),
+                workdir: effective_workdir.clone(),
                 read_only: spec.read_only,
                 status: WorkerStatus::Registered,
                 pid_hint: None,
@@ -1012,7 +1094,7 @@ impl Kernel {
         Ok(DispatchPlan::Start(PlannedDispatch {
             dispatch: dispatch_id,
             worker: worker_id,
-            spec,
+            spec: launch_spec,
             factory,
         }))
     }
@@ -1193,6 +1275,7 @@ impl Kernel {
         }
         self.invalidate_questions_for_dispatch(dispatch, "attempt failed");
         self.drop_messages_for_dispatch(dispatch, "attempt failed");
+        self.maybe_release_worktrees_for_task(&task_id);
         if let Some(run) = &run {
             self.refresh_blocked(run);
         }
@@ -1279,8 +1362,12 @@ impl Kernel {
                 store.persist().ok();
             }
         }
+        let moved_tasks: Vec<TaskId> = moved.iter().map(|(task, _, _)| task.clone()).collect();
         for (task, from, to) in moved {
             self.emit_task_transition(&task, from, to).ok();
+        }
+        for task in moved_tasks {
+            self.maybe_release_worktrees_for_task(&task);
         }
     }
 
@@ -1645,6 +1732,7 @@ impl Kernel {
         // the verdict is durable so a released worker cannot settle the attempt
         // before the human decision is recorded.
         self.invalidate_approvals_for_dispatch(dispatch, "review resolved");
+        self.maybe_release_worktrees_for_task(&task_id);
         self.maybe_finish_run(&run);
         Ok(())
     }
@@ -1962,6 +2050,310 @@ impl Kernel {
         })
     }
 
+    // ---------- worktrees (FEAT#55 §6 phase 3) ----------
+
+    /// Look up a worktree record by id. Records survive reclamation so the
+    /// path -> task/branch/base mapping remains auditable.
+    pub fn worktree(&self, id: &WorktreeId) -> Option<WorktreeRecord> {
+        self.with_store(|s| s.worktree(id).cloned())
+    }
+
+    pub fn worktrees(&self) -> Vec<WorktreeRecord> {
+        self.with_store(|s| s.state.worktrees.clone())
+    }
+
+    pub fn worktrees_of_task(&self, task: &TaskId) -> Vec<WorktreeRecord> {
+        self.with_store(|s| {
+            s.state
+                .worktrees
+                .iter()
+                .filter(|w| &w.task == task)
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn worktree_root(&self) -> PathBuf {
+        self.inner.dir.join("worktrees")
+    }
+
+    fn active_workers_snapshot(&self) -> Vec<WorkerRecord> {
+        self.with_store(|s| {
+            s.state
+                .workers
+                .iter()
+                .filter(|w| w.status != WorkerStatus::Exited)
+                .filter(|w| s.dispatch(&w.dispatch).is_some())
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// A task's worktree may be released once the task can no longer run an
+    /// attempt on it and every worker it ever spawned is proven exited.
+    /// Retryable failures and unreviewed attempts keep their worktree.
+    fn task_worktree_release_ready(store: &Store, task_id: &TaskId) -> bool {
+        let Some(task) = store.task(task_id) else {
+            return false;
+        };
+        let terminal_for_release = match task.status {
+            TaskStatus::Settled | TaskStatus::Cancelled => true,
+            TaskStatus::Failed => !task.retryable(),
+            _ => false,
+        };
+        if !terminal_for_release {
+            return false;
+        }
+        store.dispatches_of_task(task_id).iter().all(|d| {
+            store
+                .worker(&d.worker)
+                .map(|w| w.status == WorkerStatus::Exited)
+                .unwrap_or(true)
+        })
+    }
+
+    /// Explicit controlled allocation of an isolated worktree for `task_id`.
+    /// Idempotent while a worktree is already active for the task.
+    pub fn allocate_worktree(
+        &self,
+        session: &SessionHandle,
+        task_id: &TaskId,
+    ) -> Result<WorktreeRecord, KernelError> {
+        let result: Result<WorktreeRecord, KernelError> = (|| {
+            if session.kind != SessionKind::Control {
+                return Err(KernelError::NeedsControl("allocate_worktree".into()));
+            }
+            self.require_live("allocate_worktree")?;
+            let (spec, run_id, legacy_prefix) = self.with_store(|s| {
+                let task = s
+                    .task(task_id)
+                    .ok_or_else(|| KernelError::NotFound(format!("task {task_id}")))?;
+                let allowed = matches!(
+                    task.status,
+                    TaskStatus::Pending | TaskStatus::Ready | TaskStatus::Blocked
+                ) || task.retryable();
+                if !allowed {
+                    return Err(KernelError::BadTaskState {
+                        task: task_id.clone(),
+                        status: task.status,
+                    });
+                }
+                let run_id = task.run.clone();
+                let legacy_prefix = match &task.spec.legacy_grant {
+                    Some(gid) => {
+                        let grant = s.legacy_grant(gid).ok_or_else(|| {
+                            KernelError::NotFound(format!("legacy plan grant {gid}"))
+                        })?;
+                        grant
+                            .confirmed_scope
+                            .as_ref()
+                            .and_then(|scope| scope.path_prefix.clone())
+                            .map(|prefix| normalize_dir(&prefix))
+                    }
+                    None => None,
+                };
+                Ok((task.spec.clone(), run_id, legacy_prefix))
+            })?;
+            let active = self.active_workers_snapshot();
+            let ro_isolated = {
+                let factories = self.inner.factories.lock().unwrap();
+                factories
+                    .get(&spec.agent_factory)
+                    .map(|f| f.capabilities().workspace_constraint)
+                    .unwrap_or(false)
+            };
+            self.allocate_worktree_with_ops(
+                task_id,
+                &run_id,
+                &spec,
+                legacy_prefix.as_deref(),
+                Some((&active, ro_isolated)),
+            )
+        })();
+        self.audit(session, "allocate_worktree", task_id.to_string(), &result);
+        result
+    }
+
+    /// Explicit controlled reclamation of a worktree. Clean worktrees are
+    /// removed with their kernel branch; worktrees carrying uncommitted or
+    /// unmerged work are retained with a reason. Reclaiming an already
+    /// reclaimed worktree is an idempotent no-op.
+    pub fn reclaim_worktree(
+        &self,
+        session: &SessionHandle,
+        worktree: &WorktreeId,
+    ) -> Result<WorktreeRecord, KernelError> {
+        let result: Result<WorktreeRecord, KernelError> = (|| {
+            if session.kind != SessionKind::Control {
+                return Err(KernelError::NeedsControl("reclaim_worktree".into()));
+            }
+            self.require_live("reclaim_worktree")?;
+            let _ops = self.inner.worktree_ops.lock().unwrap();
+            let record = self
+                .with_store(|s| s.worktree(worktree).cloned())
+                .ok_or_else(|| KernelError::NotFound(format!("worktree {worktree}")))?;
+            if record.status == WorktreeStatus::Reclaimed {
+                return Ok(record);
+            }
+            let task_status = self.with_store(|s| s.task(&record.task).map(|t| t.status));
+            if matches!(
+                task_status,
+                Some(TaskStatus::InProgress) | Some(TaskStatus::NeedsReview)
+            ) {
+                return Err(KernelError::WorktreeInUse { worktree: worktree.clone() });
+            }
+            self.run_cleanup_locked(&record)
+        })();
+        self.audit(session, "reclaim_worktree", worktree.to_string(), &result);
+        result
+    }
+
+    /// Allocate (or reuse) the active worktree of a task. Serialized by
+    /// `worktree_ops`; git commands run without the store lock held.
+    fn allocate_worktree_with_ops(
+        &self,
+        task_id: &TaskId,
+        run_id: &RunId,
+        spec: &TaskSpec,
+        legacy_prefix: Option<&Path>,
+        admission: Option<(&[WorkerRecord], bool)>,
+    ) -> Result<WorktreeRecord, KernelError> {
+        let _ops = self.inner.worktree_ops.lock().unwrap();
+        if let Some(existing) = self.with_store(|s| s.active_worktree_of_task(task_id).cloned()) {
+            return Ok(existing);
+        }
+        let ctx = worktree::inspect_source(&spec.workdir)
+            .map_err(|reason| KernelError::WorktreeUnavailable { reason })?;
+        let id = WorktreeId::new();
+        let root = self.worktree_root();
+        let plan = worktree::plan(&ctx, &root, id.clone())
+            .map_err(|reason| KernelError::WorktreeUnavailable { reason })?;
+        if let Some(prefix) = legacy_prefix {
+            let prefix = normalize_dir(prefix);
+            if !plan.workdir.starts_with(&prefix) {
+                return Err(KernelError::WorktreeUnavailable {
+                    reason: format!(
+                        "worktree workdir {} is outside the confirmed legacy scope {}",
+                        plan.workdir.display(),
+                        prefix.display()
+                    ),
+                });
+            }
+        }
+        if let Some((active, ro_isolated)) = admission {
+            if let Err(AdmissionError::Conflict { holders }) = check_admission(
+                active,
+                &plan.workdir,
+                spec.read_only,
+                ro_isolated,
+                self.inner.config.dir_policy,
+            ) {
+                return Err(KernelError::WorktreeUnavailable {
+                    reason: format!(
+                        "worktree workdir {} conflicts with holders {holders:?}",
+                        plan.workdir.display()
+                    ),
+                });
+            }
+        }
+        let created = worktree::create_planned(&ctx, &root, &plan)
+            .map_err(|reason| KernelError::WorktreeUnavailable { reason })?;
+        let record = WorktreeRecord {
+            id: id.clone(),
+            task: task_id.clone(),
+            run: run_id.clone(),
+            repo_root: ctx.repo_root.clone(),
+            source_workdir: ctx.source_workdir.clone(),
+            path: created.path.clone(),
+            workdir: created.workdir.clone(),
+            branch: created.branch.clone(),
+            base_commit: created.base_commit.clone(),
+            status: WorktreeStatus::Active,
+            retained_reason: None,
+            created_at_ms: now_ms(),
+            released_at_ms: None,
+        };
+        let persisted = self.with_store(|s| {
+            s.state.worktrees.push(record.clone());
+            s.persist()
+        });
+        if let Err(error) = persisted {
+            let _ = worktree::cleanup(&root, &record);
+            return Err(KernelError::Store(error));
+        }
+        self.emit(KernelEvent::WorktreeAllocated {
+            worktree: id,
+            task: task_id.clone(),
+            run: run_id.clone(),
+            path: created.path.to_string_lossy().into_owned(),
+            branch: created.branch,
+        })?;
+        Ok(record)
+    }
+
+    /// Release every active worktree of a task once it is safely reclaimable.
+    /// Auto reclaim never fails a task transition; a cleanup error leaves the
+    /// record Active for a later attempt or explicit reclaim.
+    fn maybe_release_worktrees_for_task(&self, task_id: &TaskId) {
+        if !self.with_store(|s| Self::task_worktree_release_ready(s, task_id)) {
+            return;
+        }
+        let _ops = self.inner.worktree_ops.lock().unwrap();
+        let active: Vec<WorktreeRecord> = self.with_store(|s| {
+            s.state
+                .worktrees
+                .iter()
+                .filter(|w| &w.task == task_id && w.status == WorktreeStatus::Active)
+                .cloned()
+                .collect()
+        });
+        for record in active {
+            if !self.with_store(|s| Self::task_worktree_release_ready(s, task_id)) {
+                break;
+            }
+            let _ = self.run_cleanup_locked(&record);
+        }
+    }
+
+    /// Run the safety-checked cleanup and persist the resulting record.
+    fn run_cleanup_locked(&self, record: &WorktreeRecord) -> Result<WorktreeRecord, KernelError> {
+        let root = self.worktree_root();
+        let outcome = worktree::cleanup(&root, record)
+            .map_err(|reason| KernelError::WorktreeUnavailable { reason })?;
+        let (status, reason) = match outcome {
+            worktree::CleanupOutcome::Reclaimed => (WorktreeStatus::Reclaimed, None),
+            worktree::CleanupOutcome::Retained(reason) => {
+                (WorktreeStatus::Retained, Some(reason))
+            }
+        };
+        if record.status == WorktreeStatus::Retained
+            && status == WorktreeStatus::Retained
+            && record.retained_reason == reason
+        {
+            return Ok(record.clone());
+        }
+        {
+            let mut store = self.inner.store.lock().unwrap();
+            let r = store
+                .worktree_mut(&record.id)
+                .ok_or_else(|| KernelError::NotFound(format!("worktree {}", record.id)))?;
+            r.status = status;
+            r.retained_reason = reason.clone();
+            r.released_at_ms = Some(now_ms());
+            store.persist()?;
+        }
+        let updated = self
+            .with_store(|s| s.worktree(&record.id).cloned())
+            .unwrap_or_else(|| record.clone());
+        self.emit(KernelEvent::WorktreeReleased {
+            worktree: record.id.clone(),
+            task: record.task.clone(),
+            reclaimed: status == WorktreeStatus::Reclaimed,
+            reason,
+        })?;
+        Ok(updated)
+    }
+
     // ---------- events ----------
 
     /// Cursor read over the durable log — the only lossless read path.
@@ -2140,10 +2532,13 @@ impl Kernel {
                     DepVerdict::Ready
                 )
             });
+            let effective = self
+                .with_store(|s| s.active_worktree_of_task(&task).map(|w| w.workdir.clone()))
+                .unwrap_or_else(|| spec.workdir.clone());
             if deps_ready
                 && check_admission(
                     &active,
-                    &spec.workdir,
+                    &effective,
                     spec.read_only,
                     ro_isolated,
                     self.inner.config.dir_policy,
@@ -3836,6 +4231,20 @@ impl Kernel {
                 })?;
             }
             store.append_event(KernelEvent::OwnerReconciled { reviews, frozen_runs: frozen })?;
+            let mut release_tasks: Vec<TaskId> = store
+                .state
+                .worktrees
+                .iter()
+                .filter(|w| w.status == WorktreeStatus::Active)
+                .map(|w| w.task.clone())
+                .filter(|tid| Self::task_worktree_release_ready(&store, tid))
+                .collect();
+            release_tasks.sort();
+            release_tasks.dedup();
+            drop(store);
+            for task in release_tasks {
+                self.maybe_release_worktrees_for_task(&task);
+            }
         }
         // W2/W3: a spawn may have happened before the crash, so every factory
         // gets a chance to reap its orphans (default: nothing).
@@ -4183,6 +4592,7 @@ impl Kernel {
             // invalidated, and whatever it was blocking may now be admitted.
             self.invalidate_questions_for_dispatch(dispatch, "attempt settled");
             self.drop_messages_for_dispatch(dispatch, "attempt settled");
+            self.maybe_release_worktrees_for_task(&task_id);
             if let Some(run) = &run {
                 self.refresh_blocked(run);
             }
@@ -4214,7 +4624,7 @@ impl Kernel {
         self.invalidate_approvals_for_dispatch(dispatch, "worker exited");
         self.invalidate_questions_for_dispatch(dispatch, "worker exited");
         self.drop_messages_for_dispatch(dispatch, "worker exited");
-        let (worker_id, worker_from, dispatch_from, was_cancelling, task_move) = {
+        let (worker_id, worker_from, dispatch_from, was_cancelling, task_move, task_id) = {
             let mut store = self.inner.store.lock().unwrap();
             let Some(d) = store.dispatch(dispatch) else { return };
             let worker_id = d.worker.clone();
@@ -4247,13 +4657,13 @@ impl Kernel {
                         let task_from = t.status;
                         if let Ok(to) = task_from.transition(TaskStatus::Cancelled) {
                             t.status = to;
-                            task_move = Some((task_id, task_from, to));
+                            task_move = Some((task_id.clone(), task_from, to));
                         }
                     }
                 }
             }
             store.persist().ok();
-            (worker_id, worker_from, dispatch_from, was_cancelling, task_move)
+            (worker_id, worker_from, dispatch_from, was_cancelling, task_move, task_id)
         };
         self.emit_worker_transition(&worker_id, worker_from, WorkerStatus::Exited).ok();
         if was_cancelling {
@@ -4263,6 +4673,8 @@ impl Kernel {
             self.emit_task_transition(&task, from, to).ok();
         }
         let _ = code;
+        // Exit proof is what releases a finished task's worktree.
+        self.maybe_release_worktrees_for_task(&task_id);
         if let Some(run) = self.run_of_dispatch(dispatch) {
             // The proven exit releases this worker's directory.
             self.refresh_dir_blocked(&run);
