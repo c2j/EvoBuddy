@@ -30,6 +30,7 @@ pub mod office;
 pub mod pdf;
 pub mod process;
 pub mod reading;
+pub mod registry;
 pub mod review;
 pub mod rpc;
 pub mod structured;
