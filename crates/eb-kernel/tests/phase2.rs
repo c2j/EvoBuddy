@@ -1857,4 +1857,145 @@ fn an_entry_layer_audit_line_takes_its_identity_from_the_session_and_survives_a_
 
     drop(k2);
     std::fs::remove_dir_all(&dir).ok();
+
+}
+
+
+/// A gate the test opens once the worker's `handled` ack is durable.
+struct EagerGate {
+    open: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl EagerGate {
+    fn new() -> Self {
+        Self {
+            open: std::sync::Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.changed.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+}
+
+/// A backend that acknowledges handling *inside* the hand-off and only returns
+/// once the test releases it, so the kernel's event pump is guaranteed to
+/// apply the worker's ack before the delivering thread records its own.
+struct EagerFactory {
+    gate: Arc<EagerGate>,
+}
+
+struct EagerHandle {
+    sink: WorkerEventSink,
+    gate: Arc<EagerGate>,
+}
+
+impl WorkerHandle for EagerHandle {
+    fn cancel(&self) {}
+    fn deliver_message(&self, message: &MessageId, _body: &str) -> Result<(), String> {
+        self.sink
+            .emit(WorkerEvent::MessageHandled { message: message.clone() })
+            .map_err(|_| "worker event channel closed".to_string())?;
+        self.gate.wait();
+        Ok(())
+    }
+}
+
+impl AgentFactory for EagerFactory {
+    fn id(&self) -> &str {
+        "eager"
+    }
+    fn capabilities(&self) -> AgentCapabilities {
+        caps()
+    }
+    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+        let handle_sink = sink.clone();
+        std::thread::spawn(move || {
+            let _ = sink.emit(WorkerEvent::Status("up".into()));
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        Ok(Box::new(EagerHandle { sink: handle_sink, gate: self.gate.clone() }))
+    }
+}
+
+fn eager_spec(dir: &Path) -> TaskSpec {
+    TaskSpec {
+        agent_factory: "eager".into(),
+        ..task_spec(dir)
+    }
+}
+
+#[test]
+fn a_message_the_backend_handled_during_the_hand_off_is_still_reported_as_delivered() {
+    let dir = tmpdir("mb-eager");
+    let gate = Arc::new(EagerGate::new());
+    let k = Kernel::open(&dir, vec![Arc::new(EagerFactory { gate: gate.clone() })], config()).unwrap();
+    let ctl = k.control_session();
+    let work = tmpdir("work-mb-eager");
+    let run = k.create_run(&ctl, "goal", IdempotencyKey::new("run-eager")).unwrap();
+    let task = k.add_task(&ctl, &run, eager_spec(&work), IdempotencyKey::new("task-eager")).unwrap();
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-eager")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    let id = k
+        .send_message(
+            &ctl,
+            MessageDraft::to_dispatch(&run, &d, MessageKind::Instruction, "keep going"),
+            IdempotencyKey::new("m-eager"),
+        )
+        .unwrap();
+
+    // The hand-off blocks until the worker's own ack is durable, so the record
+    // is already terminal when the delivering thread takes the store lock.
+    let deliver_thread = {
+        let kernel = k.clone();
+        let dispatch = d.clone();
+        std::thread::spawn(move || {
+            let session = kernel.observer_session();
+            kernel.deliver_messages(&session, Recipient::Dispatch { dispatch }, 10).unwrap()
+        })
+    };
+    let pump_won = wait_for(
+        || k.message(&id).unwrap().state == MessageState::Handled,
+        Duration::from_secs(3),
+    );
+    gate.release();
+    let delivered = deliver_thread.join().unwrap();
+    assert!(pump_won, "the pump must apply the worker's ack during the hand-off");
+
+    // The message did reach the backend, so the caller is told — a lost
+    // hand-off report is not a failed delivery.
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, id);
+    let m = k.message(&id).unwrap();
+    assert_eq!(m.state, MessageState::Handled, "an ack that was recorded is never walked back");
+    assert!(m.delivered_at_ms.is_some(), "delivery stays separately queryable");
+    assert_eq!(m.delivery_attempts, 1);
+    assert!(has_event(&k, |e| matches!(
+        e,
+        KernelEvent::MessageDelivered { message, attempts: 1 } if *message == id
+    )));
+
+    // A handled message is still deduped: it is never handed out again.
+    assert!(k
+        .deliver_messages(&ctl, Recipient::Dispatch { dispatch: d.clone() }, 10)
+        .unwrap()
+        .is_empty());
+
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
 }
