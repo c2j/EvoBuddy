@@ -8,6 +8,7 @@
 //! itself is corruption and fails `Store::open`.
 
 use crate::id::*;
+use crate::mailbox::MessageKind;
 use crate::states::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +96,49 @@ pub enum KernelEvent {
     OwnerReconciled { reviews: usize, frozen_runs: usize },
     AdmissionConflict { task: TaskId, holders: Vec<String> },
     StoreError { message: String },
+    // ---------- phase 2: mailbox, questions, queue, audit ----------
+    /// A message became durable. Delivery, read, handling and settlement are
+    /// separate events on purpose (issue §4).
+    MessageQueued {
+        message: MessageId,
+        run: RunId,
+        kind: MessageKind,
+        recipient: String,
+    },
+    MessageDelivered { message: MessageId, attempts: u32 },
+    MessageRead { message: MessageId },
+    MessageHandled { message: MessageId },
+    MessageSettled { message: MessageId },
+    MessageDropped { message: MessageId, reason: String },
+    QuestionAsked { question: QuestionId, dispatch: Option<DispatchId> },
+    QuestionAnswered { question: QuestionId, dispatch: Option<DispatchId> },
+    QuestionInvalidated { question: QuestionId, reason: String },
+    QuestionExpired { question: QuestionId },
+    /// An answer arrived for a question whose attempt can no longer act on it.
+    /// It is audited and dropped — it never resumes execution.
+    LateAnswerDropped { question: QuestionId, reason: String },
+    /// The coordinator was told there is unprocessed mail. A wake never
+    /// dispatches anything by itself.
+    CoordinatorWoken { run: RunId, message: Option<MessageId> },
+    /// Turn boundary: the attempt stays open and waits for more input.
+    TurnEnded { dispatch: DispatchId },
+    TurnResumed { dispatch: DispatchId },
+    QuotaRefused { task: TaskId, scope: String, limit: usize },
+    /// An operator/coordinator reopened a failed task for another attempt.
+    TaskRetryRequested { task: TaskId, attempt: u32 },
+    /// A task was parked because a dependency did not settle.
+    DependencyBlocked { task: TaskId, reason: String },
+    /// One entry-point call, allowed or refused. Every entry (kernel API, CLI,
+    /// MCP) records the same identity binding, so no entry can act unaudited.
+    EntryAudited {
+        op: String,
+        target: String,
+        session: SessionId,
+        kind: String,
+        allowed: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// Live delivery item. `Gap` is synthesized for a lagging subscriber only; the

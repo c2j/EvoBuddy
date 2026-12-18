@@ -200,6 +200,9 @@ fn seed_crashed(dir: &Path, dispatch_status: DispatchStatus, worker_status: Work
             block_reason: None,
             result: None,
             created_at_ms: 1,
+            sched: Default::default(),
+            attempts: 1,
+            enqueue_seq: 1,
         });
         store.state.dispatches.push(DispatchRecord {
             id: dispatch.clone(),
@@ -1289,6 +1292,9 @@ fn seed_run_and_task(dir: &Path) -> (RunId, TaskId) {
             block_reason: None,
             result: None,
             created_at_ms: 1,
+            sched: Default::default(),
+            attempts: 0,
+            enqueue_seq: 1,
         });
         store.persist().unwrap();
     }

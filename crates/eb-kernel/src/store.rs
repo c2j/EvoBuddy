@@ -9,6 +9,9 @@
 
 use crate::events::{EventCursor, KernelEvent, PersistedEvent};
 use crate::id::*;
+use crate::mailbox::{MessageRecord, MessageState, Recipient};
+use crate::questions::{QuestionRecord, QuestionStatus};
+use crate::queue::TaskScheduling;
 use crate::states::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -88,6 +91,27 @@ pub struct TaskRecord {
     #[serde(default)]
     pub result: Option<DispatchOutcome>,
     pub created_at_ms: u64,
+    /// Dependencies, queue class, priority and attempt budget (phase 2 §3).
+    #[serde(default)]
+    pub sched: TaskScheduling,
+    /// Attempts started so far. A retry needs a NEW DispatchId and is refused
+    /// once `sched.max_attempts` is reached.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Monotonic enqueue order — the only tie-break of the queue rule.
+    #[serde(default)]
+    pub enqueue_seq: u64,
+}
+
+impl TaskRecord {
+    /// A failed task that still has attempts left may be retried explicitly.
+    pub fn retryable(&self) -> bool {
+        self.status == TaskStatus::Failed && self.attempts < self.sched.max_attempts
+    }
+    /// The task may be handed to the scheduler.
+    pub fn dispatchable(&self) -> bool {
+        self.status == TaskStatus::Ready
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +122,8 @@ pub enum IdemTarget {
     Dispatch(DispatchId),
     Approval(ApprovalId),
     LegacyGrant(LegacyGrantId),
+    Message(MessageId),
+    Question(QuestionId),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,6 +229,15 @@ pub struct State {
     pub approvals: Vec<ApprovalRecord>,
     #[serde(default)]
     pub legacy_grants: Vec<LegacyGrantRecord>,
+    /// Durable mailbox (phase 2 §4). Unprocessed messages survive a restart.
+    #[serde(default)]
+    pub messages: Vec<MessageRecord>,
+    /// Durable questions and their validity state (phase 2 §4).
+    #[serde(default)]
+    pub questions: Vec<QuestionRecord>,
+    /// Next enqueue sequence number; monotonic across restarts.
+    #[serde(default)]
+    pub next_enqueue_seq: u64,
     /// idempotency key -> entity, so retried requests replay instead of
     /// duplicating side effects.
     #[serde(default)]
@@ -387,6 +422,81 @@ impl Store {
     }
     pub fn legacy_grant_mut(&mut self, id: &LegacyGrantId) -> Option<&mut LegacyGrantRecord> {
         self.state.legacy_grants.iter_mut().find(|g| &g.id == id)
+    }
+    pub fn message(&self, id: &MessageId) -> Option<&MessageRecord> {
+        self.state.messages.iter().find(|m| &m.id == id)
+    }
+    pub fn message_mut(&mut self, id: &MessageId) -> Option<&mut MessageRecord> {
+        self.state.messages.iter_mut().find(|m| &m.id == id)
+    }
+    pub fn question(&self, id: &QuestionId) -> Option<&QuestionRecord> {
+        self.state.questions.iter().find(|q| &q.id == id)
+    }
+    pub fn question_mut(&mut self, id: &QuestionId) -> Option<&mut QuestionRecord> {
+        self.state.questions.iter_mut().find(|q| &q.id == id)
+    }
+    pub fn messages_of_run(&self, run: &RunId) -> Vec<MessageRecord> {
+        self.state.messages.iter().filter(|m| &m.run == run).cloned().collect()
+    }
+    pub fn messages_of_dispatch(&self, dispatch: &DispatchId) -> Vec<MessageRecord> {
+        self.state
+            .messages
+            .iter()
+            .filter(|m| m.dispatch.as_ref() == Some(dispatch))
+            .cloned()
+            .collect()
+    }
+    pub fn messages_for(&self, recipient: &Recipient) -> Vec<MessageRecord> {
+        self.state
+            .messages
+            .iter()
+            .filter(|m| &m.recipient == recipient)
+            .cloned()
+            .collect()
+    }
+    /// Messages nobody has finished handling yet — what a restarted
+    /// coordinator must be able to fetch again.
+    pub fn unprocessed_messages(&self, recipient: &Recipient) -> Vec<MessageRecord> {
+        self.state
+            .messages
+            .iter()
+            .filter(|m| &m.recipient == recipient && m.state.is_open())
+            .cloned()
+            .collect()
+    }
+    pub fn questions_of_dispatch(&self, dispatch: &DispatchId) -> Vec<QuestionRecord> {
+        self.state
+            .questions
+            .iter()
+            .filter(|q| q.dispatch.as_ref() == Some(dispatch))
+            .cloned()
+            .collect()
+    }
+    pub fn open_questions(&self) -> Vec<QuestionRecord> {
+        self.state
+            .questions
+            .iter()
+            .filter(|q| q.status == QuestionStatus::Open)
+            .cloned()
+            .collect()
+    }
+    /// Take the next enqueue sequence number (persisted with the snapshot).
+    pub fn next_enqueue_seq(&mut self) -> u64 {
+        let seq = self.state.next_enqueue_seq;
+        self.state.next_enqueue_seq = seq + 1;
+        seq
+    }
+    /// Messages that are still open for one run, oldest first.
+    pub fn open_messages_of_run(&self, run: &RunId) -> Vec<MessageRecord> {
+        let mut out: Vec<MessageRecord> = self
+            .state
+            .messages
+            .iter()
+            .filter(|m| &m.run == run && m.state == MessageState::Queued)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.created_at_ms);
+        out
     }
 
     pub fn tasks_of_run(&self, run: &RunId) -> Vec<TaskRecord> {

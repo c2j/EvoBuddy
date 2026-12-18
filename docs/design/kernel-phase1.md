@@ -608,3 +608,150 @@ kernel.revoke_approval(&ctl, &pending[0].id, "user revoked")?;
 let mut cur = EventCursor(0);
 loop { for e in kernel.events_since(cur) { /* ... */ cur = e.next_cursor(); } }
 ```
+
+## 13. 第二阶段（P2）设计决策补充
+
+本节只记录 P2 在 P0/P1 之上**新增**的决策，不改写 §1–§12 的既有内容。
+实现载体仍是 `crates/eb-kernel`（新增 `mailbox.rs` / `questions.rs` / `queue.rs`），
+`SCHEMA_VERSION` 保持 1：全部新字段都是 `#[serde(default)]`，旧快照可直接读入。
+
+### 13.1 范围与入口边界
+
+- 本轮只做内核侧：持久化信箱、提问/回答、并发额度与队列、依赖与目录准入、
+  状态转换表补全、跨入口审计。
+- 宿主 UI / CLI / MCP 的**接入**留待后续轮次。原因是 P0.1 的退出即取消契约：
+  控制会话关闭（含 `Drop`）会取消它拥有的每个 Run。一个短生命周期的 CLI 进程
+  若为执行 `schedule_run`/`retry_task` 而 `resume_control` 领养某个 Run，
+  它退出时就会把该 Run 取消掉——这不是入口层能安全包装的语义。
+  因此 P2 的信箱/提问/重排入口只以 **Observer**（`SenderRole::Operator`）身份提供，
+  它们不获得归属、退出不取消任何东西；调度与重试仍归长生命周期的控制会话。
+  Observer 调用控制类入口得到 `NeedsControl`，并且**同样被审计**（见 §13.7）。
+
+### 13.2 持久化信箱（issue §4）
+
+`MessageRecord` 是持久记录，绑定 Run，并在涉及某次执行尝试时绑定 Dispatch。
+四个确认**分开记录、分开查询**，任何一步都不代表下一步：
+
+| ack | 含义 |
+|---|---|
+| delivered | 已交给读者（可重复投递：at-least-once） |
+| read | 读者已认领 |
+| handled | 处理完成且处理记录已落盘 |
+| settled | 它携带的效应已结算（task/dispatch 结算） |
+
+状态机：`Queued → Delivered → Read → Handled → Settled`，任一未终态可 `Dropped`。
+ack 幂等（重复调用返回 `false`、不改时间戳），且**永不后退**——已落盘的确认不被撤回。
+投递是 at-least-once（`delivery_attempts` 计数）；处理幂等靠与受控状态同快照持久化的
+去重记录，而不是靠传输层「恰好一次」的承诺。
+
+- 身份绑定：发送方记录 `role` + 会话 id。`Kernel`（唤醒标记、完成报告）、
+  `Coordinator`（控制会话）、`Worker`（由 dispatch 标识）、`Operator`（Observer 入口）。
+  入口不能自封身份：角色由会话种类推导。
+- 收件人只有两种：`Coordinator{run}`（Run 的协调者，谁持有控制会话就是谁）与
+  `Dispatch{dispatch}`（一次执行尝试）。
+- Run 非 `Active` 一律拒收（`RunNotActive`），且该判定在**写入锁内重新读取**——
+  锁外读到的 `Active` 可能已被并发 `cancel_run` 作废，迟到指令不得复活已取消的 Run。
+- 投递给已不可执行的 Dispatch 时直接 `Dropped`（`dispatch can no longer execute`），
+  不交给读者。
+- 正文是审计元数据而非载荷：上限 `MESSAGE_BODY_CAP = 4096`，按字符边界截断。
+
+**完成报告不自动结算**：`record_result_message` 与结算在**同一事务**写入，
+但状态保持 `Queued`（可投递）。报告是耐久的，却仍算「未处理」——
+协调者必须显式 `mark_handled` / `settle_message` 才算处理完。
+按 `(dispatch, MessageKind::Result)` 去重，同一次尝试不会产生第二封报告。
+
+### 13.3 提问与回答（issue §4）
+
+`QuestionRecord` 绑定请求 id、所属 Dispatch 与**有效性版本** `version`：
+
+- 只有 `Open` 且未过期、且 `version` 与记录一致的答案被接受（`questions::check_answer`，
+  纯函数，先判过期再判版本，错误是调用方可据以行动的）。
+- 失效（dispatch/run 取消、owner 重启）与过期都会 `version += 1`，
+  因此**在途的答案到达时已是陈旧版本**。
+- 迟到答案落 `LateAnswerDropped{question, reason}` 审计事件并被丢弃：
+  它**绝不恢复执行**。判定同时看 attempt 是否仍 `is_executable()` 与 Run 是否仍 `Active`。
+- owner 重启时 `reconcile` 失效全部未决问题——没有任何尝试存活下来。
+
+### 13.4 并发额度与队列（issue §3）
+
+`ConcurrencyLimits{global, per_factory, per_workdir, fairness_window_ms}`，
+通过 `Kernel::open_with_limits` 注入（`Kernel::open` = 全部 `None`，P1 API 不变）。
+
+- 占用计数包含**退出未确认**的尝试（`holds_resources()` 含 `AwaitingInput` /
+  `CancelRequested` / `CancelUnconfirmed` / `NeedsReview`）：未知资源不按已释放计。
+- `per_factory` 未设时回退到工厂声明的 `AgentCapabilities::max_concurrent`。
+- 拒绝时 `QuotaRefused{task, scope, limit}`，scope 明确指出是 global / factory / workdir。
+
+队列顺序是**显式规则**，绝不取数组顺序：
+
+1. 等待超过 `fairness_window_ms` 的项提升到最前类（防饿死）；
+2. 类序：Chat(0) < Team(1) < Scheduled(2)；
+3. 类内 `priority` 高者先；
+4. 仍相同则 `enqueue_seq`（单调入队序号）小者先——跨进程、跨重启的 FIFO。
+
+`schedule_run` 对每个候选使用幂等键 `sched:{task}:{attempt}`：重复调度重放而不重复派发；
+一个被拒候选只记入 `skipped`，不掩盖队列里其余的项。
+
+### 13.5 依赖、阻塞与重试（issue §3 / P2 目录准入）
+
+- 依赖判定 `evaluate_deps`：`Ready` / `Waiting` / `Failed{dep,status}` / `Unknown{dep}`。
+  依赖未结算 → 任务停在 `Pending`；依赖以非 `Settled` 终态结束 → `Blocked`，
+  原因带 `deps:` 前缀并落 `DependencyBlocked`。
+- `retry_task` 只对 `Failed` 且 `attempts < max_attempts` 的任务开放，
+  并在**新的 DispatchId** 下重开（`Failed → Ready`）：旧尝试的迟到事件按 dispatch id
+  结算，结算不到新尝试上。Run 非 `Active`、或存在待核查 Dispatch 时拒绝。
+- 共享可写目录仍按 P1 DirPolicy 排队（原因带 `dir:` 前缀）；`refresh_dir_blocked`
+  在释放目录准入**之前**重新校验依赖，避免把仍被依赖阻塞的任务放进队列。
+- `requeue_blocked` 只重算规则、不产生工作；`maybe_finish_run` 在仍有可重试任务时
+  不让 `Active` Run 收敛到 `Completed`。
+
+### 13.6 状态转换表补全（§4.2/§4.3 的 P2 增量）
+
+新增 `AwaitingInput`（Task 与 Dispatch）：一轮对话结束但尝试仍开着——
+它持有额度与目录准入，结果仍可结算，下一条指令或答案可恢复它。
+
+```
+Task:      InProgress ⇄ AwaitingInput
+           AwaitingInput → Settled | Failed | Cancelled | NeedsReview
+           Failed → Ready            （显式重试，新 DispatchId）
+Dispatch:  Running ⇄ AwaitingInput
+           AwaitingInput → Succeeded | Failed | CancelRequested | NeedsReview
+```
+
+配套谓词：`DispatchStatus::is_executable()`（只有 `Intent/Starting/Running/AwaitingInput`
+可被投递指令或答案）、`TaskStatus::rides_dispatch()`、
+`TaskRecord::{dispatchable, retryable}`。`AwaitingInput` 计入 `holds_resources()`。
+
+### 13.7 跨入口审计（issue §6）
+
+每个**变更类入口**都发 `EntryAudited{op, target, session, kind, allowed, reason}`，
+入口层（kernel API / CLI / MCP）共用同一套身份绑定，没有任何入口可以绕过审计：
+
+- 授权检查失败同样落审计：`require_control` / `require_run_owner` 内的拒绝
+  走 `audit_refused`，所以被拒的调用与被允许的调用在日志里**对称可见**。
+- `require_run_owner`：控制会话只能操作自己拥有的 Run；Observer 可按显式 id
+  操作既有 Run 但不获得归属；跨 Run 的 Dispatch 收件人被拒（`Forbidden`）。
+- 幂等：`send_message` / `ask_question` / `wake_coordinator` / `retry_task` /
+  `schedule_run` 都接受 `IdempotencyKey`；同键同内容重放返回原 id，
+  同键不同内容返回 `IdempotencyConflict`。
+- `wake_coordinator` 只写一条 `Wake` 消息、**绝不派发**；Run 非 `Active` 时返回
+  `Ok(None)`，重复唤醒不会造成第二次派发。
+
+### 13.8 与 P0 契约的衔接
+
+- 未知状态不重派发、不结算：owner 重启后 `reconcile` 把未终态 Dispatch 置
+  `NeedsReview`、把未确认退出的 Worker 置 `ExitUnconfirmed`、失效未决问题、
+  丢弃**发给 Dispatch** 的未处理邮件；**发给 Coordinator 的邮件保留**——
+  重启后的协调者必须仍能重新取回它没处理完的消息。
+- 事件与状态一致：先落盘再发事件（persist-first），非法转换一律拒绝并审计。
+- 取消使未决审批与问题失效；取消后不再产生新派发。
+
+### 13.9 验证证据
+
+`crates/eb-kernel/tests/phase2.rs`（25 项集成测试）覆盖：四类 ack 分离与查询、
+worker 侧 ack、发送键重放与冲突、已取消 Run / 已结算尝试的拒收、不可投递后端、
+完成报告生命周期、协调者重启后重新取件、唤醒幂等与不派发、worker 提问全流程、
+dispatch 取消与 Run 取消后的迟到答案、过期、提问键重放、global / workdir / 工厂声明
+三类额度、队列顺序与公平提升、依赖等待、依赖失败与新 DispatchId 重试、
+共享目录先停后放、未确认取消继续占用目录与额度、协调者测试替身（派发+回答+汇总）、
+跨入口审计。
