@@ -14,6 +14,11 @@
 //! limit the document is refused rather than summarized, because a truncated
 //! drop list would hide exactly the things this module exists to surface.
 //!
+//! A refused document keeps the drops it had already recorded. A file that is
+//! nothing but an `<iframe>` is refused for having nothing to show, and the
+//! reader still gets to see what was dropped on the way to that verdict — the
+//! refusal says why, and the list says what was refused.
+//!
 //! Links are kept as text. A [`WebBlock::Link`] carries its target so a reader
 //! can see where it points; the host must render it as text, never as
 //! something a click follows.
@@ -230,7 +235,12 @@ impl WebDocument {
                 dropped: builder.dropped,
                 status: WebStatus::Ready,
             },
-            Err(reason) => refused(kind, WebStatus::Refused(reason)),
+            Err(reason) => WebDocument {
+                kind,
+                blocks: Vec::new(),
+                dropped: builder.dropped,
+                status: WebStatus::Refused(reason),
+            },
         }
     }
 
@@ -246,6 +256,12 @@ impl WebDocument {
         &self.blocks
     }
 
+    /// What the preview refused to show.
+    ///
+    /// A refused document keeps what it had recorded before it gave up, so a
+    /// panel can say what was dropped on the way to the refusal. The list is
+    /// whole only when the status is [`WebStatus::Ready`]; otherwise
+    /// [`WebDocument::status`] says why it stopped.
     pub fn dropped(&self) -> &[Dropped] {
         &self.dropped
     }
@@ -293,6 +309,8 @@ impl WebDocument {
     }
 }
 
+/// A document refused before a single tag was read: nothing was dropped
+/// because nothing was looked at.
 fn refused(kind: WebKind, status: WebStatus) -> WebDocument {
     WebDocument {
         kind,
@@ -1045,7 +1063,124 @@ mod tests {
             "{:?}",
             parsed.status()
         );
-        assert!(parsed.dropped().is_empty());
+        assert!(parsed.blocks().is_empty());
+        // The refusal still carries what it had recorded before the limit
+        // stopped it: the status says the list is short, and the list says
+        // what was dropped.
+        assert_eq!(parsed.dropped().len(), 4);
+        assert!(parsed
+            .dropped()
+            .iter()
+            .all(|item| matches!(item, Dropped::Handler { attribute, .. } if attribute == "onclick")));
+    }
+
+    #[test]
+    fn a_document_refused_for_its_block_count_still_says_what_it_dropped() {
+        let body = "<p onclick=\"a()\">x</p>".repeat(10);
+        let limits = WebLimits {
+            max_blocks: 3,
+            ..WebLimits::default()
+        };
+        let parsed = WebDocument::parse_bytes(WebKind::Html, body.as_bytes(), false, &limits);
+        assert!(
+            matches!(parsed.status(), WebStatus::Refused(reason) if reason.contains("预览单元")),
+            "{:?}",
+            parsed.status()
+        );
+        assert!(parsed.blocks().is_empty());
+        // The scan stopped at the fourth paragraph, so four handlers had been
+        // recorded; they survive the refusal.
+        assert_eq!(parsed.dropped().len(), 4);
+        assert!(parsed
+            .dropped()
+            .iter()
+            .all(|item| matches!(item, Dropped::Handler { attribute, .. } if attribute == "onclick")));
+    }
+
+    #[test]
+    fn a_document_that_is_nothing_but_an_embed_is_refused_and_still_says_what_it_dropped() {
+        let parsed = html("<iframe src=\"https://evil.example\"></iframe>");
+        assert!(
+            matches!(parsed.status(), WebStatus::Refused(reason) if reason.contains("没有可预览的内容")),
+            "{:?}",
+            parsed.status()
+        );
+        assert!(parsed.blocks().is_empty());
+        assert_eq!(
+            parsed.dropped(),
+            &[Dropped::Embedded {
+                element: "iframe".into()
+            }]
+        );
+        assert!(parsed.dropped()[0].describe().contains("iframe"));
+    }
+
+    #[test]
+    fn a_document_that_is_nothing_but_a_script_is_refused_and_still_names_it() {
+        let parsed = html("<script src=\"https://evil.example/x.js\"></script>");
+        assert!(
+            matches!(parsed.status(), WebStatus::Refused(reason) if reason.contains("没有可预览的内容")),
+            "{:?}",
+            parsed.status()
+        );
+        assert_eq!(
+            parsed.dropped(),
+            &[Dropped::Script {
+                detail: "<script src=\"https://evil.example/x.js\">".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_svg_that_is_nothing_but_a_script_is_refused_and_still_names_it() {
+        let parsed = svg("<svg><script>alert(1)</script></svg>");
+        assert!(
+            matches!(parsed.status(), WebStatus::Refused(reason) if reason.contains("没有可预览的内容")),
+            "{:?}",
+            parsed.status()
+        );
+        assert_eq!(
+            parsed.dropped(),
+            &[Dropped::Script {
+                detail: "<script>".into()
+            }]
+        );
+        assert!(!parsed.text().contains("alert"));
+    }
+
+    #[test]
+    fn a_refusal_that_read_nothing_at_all_has_nothing_to_report() {
+        let truncated = WebDocument::parse_bytes(
+            WebKind::Html,
+            b"<script>alert(1)</script>",
+            true,
+            &WebLimits::default(),
+        );
+        assert_eq!(truncated.status(), &WebStatus::Truncated);
+        assert!(truncated.dropped().is_empty());
+
+        let oversized = WebDocument::parse_bytes(
+            WebKind::Html,
+            b"<script>alert(1)</script>",
+            false,
+            &WebLimits {
+                max_bytes: 4,
+                ..WebLimits::default()
+            },
+        );
+        assert!(matches!(oversized.status(), WebStatus::Refused(_)));
+        assert!(oversized.dropped().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_entity_reaches_the_preview_as_the_source_wrote_it() {
+        let parsed = html("<p>a&x;b &amp; c</p>");
+        assert_eq!(
+            parsed.blocks(),
+            &[WebBlock::Paragraph {
+                text: "a&x;b & c".into()
+            }]
+        );
     }
 
     #[test]
