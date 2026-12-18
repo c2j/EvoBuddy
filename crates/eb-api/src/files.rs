@@ -377,6 +377,7 @@ pub(crate) fn stamp_of(meta: &std::fs::Metadata) -> (u64, i64, i64) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
         (meta.len(), meta.last_write_time() as i64, 0)
     }
     #[cfg(not(any(unix, windows)))]
