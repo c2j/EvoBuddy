@@ -114,3 +114,93 @@ jobs:
 
       - name: Test the workspace
         run: cargo test --workspace
+
+  # Windows is the platform this app is verified on least. The release job that
+  # builds it (.github/workflows/build.yml) is continue-on-error, and
+  # docs/codemirror-preview-design.md records that the gnu target has never been
+  # linked in this repo — so nothing here is known to work until a run says so.
+  # That is why this job is NOT continue-on-error: a Windows platform problem is
+  # the finding issue #54 step 4 asks for, and a soft failure would bury it.
+  windows-smoke:
+    name: windows smoke (desktop selftest)
+    # ubuntu-latest / windows-latest for the per-push guard, pinned images for
+    # the release bundles — the same split linux-smoke already uses.
+    runs-on: windows-latest
+    # Same reason as linux-smoke: a harness that never attaches leaves the
+    # window up and the job silent until GitHub's 6h ceiling. A cold build of
+    # the GTK tree plus wry's Windows deps is most of the budget.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # GTK 3 on Windows comes from MSYS2 and is MinGW-w64, so the gnu
+          # target is the only one that can link it; the runner's default host
+          # is msvc.
+          targets: x86_64-pc-windows-gnu
+
+      # Keyed on Cargo.lock, like linux-smoke. target/ holds both the host
+      # (msvc, build scripts and proc macros) and the gnu target tree.
+      - name: Cache cargo registry, git and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # The same three packages .github/workflows/build.yml installs for the
+      # release bundle, minus zip: this job builds and runs, it does not pack.
+      # UCRT64 because MINGW64 is deprecated in MSYS2. path-type: inherit keeps
+      # the rustup cargo on PATH inside the shell.
+      - name: Install GTK 3 (MSYS2 UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-pkg-config
+
+      # The repo has no .gitattributes and Git for Windows installs with
+      # core.autocrlf=true, so a checkout can land these scripts with CRLF —
+      # which bash rejects on the first line. Normalize only what this job
+      # executes, and say so when it happens.
+      - name: Normalize the shell scripts this job runs
+        shell: msys2 {0}
+        run: |
+          for f in packaging/windows/*.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "CRLF in $f, normalizing to LF"
+              sed -i 's/\r$//' "$f"
+            fi
+          done
+
+      # build.yml checks the other platforms' scripts with bash -n; this is the
+      # same check for the one this job owns.
+      - name: Check that the scripts parse
+        shell: msys2 {0}
+        run: bash -n packaging/windows/*.sh
+
+      # Build, stage WebView2Loader.dll next to the binary (the gnu build
+      # imports it and will not start without it), run EB_SELFTEST=1
+      # EB_ASSERT=1 and grep that the harness attached. No
+      # `cargo test --workspace` here on purpose: the workspace's tests are not
+      # known to build on Windows, and the test job already runs them on Linux.
+      - name: "Smoke: geometry selftest on the desktop session"
+        shell: msys2 {0}
+        run: bash packaging/windows/smoke.sh
+
+      - name: Upload the selftest log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evobuddy-windows-selftest-log
+          path: dist/evobuddy-windows-selftest.log
+          if-no-files-found: warn
