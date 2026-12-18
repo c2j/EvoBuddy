@@ -2228,6 +2228,13 @@ impl Kernel {
             }
         };
 
+        // NOTE on visibility: the store status transition above becomes
+        // visible when this lock releases, while the DispatchSettled (and
+        // transition) events below are appended immediately after — a
+        // consumer polling status can observe the settle a moment before
+        // the event lands. Event append is guaranteed to follow in the
+        // same thread, so polling consumers must tolerate that window
+        // (see a_batch_persists_every_intent_before_any_worker_settles).
         match plan {
             SettlePlan::Dropped => {
                 self.emit(KernelEvent::LateEventDropped { dispatch: dispatch.clone() }).ok();
