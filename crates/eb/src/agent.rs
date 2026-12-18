@@ -19,17 +19,18 @@ use std::time::Duration;
 use gtk::prelude::*;
 
 use eb_api::{
-    AgentEvent, AgentSink, AgentStream, AgentStreamError, AnswerHandle, AnswerSource,
-    PermissionDecision, PermissionPrompter, PermissionRequest,
+    AgentEvent, AgentSink, AnswerHandle, AnswerSource, PermissionDecision, PermissionPrompter,
+    PermissionRequest, PermissionScope,
 };
 
+use crate::kernel_bridge::{HostRequest, KernelBridge, LegacyPlanRef, ReviewChoice, TurnRequest};
 use crate::model::{Artifact, Store};
 use crate::shell::Refresher;
 
+/// One in-flight turn, identified by the token the kernel bridge handed out.
 struct Active {
     task: usize,
-    handle: Box<dyn AnswerHandle>,
-    stream: AgentStream,
+    token: u64,
 }
 
 /// How long the main thread waits for `AnswerSource::start` to hand back a
@@ -251,8 +252,9 @@ fn migrated_prompt_with(task: &crate::model::Task, prompt: &str, note: Option<&s
 pub struct Runner {
     store: Store,
     refresher: Refresher,
-    source: Arc<dyn AnswerSource>,
-    runtime: Arc<AgentRuntime>,
+    /// The kernel adapter. Every turn is a kernel run/task/dispatch; the
+    /// bridge owns the worker side and the event pump.
+    bridge: KernelBridge,
     /// Every in-flight turn, one per task that is currently streaming. The
     /// list is ordered oldest-submit first; a new submit never displaces an
     /// earlier task's turn.
@@ -261,47 +263,15 @@ pub struct Runner {
     /// submit would double-drain the same streams.
     polling: Cell<bool>,
     window: gtk::ApplicationWindow,
-    permission_rx: RefCell<Receiver<PermissionJob>>,
-    permissions: Arc<PermissionBridge>,
     permission_anchor: RefCell<Option<gtk::Widget>>,
     immediate_refresh: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
-/// A permission request crossing from the agent worker to the GTK thread.
+/// A permission request the kernel is holding, waiting for the window.
 struct PermissionJob {
     request: PermissionRequest,
+    scope: PermissionScope,
     reply: SyncSender<PermissionDecision>,
-}
-
-/// The worker-side half of the permission bridge. `ask` blocks the agent thread;
-/// the Runner polls the other end on the GTK main loop.
-struct PermissionBridge {
-    tx: mpsc::Sender<PermissionJob>,
-}
-
-/// Allow a tool call from a plan item the user already approved.
-struct AllowPlan;
-
-impl PermissionPrompter for AllowPlan {
-    fn ask(&self, request: PermissionRequest) -> PermissionDecision {
-        request
-            .options
-            .iter()
-            .find(|option| option.kind.contains("allow"))
-            .or_else(|| request.options.first())
-            .map(|option| PermissionDecision::Selected(option.id.clone()))
-            .unwrap_or(PermissionDecision::Cancelled)
-    }
-}
-
-impl PermissionPrompter for PermissionBridge {
-    fn ask(&self, request: PermissionRequest) -> PermissionDecision {
-        let (reply, answer) = mpsc::sync_channel(1);
-        if self.tx.send(PermissionJob { request, reply }).is_err() {
-            return PermissionDecision::Cancelled;
-        }
-        answer.recv().unwrap_or(PermissionDecision::Cancelled)
-    }
 }
 
 /// Paths of files a reported block wrote, in report order. `Diff` blocks carry
@@ -397,31 +367,26 @@ impl Runner {
     pub fn new(
         store: Store,
         refresher: Refresher,
-        source: Arc<dyn AnswerSource>,
-        runtime: Arc<AgentRuntime>,
+        bridge: KernelBridge,
         window: gtk::ApplicationWindow,
     ) -> Rc<Self> {
-        let (permission_tx, permission_rx) = mpsc::channel();
-        let permissions = Arc::new(PermissionBridge { tx: permission_tx });
         let runner = Rc::new(Runner {
             store,
             refresher,
-            source,
-            runtime,
+            bridge,
             active: RefCell::new(Vec::new()),
             polling: Cell::new(false),
             window,
-            permission_rx: RefCell::new(permission_rx),
-            permissions,
             permission_anchor: RefCell::new(None),
             immediate_refresh: RefCell::new(None),
         });
 
-        // Permission requests can arrive while no agent event is being drained;
-        // poll independently of the 16ms stream timer.
+        // Kernel-mediated asks (permission, legacy re-confirmation, review)
+        // can arrive while no agent event is being drained; poll independently
+        // of the 16ms stream timer.
         let poll = runner.clone();
         gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
-            poll.poll_permissions();
+            poll.poll_host_requests();
             gtk::glib::ControlFlow::Continue
         });
         runner
@@ -783,45 +748,58 @@ impl Runner {
         } else {
             agent_text
         };
-        let (sink, stream) = AgentSink::channel();
-        let permissions: Arc<dyn PermissionPrompter> = if dispatched {
-            Arc::new(AllowPlan)
-        } else {
-            self.permissions.clone()
-        };
-        let handle = match self.runtime.start(
-            self.source.clone(),
-            agent_text,
-            sink,
-            permissions,
-            workspace.clone(),
-            Some(route.clone()),
-            turn_context,
-        ) {
-            Ok(handle) => handle,
-            Err(message) => {
-                if std::env::var_os("EB_DEBUG").is_some() {
-                    eprintln!("agent: start failed: {message}");
+        // A dispatched plan item carries the old always-allow approval. The
+        // kernel migrates it into a re-confirmation question: nothing runs on
+        // the strength of the old record.
+        let legacy_plan = if dispatched {
+            let item_id = self
+                .store
+                .borrow()
+                .tasks
+                .get(task)
+                .and_then(|task| task.plan_item_id.clone());
+            item_id.and_then(|id| {
+                let (approved_at, approximated) = crate::schedule::item_approved_at(&id)?;
+                if approximated {
+                    eprintln!(
+                        "kernel-bridge: plan item {id} has no recorded approval time; the audit record uses the plan's creation time"
+                    );
                 }
-                self.apply_event(task, AgentEvent::Failed { message });
-                self.refresher.request();
-                return;
-            }
+                Some(LegacyPlanRef {
+                    plan_id: id,
+                    workspace: workspace
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                    approved_at_ms: approved_at.saturating_mul(1000),
+                })
+            })
+        } else {
+            None
         };
+
+        let token = self.bridge.submit(TurnRequest {
+            prompt: agent_text,
+            workspace: workspace.clone(),
+            route: Some(route.clone()),
+            context: turn_context,
+            legacy_plan,
+        });
         if let Some(task_ref) = self.store.borrow_mut().tasks.get_mut(task) {
             task_ref.last_route = Some(route.clone());
         }
         crate::state::save(&self.store);
-        self.active.borrow_mut().push(Active {
-            task,
-            handle,
-            stream,
-        });
+        self.active.borrow_mut().push(Active { task, token });
 
-        // Synchronous sources (the demo agent) have already sent everything.
         self.drain();
         self.schedule();
         self.refresh_now();
+
+        // The screenshot harnesses photograph the finished conversation right
+        // after the submit, so they wait for the kernel round trip here. A
+        // real send never blocks the main thread this way.
+        if harness_settles_synchronously() {
+            self.settle_bounded(Duration::from_secs(10));
+        }
 
         if let Some(ms) = cancel_after_ms() {
             let runner = self.clone();
@@ -989,24 +967,39 @@ impl Runner {
         };
         let slot = self.active.borrow();
         if let Some(active) = slot.iter().rev().find(|active| active.task == task) {
-            active.handle.cancel();
+            self.bridge.cancel(active.token);
         }
     }
 
-    fn poll_permissions(&self) {
-        let jobs: Vec<PermissionJob> = {
-            let rx = self.permission_rx.borrow();
-            let mut jobs = Vec::new();
-            while let Ok(job) = rx.try_recv() {
-                jobs.push(job);
+    /// Answer everything only the window can decide: a permission ask the
+    /// kernel is holding, a migrated plan approval, or a dispatch under review.
+    fn poll_host_requests(&self) {
+        for request in self.bridge.take_host_requests() {
+            if std::env::var_os("EB_DEBUG").is_some() {
+                eprintln!("kernel-bridge: host request {}", request.label());
             }
-            jobs
-        };
-        if !jobs.is_empty() && std::env::var_os("EB_DEBUG").is_some() {
-            eprintln!("permission: {} pending", jobs.len());
-        }
-        for job in jobs {
-            self.ask_permission(job);
+            match request {
+                HostRequest::Permission {
+                    request,
+                    scope,
+                    reply,
+                } => self.ask_permission(PermissionJob {
+                    request,
+                    scope,
+                    reply,
+                }),
+                HostRequest::LegacyConfirm {
+                    grant,
+                    plan_id,
+                    baseline,
+                    reply,
+                } => self.ask_legacy_confirm(&grant.to_string(), plan_id, &baseline, reply),
+                HostRequest::Review {
+                    dispatch,
+                    reason,
+                    reply,
+                } => self.ask_review(&dispatch.to_string(), &reason, reply),
+            }
         }
     }
 
@@ -1040,7 +1033,7 @@ impl Runner {
             &job.request.title,
         );
         dialog.set_title("Permission required");
-        dialog.format_secondary_text(Some("Allow this tool call?"));
+        dialog.format_secondary_text(Some(&scope_line(&job.scope)));
         if std::env::var_os("EB_DEBUG").is_some() {
             eprintln!(
                 "permission: showing {:?} ({} options) parent_visible={}",
@@ -1098,6 +1091,13 @@ impl Runner {
         title.set_width_chars(1);
         title.set_max_width_chars(60);
         content.pack_start(&title, false, false, 0);
+
+        let scope = gtk::Label::new(Some(&scope_line(&job.scope)));
+        scope.set_xalign(0.0);
+        scope.set_line_wrap(true);
+        scope.set_width_chars(1);
+        scope.set_max_width_chars(60);
+        content.pack_start(&scope, false, false, 0);
 
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::End);
@@ -1182,6 +1182,96 @@ impl Runner {
         let _ = job.reply.send(decision);
     }
 
+    /// A plan item approved under the old always-allow model. The kernel
+    /// migrated that approval into a question; nothing runs until the user
+    /// answers it here, and the answer is spent by this one turn.
+    fn ask_legacy_confirm(
+        &self,
+        grant: &str,
+        plan_id: String,
+        baseline: &eb_kernel::ApprovalScope,
+        reply: SyncSender<bool>,
+    ) {
+        if let Ok(mode) = std::env::var("EB_PERMISSION_AUTO") {
+            let _ = reply.send(mode == "allow");
+            return;
+        }
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Question,
+            gtk::ButtonsType::None,
+            &format!("Re-confirm the authorization for plan item {plan_id}"),
+        );
+        dialog.set_title("Authorization required");
+        dialog.format_secondary_text(Some(&format!(
+            "This item was approved under the old always-allow model, which recorded no scope. \
+             It now authorizes nothing until you re-confirm what it may do.\n\n{}",
+            scope_line(&PermissionScope {
+                tool_class: Some(baseline.tool_class.clone()),
+                path: baseline.path_prefix.clone(),
+            })
+        )));
+        dialog.add_button("Re-confirm for this run", gtk::ResponseType::Accept);
+        dialog.add_button("Refuse", gtk::ResponseType::Cancel);
+        dialog.set_keep_above(true);
+        dialog.set_position(gtk::WindowPosition::CenterOnParent);
+        dialog.show_all();
+        dialog.present();
+        let confirmed = dialog.run() == gtk::ResponseType::Accept;
+        dialog.close();
+        eprintln!(
+            "kernel-bridge: migrated grant {grant} for plan item {plan_id} answered: {}",
+            if confirmed { "re-confirmed" } else { "refused" }
+        );
+        let _ = reply.send(confirmed);
+    }
+
+    /// A dispatch whose execution state the kernel could not prove. It stays
+    /// under review until the user says what happened — never auto-settled.
+    ///
+    /// An unknown execution state is not a permission question, so
+    /// `EB_PERMISSION_AUTO` does not answer it. Only the probe-only
+    /// `EB_REVIEW_AUTO` may, and it must name the verdict explicitly.
+    fn ask_review(&self, dispatch: &str, reason: &str, reply: SyncSender<ReviewChoice>) {
+        if let Ok(mode) = std::env::var("EB_REVIEW_AUTO") {
+            let choice = match mode.as_str() {
+                "confirmed-exited" => ReviewChoice::ConfirmedExited,
+                "still-running" => ReviewChoice::StillRunning,
+                _ => ReviewChoice::Abandon,
+            };
+            eprintln!("kernel-bridge: review of {dispatch} answered by EB_REVIEW_AUTO ({mode})");
+            let _ = reply.send(choice);
+            return;
+        }
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Warning,
+            gtk::ButtonsType::None,
+            &format!("This turn ended in an unknown state ({reason})"),
+        );
+        dialog.set_title("Review required");
+        dialog.format_secondary_text(Some(&format!(
+            "The kernel could not prove whether dispatch {dispatch} is still running. \
+             Nothing was re-dispatched or settled automatically."
+        )));
+        dialog.add_button("It has stopped", gtk::ResponseType::Accept);
+        dialog.add_button("It is still running", gtk::ResponseType::Yes);
+        dialog.add_button("Abandon it", gtk::ResponseType::Cancel);
+        dialog.set_keep_above(true);
+        dialog.set_position(gtk::WindowPosition::CenterOnParent);
+        dialog.show_all();
+        dialog.present();
+        let choice = match dialog.run() {
+            gtk::ResponseType::Accept => ReviewChoice::ConfirmedExited,
+            gtk::ResponseType::Yes => ReviewChoice::StillRunning,
+            _ => ReviewChoice::Abandon,
+        };
+        dialog.close();
+        let _ = reply.send(choice);
+    }
+
     /// Whether any answer is still streaming. The fake-agent harness polls
     /// this and quits when every stream reaches a terminal event.
     pub fn is_busy(&self) -> bool {
@@ -1217,8 +1307,23 @@ impl Runner {
                     message: "Cancelled".to_string(),
                 },
             );
-            active.handle.cancel();
+            self.bridge.cancel(active.token);
         }
+    }
+
+    /// Wait, bounded, for every turn to reach a terminal event. Only the
+    /// screenshot harnesses call this: they photograph the finished
+    /// conversation immediately after submitting.
+    fn settle_bounded(self: &Rc<Self>, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline {
+            self.drain();
+            if self.active.borrow().is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("runner: a turn was still running when the harness stopped waiting");
     }
 
     /// The file a just-reported block wrote, if it exists on disk. `Diff`
@@ -1248,103 +1353,89 @@ impl Runner {
         resolve_file_artifact(&paths, &bases)
     }
 
+    fn task_of(&self, token: u64) -> Option<usize> {
+        self.active
+            .borrow()
+            .iter()
+            .find(|active| active.token == token)
+            .map(|active| active.task)
+    }
+
     fn drain(self: &Rc<Self>) {
+        let events = self.bridge.drain_events();
+        if events.is_empty() {
+            return;
+        }
         let mut applied = false;
-        let mut closed_tasks: Vec<usize> = Vec::new();
-        {
-            let mut slot = self.active.borrow_mut();
-            let mut index = 0;
-            while index < slot.len() {
-                let task = slot[index].task;
-                // The dsh bridge projects one session at a time. Only the turn
-                // whose task still owns the bridge's active session may write
-                // its live deltas there; a background task must not append
-                // into the conversation the user is looking at.
-                let mirrored = !crate::dsh_agent::enabled() && {
-                    let app = self.store.borrow();
-                    app.tasks
-                        .get(task)
-                        .and_then(|task| task.session_id.clone())
-                        .is_some_and(|id| {
-                            crate::bridge::active_session().as_deref() == Some(id.as_str())
-                        })
-                };
-                let mut closed = false;
-                loop {
-                    match slot[index].stream.try_recv() {
-                        Ok(event) => {
-                            if std::env::var_os("EB_DEBUG").is_some() {
-                                eprintln!("agent: task {task} event {event:?}");
-                            }
-                            let done =
-                                matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. });
-                            // WorkBuddy surfaces every file the agent writes
-                            // in the artifact panel. V1 keeps that record but
-                            // treats it as a file report only: the Files list
-                            // is the surface, never a preview/panel takeover.
-                            self.apply_event(task, event.clone());
-                            if let Some(artifact) = self.written_file_artifact(task, &event) {
-                                self.apply_event(task, AgentEvent::Artifact { artifact });
-                            }
-                            if !done && mirrored {
-                                let text = self
-                                    .store
-                                    .borrow()
-                                    .tasks
-                                    .get(task)
-                                    .and_then(|task| {
-                                        task.turns.iter().rev().find_map(|turn| match turn {
-                                            crate::model::Turn::Agent { blocks, .. } => Some(
-                                                blocks
-                                                    .iter()
-                                                    .filter_map(|block| match block {
-                                                        crate::model::Block::Text(text) => {
-                                                            Some(text.clone())
-                                                        }
-                                                        _ => None,
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n"),
-                                            ),
-                                            _ => None,
-                                        })
+        let mut closed: Vec<(u64, usize)> = Vec::new();
+        for item in events {
+            let Some(task) = self.task_of(item.token) else {
+                // A turn the host already superseded or closed.
+                continue;
+            };
+            let event = item.event;
+            if std::env::var_os("EB_DEBUG").is_some() {
+                eprintln!("agent: task {task} event {event:?}");
+            }
+            let done = matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. });
+            // WorkBuddy surfaces every file the agent writes in the artifact
+            // panel. V1 keeps that record but treats it as a file report
+            // only: the Files list is the surface, never a preview/panel
+            // takeover.
+            self.apply_event(task, event.clone());
+            if let Some(artifact) = self.written_file_artifact(task, &event) {
+                self.apply_event(task, AgentEvent::Artifact { artifact });
+            }
+            // The dsh bridge projects one session at a time. Only the turn
+            // whose task still owns the bridge's active session may write its
+            // live deltas there; a background task must not append into the
+            // conversation the user is looking at.
+            let mirrored = !crate::dsh_agent::enabled() && {
+                let app = self.store.borrow();
+                app.tasks
+                    .get(task)
+                    .and_then(|task| task.session_id.clone())
+                    .is_some_and(|id| crate::bridge::active_session().as_deref() == Some(id.as_str()))
+            };
+            if !done && mirrored {
+                let text = self
+                    .store
+                    .borrow()
+                    .tasks
+                    .get(task)
+                    .and_then(|task| {
+                        task.turns.iter().rev().find_map(|turn| match turn {
+                            crate::model::Turn::Agent { blocks, .. } => Some(
+                                blocks
+                                    .iter()
+                                    .filter_map(|block| match block {
+                                        crate::model::Block::Text(text) => Some(text.clone()),
+                                        _ => None,
                                     })
-                                    .unwrap_or_default();
-                                if !text.is_empty() {
-                                    let _ = crate::bridge::append_attempt(&text);
-                                }
-                            }
-                            applied = true;
-                            if done {
-                                closed = true;
-                                break;
-                            }
-                        }
-                        Err(AgentStreamError::Empty | AgentStreamError::Timeout) => break,
-                        Err(AgentStreamError::Closed) => {
-                            self.apply_event(
-                                task,
-                                AgentEvent::Failed {
-                                    message: "agent stream closed".to_string(),
-                                },
-                            );
-                            applied = true;
-                            closed = true;
-                            break;
-                        }
-                    }
-                }
-                if closed {
-                    slot.remove(index);
-                    closed_tasks.push(task);
-                } else {
-                    index += 1;
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    let _ = crate::bridge::append_attempt(&text);
                 }
             }
+            applied = true;
+            if done {
+                closed.push((item.token, task));
+            }
         }
+        if !closed.is_empty() {
+            let mut slot = self.active.borrow_mut();
+            slot.retain(|active| !closed.iter().any(|(token, _)| *token == active.token));
+        }
+        let closed_tasks: Vec<usize> = closed.into_iter().map(|(_, task)| task).collect();
         let closed_any = !closed_tasks.is_empty();
-        for task in closed_tasks {
-            self.commit_finished_turn(task);
+        for task in &closed_tasks {
+            self.commit_finished_turn(*task);
         }
         if closed_any {
             // Persist the completed turns so switching tasks after a restart
@@ -1493,7 +1584,7 @@ impl Runner {
 impl Drop for Runner {
     fn drop(&mut self) {
         for active in std::mem::take(self.active.get_mut()) {
-            active.handle.cancel();
+            self.bridge.cancel(active.token);
         }
     }
 }
@@ -1562,6 +1653,22 @@ fn collect_blocks(
             crate::model::Block::Group { blocks, .. } => collect_blocks(blocks, answer, tools),
             _ => {}
         }
+    }
+}
+
+/// The screenshot harnesses photograph the conversation right after a
+/// submit, so they wait for the kernel round trip instead of polling.
+fn harness_settles_synchronously() -> bool {
+    std::env::var_os("EB_DEMO").is_some() || std::env::var_os("EB_DEMO_BLOCKS").is_some()
+}
+
+/// What the kernel will actually grant, shown next to every ask so the user
+/// sees the bound instead of a bare "Allow?".
+fn scope_line(scope: &PermissionScope) -> String {
+    let class = scope.tool_class.as_deref().unwrap_or("unknown");
+    match &scope.path {
+        Some(path) => format!("Tool class: {class} — limited to {}", path.display()),
+        None => format!("Tool class: {class} — no path reported, so this grant is unbounded"),
     }
 }
 

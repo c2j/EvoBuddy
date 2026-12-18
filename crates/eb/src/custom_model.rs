@@ -540,14 +540,11 @@ impl CustomModel {
                     .as_ref()
                     .map(|names| names.iter().map(String::as_str).collect());
                 let tool_defs = crate::tools::tool_definitions_for(allowed_ref.as_deref());
-                let mut ask = |_class: &str, title: &str| -> PermissionDecision {
-                    // The headless verification path answers before the card:
-                    // EB_PERMISSION_AUTO=allow|reject short-circuits it.
-                    match std::env::var("EB_PERMISSION_AUTO").as_deref() {
-                        Ok("allow") => return PermissionDecision::Selected("allow_once".into()),
-                        Ok("reject") => return PermissionDecision::Cancelled,
-                        _ => {}
-                    }
+                let mut ask = |class: &str, path: Option<&std::path::Path>, title: &str| -> PermissionDecision {
+                    // Every ask leaves as an event, even in a headless run: the
+                    // host turns it into a kernel approval record before
+                    // anything is authorized. Answering here instead would
+                    // authorize the tool with no record at all.
                     let (reply, receiver) = std::sync::mpsc::channel();
                     let request = PermissionRequest {
                         title: title.to_string(),
@@ -569,9 +566,24 @@ impl CustomModel {
                             },
                         ],
                     };
+                    // What this ask actually touches, so a host that mediates
+                    // authorization can bound the grant instead of guessing.
+                    // An ask with no path stays unbounded: it can never be
+                    // covered by a path-limited grant.
+                    let scope = eb_api::PermissionScope {
+                        tool_class: Some(crate::tools::kernel_tool_class(class).to_string()),
+                        path: path.map(|path| {
+                            if path.is_absolute() {
+                                path.to_path_buf()
+                            } else {
+                                root.join(path)
+                            }
+                        }),
+                    };
                     let _ = sink.send(AgentEvent::PermissionRequested {
                         request,
                         responder: PermissionResponder::new(reply),
+                        scope,
                     });
                     loop {
                         if cancelled_for_worker.load(Ordering::SeqCst) {
@@ -1013,7 +1025,7 @@ mod tests {
         call: &ToolCall,
         root: &std::path::Path,
         consent: &mut ToolConsent,
-        ask: &mut dyn FnMut(&str, &str) -> eb_api::PermissionDecision,
+        ask: &mut dyn FnMut(&str, Option<&std::path::Path>, &str) -> eb_api::PermissionDecision,
         sink: &AgentSink,
     ) -> String {
         let mut jobs = JobTable::default();
@@ -1126,10 +1138,9 @@ mod tests {
     #[test]
     fn tool_calls_execute_in_the_workspace_and_feed_back() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         if !python_available() {
             eprintln!("skipping: python3 not available");
             return;
@@ -1163,7 +1174,6 @@ mod tests {
             ..Default::default()
         });
         let (sink, stream) = eb_api::AgentSink::channel();
-        std::env::set_var("EB_PERMISSION_AUTO", "allow");
         let handle = model.start_in(
             "write it",
             sink,
@@ -1182,6 +1192,10 @@ mod tests {
                     assert!(primary.starts_with("Write "));
                     assert_eq!(status, "Ran");
                 }
+                // The ask leaves as an event; this test plays the window.
+                Ok(eb_api::AgentEvent::PermissionRequested { responder, .. }) => {
+                    let _ = responder.respond(PermissionDecision::Selected("allow_once".into()));
+                }
                 Ok(eb_api::AgentEvent::Failed { message }) => {
                     panic!("turn failed: {message}");
                 }
@@ -1192,7 +1206,6 @@ mod tests {
         };
         handle.cancel();
         let _ = server.kill();
-        std::env::remove_var("EB_PERMISSION_AUTO");
         assert!(finished, "the tool round never finished");
         assert_eq!(text, "tool result seen");
         let written =
@@ -1210,7 +1223,6 @@ mod tests {
     fn multi_tool_turn_searches_edits_plans_and_answers() {
         let _guard = mode_lock();
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         if !python_available() {
             eprintln!("skipping: python3 not available");
             return;
@@ -1244,7 +1256,6 @@ mod tests {
             ..Default::default()
         });
         let (sink, stream) = eb_api::AgentSink::channel();
-        std::env::set_var("EB_PERMISSION_AUTO", "allow");
         let handle = model.start_in(
             "fix the marker",
             sink,
@@ -1274,6 +1285,10 @@ mod tests {
                     }
                     _ => {}
                 },
+                // The ask leaves as an event; this test plays the window.
+                Ok(eb_api::AgentEvent::PermissionRequested { responder, .. }) => {
+                    let _ = responder.respond(PermissionDecision::Selected("allow_once".into()));
+                }
                 Ok(eb_api::AgentEvent::Failed { message }) => {
                     panic!("turn failed: {message}");
                 }
@@ -1284,7 +1299,6 @@ mod tests {
         };
         handle.cancel();
         let _ = server.kill();
-        std::env::remove_var("EB_PERMISSION_AUTO");
         assert!(finished, "the multi-tool turn never finished");
         assert!(saw_search, "no Search tool row on the transcript");
         assert!(saw_edit, "no Edit tool row on the transcript");
@@ -1299,15 +1313,14 @@ mod tests {
     #[test]
     fn the_permission_mode_answers_without_prompting() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         crate::router::set_permission_mode(1); // Auto-approve
         let (sink, _stream) = eb_api::AgentSink::channel();
         let prompts = std::cell::Cell::new(0usize);
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             prompts.set(prompts.get() + 1);
             PermissionDecision::Cancelled
         };
@@ -1342,14 +1355,13 @@ hi");
     #[test]
     fn denials_are_reported_as_tool_results() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut denials = 0usize;
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, title: &str| -> PermissionDecision {
             denials += 1;
             let _ = title;
             PermissionDecision::Cancelled
@@ -1375,7 +1387,7 @@ hi");
         let (sink, _stream) = eb_api::AgentSink::channel();
         // Reads never prompt.
         let mut consent = ToolConsent::default();
-        let mut ask = |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             panic!("reads must not ask")
         };
         let dir = std::env::temp_dir().join(format!("eb-custom-read-{}", std::process::id()));
@@ -1419,11 +1431,9 @@ hi");
     #[test]
     fn always_allow_remembers_the_class_for_the_turn() {
         let _guard = mode_lock();
-        // Entry self-cleanup: a panicked sibling can leave the global mode or
-        // env corrupted; these tests each start from a known state.
+        // Entry self-cleanup: a panicked sibling can leave the global mode
+        // corrupted; these tests each start from a known state.
         crate::router::set_permission_mode(0);
-        std::env::remove_var("EB_PERMISSION_AUTO");
-        std::env::remove_var("EB_PERMISSION_AUTO");
         let (sink, _stream) = eb_api::AgentSink::channel();
         use std::cell::RefCell as RcCell;
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -1432,7 +1442,7 @@ hi");
         let prompts_for_ask = prompts.clone();
         // Always answers "Always allow"; consent remembering is the code
         // under test, so the ask itself is class-blind.
-        let mut ask = move |_class: &str, _title: &str| -> PermissionDecision {
+        let mut ask = move |_class: &str, _path: Option<&std::path::Path>, _title: &str| -> PermissionDecision {
             prompts_for_ask.fetch_add(1, AtomicOrdering::SeqCst);
             PermissionDecision::Selected("allow_always".into())
         };
@@ -1604,9 +1614,9 @@ hi");
         assert_eq!(text, "recovered after compaction");
     }
 
-    /// The composer permission mode and the EB_PERMISSION_AUTO env are
-    /// process-global; the tests that touch them serialize on this lock so
-    /// parallel tests cannot answer each other's prompts.
+    /// The composer permission mode is process-global; the tests that touch it
+    /// serialize on this lock so parallel tests cannot answer each other's
+    /// prompts.
     fn mode_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap()

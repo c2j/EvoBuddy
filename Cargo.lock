@@ -707,6 +707,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "eb-api",
+ "eb-kernel",
  "eb-plugin-acp-agent",
  "eb-plugin-composer",
  "eb-plugin-demo-agent",

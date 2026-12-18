@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use gtk::prelude::*;
 
-use crate::agent::{AgentRuntime, Runner};
+use crate::agent::Runner;
 use crate::composer::{self, Composer, Picker, Variant};
 use crate::conversation::{self, Conversation};
 use crate::detail::{self, Detail};
@@ -30,7 +30,6 @@ use crate::spec;
 use crate::welcome::{self, Welcome};
 use crate::widgets::*;
 use eb_api::contrib::{Contribs, LayoutMode, WebAssetBundle, WorkbenchSpec};
-use eb_api::AnswerSource;
 
 /// Widgets worth measuring in the smoke test, addressed by CSS class.
 pub type Probes = Vec<(&'static str, gtk::Widget)>;
@@ -579,8 +578,7 @@ pub fn build(
     application: &gtk::Application,
     store: &Store,
     contribs: &Contribs,
-    answer: Arc<dyn AnswerSource>,
-    agent_runtime: Arc<AgentRuntime>,
+    bridge: crate::kernel_bridge::KernelBridge,
 ) -> (Views, Probes) {
     if preview_defaults_to_webview() {
         store.borrow_mut().preview_mode = PreviewMode::WebView;
@@ -668,13 +666,7 @@ pub fn build(
         }) as Rc<dyn Fn(usize)>
     };
     let scene = act1(store, &refresher, |app, scene: Scene| app.set_scene(scene));
-    let agent = Runner::new(
-        store.clone(),
-        refresher.clone(),
-        answer,
-        agent_runtime,
-        window.clone(),
-    );
+    let agent = Runner::new(store.clone(), refresher.clone(), bridge, window.clone());
     let submit = {
         let agent = agent.clone();
         Rc::new(move |text: String| {

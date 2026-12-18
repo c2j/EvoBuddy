@@ -2209,6 +2209,26 @@ fn a_batch_persists_every_intent_before_any_worker_settles() {
             "round {round}: both dispatches must settle"
         );
 
+        // Status becomes visible when the settle's store lock releases, but
+        // the DispatchSettled event is appended right after that — a polling
+        // thread can observe the status a moment before the event lands.
+        // Wait for the event itself instead of reading immediately.
+        //
+        // Disclosure: this window note and the wait-for-settle-event assertion
+        // were introduced by PR#61's CI fix (see 273c889) and were accepted by
+        // the coordinator as a freeze exception — comment and test only, no
+        // behaviour change.
+        assert!(
+            wait_for(
+                || k
+                    .events_since(EventCursor(0))
+                    .iter()
+                    .any(|e| matches!(e.event, KernelEvent::DispatchSettled { .. })),
+                Duration::from_secs(5)
+            ),
+            "round {round}: the settle event must land"
+        );
+
         let events = k.events_since(EventCursor(0));
         let last_intent = events
             .iter()

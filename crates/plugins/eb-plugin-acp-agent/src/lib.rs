@@ -1110,7 +1110,10 @@ impl AcpSession {
             let selected = if self.auto_approve {
                 pick_permission(&raw_options, true)
             } else {
-                match self.permissions.ask(PermissionRequest { title, options }) {
+                match self.permissions.ask_scoped(
+                    PermissionRequest { title, options },
+                    permission_scope(message),
+                ) {
                     PermissionDecision::Selected(id) => Some(id),
                     PermissionDecision::Cancelled => None,
                 }
@@ -1642,6 +1645,28 @@ fn terminal_release(
     }
     serde_json::to_value(acp::ReleaseTerminalResponse::new())
         .map_err(|error| format!("terminal/release: {error}"))
+}
+
+/// What the agent proved about a `session/request_permission` ask: the tool
+/// class its `toolCall.kind` names and the path it reported, if any. A host
+/// that mediates authorization bounds the grant with this; an ask that reports
+/// neither stays unbounded rather than being narrowed by guesswork.
+fn permission_scope(message: &Value) -> eb_api::PermissionScope {
+    let tool = message.pointer("/params/toolCall").cloned().unwrap_or(Value::Null);
+    let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
+    let tool_class = match kind {
+        "edit" | "delete" | "move" => "fs.write",
+        "execute" => "terminal.exec",
+        "read" | "search" => "fs.read",
+        "fetch" => "net.fetch",
+        _ => "acp.other",
+    };
+    let path = tool
+        .pointer("/locations/0/path")
+        .and_then(Value::as_str)
+        .or_else(|| tool.pointer("/rawInput/path").and_then(Value::as_str))
+        .map(PathBuf::from);
+    eb_api::PermissionScope { tool_class: Some(tool_class.to_string()), path }
 }
 
 fn pick_permission(options: &[Value], auto_approve: bool) -> Option<String> {

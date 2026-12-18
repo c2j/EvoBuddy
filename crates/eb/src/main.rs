@@ -38,6 +38,7 @@ mod agent_scan;
 mod agents;
 mod bridge;
 mod catalog;
+mod kernel_bridge;
 mod composer;
 mod conversation;
 mod custom_model;
@@ -112,6 +113,10 @@ const METRICS_CSS: &str = include_str!(concat!(
 /// photographed without a human typing into it.
 const DEMO_PROMPT: &str = "Show me what a task's conversation looks like.";
 
+/// The kernel adapter, acquired once per process. The shutdown hook needs it
+/// to close the control session, which cancels every run it owns.
+static KERNEL: std::sync::OnceLock<kernel_bridge::KernelBridge> = std::sync::OnceLock::new();
+
 fn main() {
     // Checked before EB_ACP_PROBE: the probe spawns EvoBuddy itself as the
     // bridge and the child inherits the probe variable.
@@ -158,6 +163,12 @@ fn main() {
     });
     application.connect_activate(build_ui);
     application.connect_shutdown(|_| {
+        // Closing the kernel's control session cancels every run this window
+        // owns; an observer dying must never do that, and neither must a
+        // short-lived command that never owned a run.
+        if let Some(kernel) = KERNEL.get() {
+            kernel.shutdown();
+        }
         // Graceful plugin shutdown first (system.shutdown + kill), then the
         // supervisor reaps anything still registered.
         eb_plugin_ext_loader::shutdown_all();
@@ -664,13 +675,52 @@ fn build_ui(application: &gtk::Application) {
             state::save(&store);
         }
     }
-    let (views, probes) = shell::build(
-        application,
-        &store,
-        &host.contribs,
-        host.answer(),
-        host.agent_runtime.clone(),
+    // The host owns the kernel data directory for its whole life. A second
+    // owner, a corrupt store or an unreadable directory stops startup: the
+    // chat path must never fall back to running turns outside the kernel.
+    let kernel = match kernel_bridge::KernelBridge::open(host.answer(), host.agent_runtime.clone())
+    {
+        Ok(kernel) => kernel,
+        Err(message) => {
+            eprintln!("[evobuddy] {message}");
+            eprintln!(
+                "[evobuddy] the execution kernel is unavailable; refusing to run turns without it"
+            );
+            // A launcher shows no stderr: say it in a window too, so an owner
+            // conflict is visible to the person who double-clicked the icon.
+            // Harness runs stay headless and exit immediately.
+            if !selftest::requested() {
+                let dialog = gtk::MessageDialog::new(
+                    None::<&gtk::Window>,
+                    gtk::DialogFlags::MODAL,
+                    gtk::MessageType::Error,
+                    gtk::ButtonsType::Close,
+                    "EvoBuddy cannot start",
+                );
+                dialog.set_title("EvoBuddy");
+                dialog.format_secondary_text(Some(&format!(
+                    "{message}\n\nThe execution kernel is unavailable, so this window refuses \
+                     to run turns without it."
+                )));
+                dialog.show_all();
+                // Bounded: an unattended launch must still exit instead of
+                // parking a process on a dialog nobody will answer.
+                let unattended = dialog.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                    unattended.response(gtk::ResponseType::Close);
+                });
+                dialog.run();
+                dialog.close();
+            }
+            std::process::exit(2);
+        }
+    };
+    let _ = KERNEL.set(kernel.clone());
+    eprintln!(
+        "[evobuddy] kernel data directory: {}",
+        kernel.data_dir().display()
     );
+    let (views, probes) = shell::build(application, &store, &host.contribs, kernel);
     let views = Rc::new(views);
 
     // Attach before the first `show_all`, so the harness still sees the very

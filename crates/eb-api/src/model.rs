@@ -584,7 +584,7 @@ impl App {
 
         // The pending decision lives on the task, not the turn: it survives
         // transcript repaints and renders as an inline card.
-        if let AgentEvent::PermissionRequested { request, responder } = &event {
+        if let AgentEvent::PermissionRequested { request, responder, .. } = &event {
             let Some(task) = self.tasks.get_mut(index) else {
                 return false;
             };

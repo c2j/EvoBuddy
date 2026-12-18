@@ -299,7 +299,7 @@ mod tests {
     fn edit(root: &Path, args: serde_json::Value) -> Vec<String> {
         let (sink, stream) = eb_api::AgentSink::channel();
         let mut jobs = JobTable::default();
-        let mut ask = |_class: &str, _title: &str| PermissionDecision::Cancelled;
+        let mut ask = |_class: &str, _path: Option<&std::path::Path>, _title: &str| PermissionDecision::Cancelled;
         let mut ctx = ToolContext {
             root,
             sink: &sink,

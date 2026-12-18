@@ -429,7 +429,10 @@ mod tests {
         };
         let root = std::env::temp_dir();
         let result = crate::tools::execute_tool(
-            &call, &root, &mut consent, &mut |_c, _t| {
+            &call,
+            &root,
+            &mut consent,
+            &mut |_c, _p: Option<&std::path::Path>, _t| {
                 PermissionDecision::Selected("allow_once".into())
             },
             &sink,
