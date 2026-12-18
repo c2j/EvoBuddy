@@ -193,6 +193,9 @@ fn refused_respond_approval_leaves_one_entry_audited_line_per_call() {
             path_prefix: None,
             description: "write file".into(),
         }),
+        // Hold the attempt open while the approval assertions run; the
+        // worker exit below would otherwise invalidate the grant concurrently.
+        FakeStep::AskQuestion("hold the attempt open".into()),
         FakeStep::Emit(vec![
             WorkerEvent::Result {
                 outcome: DispatchOutcome::Succeeded { output: "wrote".into() },
@@ -256,12 +259,13 @@ fn refused_respond_approval_leaves_one_entry_audited_line_per_call() {
     assert_eq!(lines.len(), 4, "one audit line per call: {lines:?}");
     assert!(!lines[3].1);
     assert!(lines[3].2.is_some());
-    // The worker may exit and invalidate the granted context concurrently; a
-    // refusal must never put the approval back into Pending.
-    assert!(matches!(
-        k.approval(&appr.id).unwrap().status,
-        ApprovalStatus::Granted | ApprovalStatus::Invalidated
-    ));
+    // The worker is held open on a question, so the grant stays live; a
+    // refusal must never put the approval back into Pending or revoke it.
+    assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Granted);
+
+    assert!(wait_for(|| !k.open_questions().is_empty(), Duration::from_secs(3)));
+    let q = k.open_questions()[0].clone();
+    k.answer_question(&ctl, &q.id, q.version, "go").unwrap();
 
     assert!(wait_for(
         || k.task(&task).map(|t| t.status == TaskStatus::Settled).unwrap_or(false),
