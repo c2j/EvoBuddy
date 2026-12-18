@@ -1746,3 +1746,115 @@ fn an_instruction_delivered_to_a_waiting_attempt_resumes_its_turn() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
 }
+
+// ---------- entry-layer audit (§13.16) ----------
+
+/// §13.16: an entry that makes a call no mutating kernel entry point audited —
+/// a read-only query, or a refusal the entry itself made — records exactly one
+/// line through `audit_entry`. The role in the line is derived from the
+/// session, never supplied by the caller, and the line is durable across a
+/// restart of the same data directory.
+#[test]
+fn an_entry_layer_audit_line_takes_its_identity_from_the_session_and_survives_a_restart() {
+    let dir = tmpdir("audit-entry");
+    let f = factory();
+    let k = open(&dir, f);
+    let obs = k.observer_session();
+    let ctl = k.control_session();
+    let obs_id = obs.id.clone();
+    let ctl_id = ctl.id.clone();
+
+    let before = k.latest_cursor();
+    k.audit_entry(&obs, "mcp_tool_call", "kernel_status", true, None)
+        .unwrap();
+    k.audit_entry(
+        &ctl,
+        "mcp_tool_call",
+        "kernel_approve appr_1",
+        false,
+        Some("no valid MCP session".into()),
+    )
+    .unwrap();
+
+    let lines: Vec<(String, String, SessionId, String, bool, Option<String>)> = k
+        .events_since(before)
+        .iter()
+        .filter_map(|e| match &e.event {
+            KernelEvent::EntryAudited {
+                op,
+                target,
+                session,
+                kind,
+                allowed,
+                reason,
+            } => Some((
+                op.clone(),
+                target.clone(),
+                session.clone(),
+                kind.clone(),
+                *allowed,
+                reason.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0].0, "mcp_tool_call");
+    assert_eq!(lines[0].1, "kernel_status");
+    assert_eq!(lines[0].2, obs_id);
+    assert_eq!(lines[0].3, "observer");
+    assert!(lines[0].4);
+    assert_eq!(lines[0].5, None);
+    assert_eq!(lines[1].0, "mcp_tool_call");
+    assert_eq!(lines[1].1, "kernel_approve appr_1");
+    assert_eq!(lines[1].2, ctl_id);
+    assert_eq!(lines[1].3, "control");
+    assert!(!lines[1].4);
+    assert_eq!(lines[1].5.as_deref(), Some("no valid MCP session"));
+
+    k.shutdown();
+    obs.close();
+    ctl.close();
+    drop(k);
+    assert!(wait_for(
+        || Kernel::inspect_owner(&dir).is_none(),
+        Duration::from_secs(5)
+    ));
+
+    // Same data directory, new owner: both lines are still there, in order.
+    let k2 = open(&dir, factory());
+    let again: Vec<(String, SessionId, String, bool, Option<String>)> = k2
+        .events_since(EventCursor(0))
+        .iter()
+        .filter_map(|e| match &e.event {
+            KernelEvent::EntryAudited {
+                op,
+                target,
+                session,
+                kind,
+                allowed,
+                reason,
+            } if op == "mcp_tool_call" => Some((
+                target.clone(),
+                session.clone(),
+                kind.clone(),
+                *allowed,
+                reason.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert_eq!(again[0].0, "kernel_status");
+    assert_eq!(again[0].1, obs_id);
+    assert_eq!(again[0].2, "observer");
+    assert!(again[0].3);
+    assert_eq!(again[1].0, "kernel_approve appr_1");
+    assert_eq!(again[1].1, ctl_id);
+    assert_eq!(again[1].2, "control");
+    assert!(!again[1].3);
+    assert_eq!(again[1].4.as_deref(), Some("no valid MCP session"));
+
+    drop(k2);
+    std::fs::remove_dir_all(&dir).ok();
+}

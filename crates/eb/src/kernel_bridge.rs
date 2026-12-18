@@ -389,6 +389,14 @@ impl KernelBridge {
         &self.shared.dir
     }
 
+    /// The kernel this process owns, for an in-process client that needs its
+    /// own session (the MCP entry opens observer sessions on it). Callers get
+    /// a handle, never the host's control session: only this module closes
+    /// that one.
+    pub fn kernel(&self) -> &Kernel {
+        self.shared.kernel()
+    }
+
     /// Start one turn. Returns immediately with the token that tags every
     /// event of that turn; failures surface as a `Failed` event on it.
     pub fn submit(&self, request: TurnRequest) -> u64 {

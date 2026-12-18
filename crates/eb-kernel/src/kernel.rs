@@ -3500,6 +3500,35 @@ impl Kernel {
 
     // ================= phase 2: audit =================
 
+    /// One audit line for an entry-layer call that no mutating kernel entry
+    /// point audited: read-only queries, and refusals an entry makes before it
+    /// reaches the kernel (bad arguments, unknown tool, unauthenticated
+    /// client). Callers that delegate to a mutating entry point must NOT also
+    /// call this — that entry already writes its own line, and a tool call is
+    /// exactly one line.
+    ///
+    /// Identity is taken from `session`, never from the caller: the role in
+    /// the line is derived from the session kind, so an entry cannot
+    /// self-certify one (§13.7). The line is durable before it is published;
+    /// an `Err` means nothing was recorded and the caller must fail closed.
+    pub fn audit_entry(
+        &self,
+        session: &SessionHandle,
+        op: &str,
+        target: &str,
+        allowed: bool,
+        reason: Option<String>,
+    ) -> Result<(), KernelError> {
+        self.emit(KernelEvent::EntryAudited {
+            op: op.to_string(),
+            target: target.to_string(),
+            session: session.id.clone(),
+            kind: session.kind.as_str().to_string(),
+            allowed,
+            reason,
+        })
+    }
+
     /// One audit line per entry-point call, allowed or refused. Every entry
     /// (kernel API, CLI, MCP) goes through the same identity binding, so no
     /// entry can act unaudited.

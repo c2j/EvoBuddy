@@ -54,6 +54,7 @@ mod lingma_bridge;
 mod markdown;
 mod model;
 mod models;
+mod mcp_entry;
 mod plugin_panel;
 mod plugin_web_server;
 mod pdf_render;
@@ -123,6 +124,44 @@ const DEMO_PROMPT: &str = "Show me what a task's conversation looks like.";
 /// The kernel adapter, acquired once per process. The shutdown hook needs it
 /// to close the control session, which cancels every run it owns.
 static KERNEL: std::sync::OnceLock<kernel_bridge::KernelBridge> = std::sync::OnceLock::new();
+
+/// The kernel control plane's MCP entry, when `EVOBUDDY_MCP_ENTRY=1` asked for
+/// one. It outlives `main`'s locals: the listener holds observer sessions.
+static MCP_ENTRY: std::sync::OnceLock<mcp_entry::McpEntry> = std::sync::OnceLock::new();
+
+/// Start the MCP entry (docs §13.16), opt-in.
+///
+/// The operator names both the port and the token, so the whole capability URL
+/// is known to the client they configure for it and the host never has to
+/// print, log or store a secret. A refused start is reported and the host
+/// carries on — the entry is an extra surface, never a dependency of the chat
+/// path.
+fn start_mcp_entry(kernel: &kernel_bridge::KernelBridge) {
+    if std::env::var("EVOBUDDY_MCP_ENTRY").as_deref() != Ok("1") {
+        return;
+    }
+    let port = std::env::var("EVOBUDDY_MCP_ENTRY_PORT")
+        .ok()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .filter(|port| *port != 0);
+    let Some(port) = port else {
+        eprintln!("[evobuddy] mcp entry needs EVOBUDDY_MCP_ENTRY_PORT=1..65535");
+        return;
+    };
+    let Ok(token) = std::env::var("EVOBUDDY_MCP_ENTRY_TOKEN") else {
+        eprintln!(
+            "[evobuddy] mcp entry needs EVOBUDDY_MCP_ENTRY_TOKEN (32-128 characters of [A-Za-z0-9_-])"
+        );
+        return;
+    };
+    match mcp_entry::McpEntry::start(kernel.kernel().clone(), port, &token) {
+        Ok(entry) => {
+            eprintln!("[evobuddy] mcp entry on 127.0.0.1:{}", entry.port());
+            let _ = MCP_ENTRY.set(entry);
+        }
+        Err(error) => eprintln!("[evobuddy] mcp entry refused to start: {error}"),
+    }
+}
 
 fn main() {
     // Checked before EB_ACP_PROBE: the probe spawns EvoBuddy itself as the
@@ -727,6 +766,7 @@ fn build_ui(application: &gtk::Application) {
         "[evobuddy] kernel data directory: {}",
         kernel.data_dir().display()
     );
+    start_mcp_entry(&kernel);
     let (views, probes) = shell::build(application, &store, &host.contribs, kernel);
     let views = Rc::new(views);
 
