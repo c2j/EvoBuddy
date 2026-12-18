@@ -2496,6 +2496,11 @@ impl Kernel {
         });
         let mut delivered = Vec::new();
         for mut message in candidates.drain(..) {
+            // Set once a backend accepted the message. The record can already
+            // be past `Delivered` by the time this thread takes the store
+            // lock: a backend that acknowledges handling inside
+            // `deliver_message` reaches the event pump before this ack does.
+            let mut handed_to_backend = false;
             if let Recipient::Dispatch { dispatch } = recipient {
                 // A late instruction to an attempt that can no longer run is
                 // dropped, never delivered.
@@ -2511,7 +2516,7 @@ impl Kernel {
                     handles.get(dispatch).map(|h| h.deliver_message(&message.id, &message.body))
                 };
                 match handle {
-                    Some(Ok(())) => {}
+                    Some(Ok(())) => handed_to_backend = true,
                     Some(Err(detail)) => {
                         return Err(KernelError::DeliveryUnsupported {
                             dispatch: dispatch.clone(),
@@ -2531,20 +2536,34 @@ impl Kernel {
                 let Some(record) = store.message_mut(&message.id) else {
                     continue;
                 };
-                if !record.state.is_open() {
+                if !record.state.is_open() && !handed_to_backend {
+                    // Already finished and nothing was handed over: a handled
+                    // message is deduped by its durable record, never redelivered.
                     None
                 } else {
+                    let now = now_ms();
+                    let (changed, backfilled) = if record.state.is_open() {
+                        (record.ack(MessageState::Delivered, now).unwrap_or(false), false)
+                    } else {
+                        // The backend recorded handling before this ack landed.
+                        // Acks never walk backwards, so only the delivery
+                        // timestamp the four-ack contract promises is filled in.
+                        let missing = record.delivered_at_ms.is_none();
+                        if missing {
+                            record.delivered_at_ms = Some(now);
+                        }
+                        (false, missing)
+                    };
                     record.delivery_attempts += 1;
-                    let changed = record.ack(MessageState::Delivered, now_ms()).unwrap_or(false);
                     let snapshot = record.clone();
                     store.persist().ok();
-                    Some((changed, snapshot))
+                    Some((changed || backfilled, snapshot))
                 }
             };
-            let Some((changed, snapshot)) = acked else {
+            let Some((announce, snapshot)) = acked else {
                 continue;
             };
-            if changed {
+            if announce {
                 self.emit(KernelEvent::MessageDelivered {
                     message: snapshot.id.clone(),
                     attempts: snapshot.delivery_attempts,
