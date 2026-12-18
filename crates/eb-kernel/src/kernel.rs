@@ -294,6 +294,22 @@ enum SettlePlan {
     Settled { to: DispatchStatus, task_move: Option<(TaskStatus, TaskStatus)> },
 }
 
+/// Why an answer was not applied. Decided under the store lock; the audit
+/// events are emitted after the lock is released.
+enum AnswerRefusal {
+    /// Not open, expired, or a stale version — including a second concurrent
+    /// answer that lost the race for the same question.
+    Stale(QuestionError),
+    /// The attempt or its run can no longer act on an answer.
+    NotAnswerable {
+        dispatch: Option<DispatchId>,
+        status: Option<DispatchStatus>,
+        run_status: Option<RunStatus>,
+    },
+    /// The durable write failed.
+    Failed(KernelError),
+}
+
 /// Cloneable handle to the single kernel owning `dir`.
 #[derive(Clone)]
 pub struct Kernel {
@@ -2519,6 +2535,13 @@ impl Kernel {
                 .ok();
             }
             message = snapshot;
+            if let Recipient::Dispatch { dispatch } = recipient {
+                // An instruction or answer that reached a waiting attempt
+                // resumes its turn (docs §13.6); anything else changes no state.
+                if matches!(message.kind, MessageKind::Instruction | MessageKind::Answer) {
+                    self.turn_resumed(dispatch);
+                }
+            }
             delivered.push(message);
         }
         Ok(delivered)
@@ -3146,72 +3169,91 @@ impl Kernel {
         version: u64,
         answer: &str,
     ) -> Result<(), KernelError> {
-        let _ = session; // any live session may answer; the record + version is the auth
         let now = now_ms();
-        let record = self
-            .with_store(|s| s.question(question).cloned())
-            .ok_or_else(|| KernelError::Question(QuestionError::NotFound(question.clone())))?;
-        if let Err(error) = questions::check_answer(&record, version, now) {
-            self.emit(KernelEvent::LateAnswerDropped {
-                question: question.clone(),
-                reason: error.to_string(),
-            })
-            .ok();
-            return Err(error.into());
-        }
-        let dispatch_status = record
-            .dispatch
-            .as_ref()
-            .and_then(|d| self.with_store(|s| s.dispatch(d).map(|x| x.status)));
-        let run_status = self.with_store(|s| s.run(&record.run).map(|r| r.status));
-        let attempt_ok = match (&record.dispatch, dispatch_status) {
-            (Some(_), Some(status)) => status.is_executable(),
-            (None, _) => true,
-            (Some(_), None) => false,
-        };
-        if !attempt_ok || run_status != Some(RunStatus::Active) {
-            let reason = format!(
-                "attempt is {:?}, run is {:?}",
-                dispatch_status, run_status
-            );
-            self.invalidate_question(question, &reason);
-            self.emit(KernelEvent::LateAnswerDropped {
-                question: question.clone(),
-                reason: reason.clone(),
-            })
-            .ok();
-            return Err(KernelError::QuestionNotAnswerable {
-                question: question.clone(),
-                dispatch: record.dispatch.clone(),
-                status: dispatch_status,
-            });
-        }
-        let mut message = MessageRecord::new(
-            record.run.clone(),
-            match &record.dispatch {
-                Some(dispatch) => Recipient::Dispatch { dispatch: dispatch.clone() },
-                None => Recipient::Coordinator { run: record.run.clone() },
-            },
-            MessageKind::Answer,
-            answer.to_string(),
-            MessageSender::session(SenderRole::Coordinator, &session.id),
-            now,
-        );
-        message.task = record.task.clone();
-        message.dispatch = record.dispatch.clone();
-        message.question = Some(question.clone());
-        let message_id = message.id.clone();
-        let recipient = message.recipient.clone();
-        {
+        // Validity, attempt state and the write are decided under ONE lock. A
+        // second answer that raced in between must not also take effect: two
+        // Answer messages to one attempt would make handling non-idempotent
+        // (issue #55 §4).
+        let outcome = {
             let mut store = self.inner.store.lock().unwrap();
-            if let Some(q) = store.question_mut(question) {
-                q.status = QuestionStatus::Answered;
-                q.answer = Some(answer.to_string());
-                q.answered_at_ms = Some(now);
+            let Some(record) = store.question(question).cloned() else {
+                return Err(KernelError::Question(QuestionError::NotFound(question.clone())));
+            };
+            if let Err(error) = questions::check_answer(&record, version, now) {
+                Err(AnswerRefusal::Stale(error))
+            } else {
+                let dispatch_status = record
+                    .dispatch
+                    .as_ref()
+                    .and_then(|d| store.dispatch(d).map(|x| x.status));
+                let run_status = store.run(&record.run).map(|r| r.status);
+                let attempt_ok = match (&record.dispatch, dispatch_status) {
+                    (Some(_), Some(status)) => status.is_executable(),
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if !attempt_ok || run_status != Some(RunStatus::Active) {
+                    Err(AnswerRefusal::NotAnswerable {
+                        dispatch: record.dispatch.clone(),
+                        status: dispatch_status,
+                        run_status,
+                    })
+                } else {
+                    let recipient = match &record.dispatch {
+                        Some(dispatch) => Recipient::Dispatch { dispatch: dispatch.clone() },
+                        None => Recipient::Coordinator { run: record.run.clone() },
+                    };
+                    let mut message = MessageRecord::new(
+                        record.run.clone(),
+                        recipient.clone(),
+                        MessageKind::Answer,
+                        answer.to_string(),
+                        MessageSender::session(SenderRole::Coordinator, &session.id),
+                        now,
+                    );
+                    message.task = record.task.clone();
+                    message.dispatch = record.dispatch.clone();
+                    message.question = Some(question.clone());
+                    let message_id = message.id.clone();
+                    if let Some(q) = store.question_mut(question) {
+                        q.status = QuestionStatus::Answered;
+                        q.answer = Some(answer.to_string());
+                        q.answered_at_ms = Some(now);
+                    }
+                    store.state.messages.push(message);
+                    match store.persist() {
+                        Ok(()) => Ok((record, message_id, recipient)),
+                        Err(error) => Err(AnswerRefusal::Failed(error.into())),
+                    }
+                }
             }
-            store.state.messages.push(message);
-            store.persist()?;
-        }
+        };
+        let (record, message_id, recipient) = match outcome {
+            Ok(applied) => applied,
+            Err(AnswerRefusal::Stale(error)) => {
+                self.emit(KernelEvent::LateAnswerDropped {
+                    question: question.clone(),
+                    reason: error.to_string(),
+                })
+                .ok();
+                return Err(error.into());
+            }
+            Err(AnswerRefusal::NotAnswerable { dispatch, status, run_status }) => {
+                let reason = format!("attempt is {:?}, run is {:?}", status, run_status);
+                self.invalidate_question(question, &reason);
+                self.emit(KernelEvent::LateAnswerDropped {
+                    question: question.clone(),
+                    reason: reason.clone(),
+                })
+                .ok();
+                return Err(KernelError::QuestionNotAnswerable {
+                    question: question.clone(),
+                    dispatch,
+                    status,
+                });
+            }
+            Err(AnswerRefusal::Failed(error)) => return Err(error),
+        };
         self.emit(KernelEvent::QuestionAnswered {
             question: question.clone(),
             dispatch: record.dispatch.clone(),

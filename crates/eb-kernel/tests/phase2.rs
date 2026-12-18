@@ -1421,3 +1421,185 @@ fn every_entry_point_records_its_identity_and_its_refusals() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();
 }
+
+// ---------- one question takes exactly one answer ----------
+
+#[test]
+fn concurrent_answers_take_effect_exactly_once() {
+    let dir = tmpdir("q-race");
+    let f = factory();
+    f.push_script(long_running());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let work = tmpdir("work-q-race");
+    let (run, task) = run_task(&k, &ctl, &work, "q-race");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-q-race")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+
+    // Many questions, each answered by several racers at the same instant: the
+    // validity check has to sit inside the write, or a racing pair both takes
+    // effect and the attempt receives two conflicting answers.
+    const RACES: usize = 16;
+    const RACERS: usize = 4;
+    for round in 0..RACES {
+        let q = k
+            .ask_question(
+                &ctl,
+                &d,
+                &format!("which file? {round}"),
+                Duration::from_secs(30),
+                IdempotencyKey::new(format!("ask-race-{round}")),
+            )
+            .unwrap();
+        let version = k.question(&q).unwrap().version;
+
+        // A spin gate, not a barrier: a futex wake hands the threads out one by
+        // one, which would let the first answer finish before the next even
+        // starts and hide a check that sits outside the write.
+        let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for body in ["answer-1", "answer-2", "answer-3", "answer-4"] {
+            let kernel = k.clone();
+            let session = k.observer_session();
+            let question = q.clone();
+            let ready = ready.clone();
+            let go = go.clone();
+            threads.push(std::thread::spawn(move || {
+                ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while !go.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                (body, kernel.answer_question(&session, &question, version, body))
+            }));
+        }
+        while ready.load(std::sync::atomic::Ordering::SeqCst) < RACERS {
+            std::hint::spin_loop();
+        }
+        go.store(true, std::sync::atomic::Ordering::SeqCst);
+        let results: Vec<(&str, Result<(), KernelError>)> =
+            threads.into_iter().map(|t| t.join().expect("answer thread")).collect();
+
+        let accepted: Vec<&str> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(body, _)| *body)
+            .collect();
+        let refused: Vec<&KernelError> = results.iter().filter_map(|(_, r)| r.as_ref().err()).collect();
+        assert_eq!(accepted.len(), 1, "round {round}: one answer takes effect: {results:?}");
+        assert_eq!(
+            refused.len(),
+            RACERS - 1,
+            "round {round}: every racing answer is refused: {results:?}"
+        );
+        assert!(
+            refused
+                .iter()
+                .all(|e| matches!(e, KernelError::Question(QuestionError::NotOpen(_)))),
+            "round {round}: {refused:?}"
+        );
+
+        let record = k.question(&q).unwrap();
+        assert_eq!(record.status, QuestionStatus::Answered);
+        assert_eq!(record.answer.as_deref(), Some(accepted[0]), "round {round}");
+    }
+
+    // One answer per question reached the attempt — never two.
+    let answers: Vec<MessageRecord> = k
+        .messages_of_run(&run)
+        .into_iter()
+        .filter(|m| m.kind == MessageKind::Answer)
+        .collect();
+    assert_eq!(answers.len(), RACES, "one answer per question, never two");
+    let mut answered: HashSet<QuestionId> = HashSet::new();
+    for message in &answers {
+        assert_eq!(message.dispatch.as_ref(), Some(&d));
+        let question = message.question.clone().expect("an answer names its question");
+        assert!(answered.insert(question), "a question carries exactly one answer");
+    }
+    assert_eq!(answered.len(), RACES);
+
+    // Every refusal stays queryable.
+    let refusals = RACES * (RACERS - 1);
+    let late = k
+        .events_since(EventCursor(0))
+        .iter()
+        .filter(|e| matches!(&e.event, KernelEvent::LateAnswerDropped { .. }))
+        .count();
+    assert_eq!(late, refusals, "each losing answer is audited as late");
+    let denied = k
+        .events_since(EventCursor(0))
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.event,
+                KernelEvent::EntryAudited { op, allowed, .. } if op == "answer_question" && !*allowed
+            )
+        })
+        .count();
+    assert_eq!(denied, refusals, "each losing answer is audited as refused");
+
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+// ---------- turn boundary ----------
+
+#[test]
+fn an_instruction_delivered_to_a_waiting_attempt_resumes_its_turn() {
+    let dir = tmpdir("turn-resume");
+    let f = factory();
+    f.push_script(vec![
+        // Let the attempt reach Running before its turn ends.
+        FakeStep::WaitThen { ms: 150, on_done: vec![] },
+        FakeStep::Emit(vec![WorkerEvent::TurnEnded]),
+        FakeStep::WaitThen {
+            ms: 60_000,
+            on_done: vec![
+                WorkerEvent::Result {
+                    outcome: DispatchOutcome::Succeeded { output: "resumed".into() },
+                },
+                WorkerEvent::Exited { code: Some(0) },
+            ],
+        },
+    ]);
+    let k = open(&dir, f.clone());
+    let ctl = k.control_session();
+    let work = tmpdir("work-turn-resume");
+    let (run, task) = run_task(&k, &ctl, &work, "turn");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-turn")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::AwaitingInput,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::AwaitingInput);
+
+    k.send_message(
+        &ctl,
+        MessageDraft::to_dispatch(&run, &d, MessageKind::Instruction, "carry on"),
+        IdempotencyKey::new("m-turn"),
+    )
+    .unwrap();
+    let delivered = k
+        .deliver_messages(&ctl, Recipient::Dispatch { dispatch: d.clone() }, 10)
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+
+    // Delivering an instruction to a waiting attempt resumes its turn.
+    assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::Running);
+    assert_eq!(k.task(&task).unwrap().status, TaskStatus::InProgress);
+    assert!(has_event(&k, |e| matches!(
+        e,
+        KernelEvent::TurnResumed { dispatch } if *dispatch == d
+    )));
+    assert_eq!(f.deliveries().len(), 1);
+    assert_eq!(f.deliveries()[0].body, "carry on");
+
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
