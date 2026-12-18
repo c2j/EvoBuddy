@@ -814,6 +814,42 @@ fn build_ui(application: &gtk::Application) {
         views.refresh(&store);
     }
 
+    if std::env::var_os("EB_PANEL_RESTORE").is_some() {
+        // One task whose only content is a single reading — no written
+        // artifact — so the panel-restore probe starts on a reading page.
+        let dir = std::env::temp_dir().join(format!("eb-panel-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("panel-restore workspace");
+        let dir = dir.canonicalize().expect("panel-restore workspace");
+        std::fs::write(
+            dir.join(selftest::PANEL_RESTORE_NAME),
+            selftest::PANEL_RESTORE_BODY,
+        )
+        .expect("panel-restore file");
+        {
+            let mut app = store.borrow_mut();
+            app.workspaces.push(model::Workspace {
+                id: "panel-restore".into(),
+                name: "panel restore".into(),
+                root: dir.display().to_string(),
+                created_at: 0,
+                updated_at: 0,
+                state: model::WorkspaceState::Kept,
+            });
+            let task = app.begin_task("panel restore").expect("panel-restore task");
+            app.tasks[task].workspace_id = Some("panel-restore".into());
+            app.open_reading(
+                task,
+                &dir.join(selftest::PANEL_RESTORE_NAME),
+                eb_api::reading::ReadIntent::Explicit,
+                &eb_api::reading::FsBackend,
+            );
+            app.artifact_dismissed = false;
+            app.detail_visible = true;
+        }
+        views.refresh(&store);
+    }
+
     if let Ok(plugin) = std::env::var("EB_PLUGIN") {
         store.borrow_mut().detail_visible = true;
         views.refresh(&store);

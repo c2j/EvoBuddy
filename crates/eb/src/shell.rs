@@ -308,6 +308,96 @@ pub(crate) fn detail_should_open(
             })
 }
 
+/// Whether the preview session still holds documents — the web view's own
+/// content, which a collapse leaves alone like every other panel content.
+pub(crate) fn session_has_docs() -> bool {
+    crate::preview_web_server::session_view_shared().is_some_and(|view| !view.docs.is_empty())
+}
+
+/// Whether the panel has anything to show for the open task: the paint's open
+/// predicate with the visibility flag forced on. A reopen claims the panel
+/// only when there is content behind it, so a task with nothing to show stays
+/// a no-op.
+pub(crate) fn detail_has_content(app: &App) -> bool {
+    let current_task = match &app.route {
+        Route::Task(index) => Some(*index),
+        _ => None,
+    };
+    let has_artifact = current_task
+        .and_then(|index| app.tasks.get(index))
+        .is_some_and(|task| task.artifact.is_some());
+    let has_files = current_task.is_some_and(|index| {
+        !app.artifact_file_rows(index).is_empty()
+            || app.tasks
+                .get(index)
+                .is_some_and(|task| task.reading.is_some())
+    });
+    let tool_preview_for_task = app.tool_preview.is_some() && app.tool_preview_task == current_task;
+    detail_should_open(
+        true,
+        has_artifact,
+        app.preview_mode,
+        current_task.is_some(),
+        session_has_docs(),
+        tool_preview_for_task,
+        has_files,
+    )
+}
+
+/// Collapse the panel. Only visibility changes: the reading snapshot, the Read
+/// preview and the session's documents are what the user collapsed on, and V1
+/// keeps them for the reopen (issue #54). `detail_visible` is what holds the
+/// panel shut — the open predicate requires it — so retained content cannot
+/// resurface the panel on its own.
+pub(crate) fn collapse_detail(app: &mut App) {
+    app.detail_visible = false;
+    // Stay closed for this task even when further files arrive.
+    app.artifact_dismissed = true;
+}
+
+/// Reopen the panel on the page it was collapsed on. Nothing else is reset:
+/// the page, the preview and the session's documents are the panel's own
+/// state, and a reopen is not a request to look at the written files. Only
+/// visibility comes back, and only when there is something behind it.
+pub(crate) fn reopen_detail(app: &mut App) {
+    app.artifact_dismissed = false;
+    app.detail_visible = detail_has_content(app);
+}
+
+/// Page auto-selection: the files page appears on its own when it is the only
+/// content (a task that only reported files), and drops back when the registry
+/// empties. An explicit toggle is not second-guessed while real content exists
+/// for the other page. A collapsed panel is never re-routed — the page it was
+/// collapsed on is the page the reopen restores (issue #54 V1).
+pub(crate) fn auto_page(
+    current: detail::PanelPage,
+    open: bool,
+    has_files: bool,
+    has_artifact: bool,
+    has_preview: bool,
+    show_webview: bool,
+) -> Option<detail::PanelPage> {
+    if !open {
+        return None;
+    }
+    if matches!(
+        current,
+        detail::PanelPage::Files | detail::PanelPage::Delivery
+    ) && !has_files
+    {
+        return Some(detail::PanelPage::Artifacts);
+    }
+    if current == detail::PanelPage::Artifacts
+        && has_files
+        && !has_artifact
+        && !has_preview
+        && !show_webview
+    {
+        return Some(detail::PanelPage::Files);
+    }
+    None
+}
+
 /// `EB_PREVIEW=native` forces the text view on every platform.
 ///
 /// Unset, macOS uses the embedded WKWebView, Windows uses WebView2 when the
@@ -776,15 +866,7 @@ pub fn build(
     });
     let feedback_root: Rc<RefCell<Option<gtk::Box>>> = Rc::new(RefCell::new(None));
     let feedback_outer: Rc<RefCell<Option<gtk::Paned>>> = Rc::new(RefCell::new(None));
-    let hide_detail_base = act0(store, &refresher, |app| {
-        app.detail_visible = false;
-        // Stay closed for this task even when further files arrive.
-        app.artifact_dismissed = true;
-        // A stale Read preview must not resurface the panel on the next paint.
-        app.tool_preview = None;
-        app.tool_preview_task = None;
-        crate::preview_web_server::clear_stack();
-    });
+    let hide_detail_base = act0(store, &refresher, collapse_detail);
     let hide_detail: Rc<dyn Fn()> = {
         let base = hide_detail_base.clone();
         let feedback_root = feedback_root.clone();
@@ -1272,30 +1354,6 @@ pub fn build(
     note(&mut probes, "eb-composer-footer", &welcome.footer);
     note(&mut probes, "eb-notice", &welcome.notice);
 
-    let open_artifact: Rc<dyn Fn()> = {
-        let store = store.clone();
-        let refresher = refresher.clone();
-        Rc::new(move || {
-            {
-                let mut app = store.borrow_mut();
-                app.artifact_dismissed = false;
-                // A card click shows the written files, not a Read preview.
-                app.tool_preview = None;
-                app.tool_preview_task = None;
-                crate::preview_web_server::clear_stack();
-                let has = match &app.route {
-                    crate::model::Route::Task(index) => app
-                        .tasks
-                        .get(*index)
-                        .and_then(|task| task.artifact.as_ref())
-                        .is_some(),
-                    _ => false,
-                };
-                app.detail_visible = has;
-            }
-            refresher.request();
-        })
-    };
     // An artifact card (or "View all artifacts") in a message: open the panel
     // and take the tab pick with it, consumed by the next paint.
     let open_artifact_at: Rc<dyn Fn(usize)> = {
@@ -1323,31 +1381,27 @@ pub fn build(
             refresher.request();
         })
     };
-    // The topbar panel toggle: close when open, open when dismissed (and a
-    // no-op on a task with no files, same as `open_artifact`).
+    // The topbar panel toggle: close when open, reopen on the collapsed page
+    // when closed (and a no-op on a task with nothing to show). Reopening is
+    // not a request to look at the written files — that is what an artifact
+    // card click does, and it drops the preview with it.
     let toggle_artifact: Rc<dyn Fn()> = {
         let store = store.clone();
-        let open = open_artifact.clone();
+        let refresher = refresher.clone();
         let hide = hide_detail.clone();
         Rc::new(move || {
             let open_now = {
                 let app = store.borrow();
-                match &app.route {
-                    crate::model::Route::Task(index) => {
-                        app.detail_visible
-                            && app
-                                .tasks
-                                .get(*index)
-                                .and_then(|task| task.artifact.as_ref())
-                                .is_some()
-                    }
-                    _ => false,
-                }
+                app.detail_visible && detail_has_content(&app)
             };
             if open_now {
                 hide();
             } else {
-                open();
+                {
+                    let mut app = store.borrow_mut();
+                    reopen_detail(&mut app);
+                }
+                refresher.request();
             }
         })
     };
@@ -2861,10 +2915,6 @@ impl Views {
             _ => None,
         };
         let has_artifact = artifact.is_some();
-        let session_has_docs = || {
-            crate::preview_web_server::session_view_shared()
-                .is_some_and(|view| !view.docs.is_empty())
-        };
         let mut preview = app
             .tool_preview
             .clone()
@@ -2933,23 +2983,15 @@ impl Views {
                 crate::preview_host::wake();
             }
         }
-        // Page auto-selection: the files page appears on its own when it is
-        // the only content (a task that only reported files), and drops back
-        // when the registry empties. An explicit toggle is not second-guessed
-        // while real content exists for the other page.
-        if matches!(
+        if let Some(page) = auto_page(
             detail::page(&self.detail),
-            detail::PanelPage::Files | detail::PanelPage::Delivery
-        ) && !has_files
-        {
-            detail::set_page(&self.detail, detail::PanelPage::Artifacts);
-        } else if detail::page(&self.detail) == detail::PanelPage::Artifacts
-            && has_files
-            && !has_artifact
-            && preview.is_none()
-            && !show_webview
-        {
-            detail::set_page(&self.detail, detail::PanelPage::Files);
+            open,
+            has_files,
+            has_artifact,
+            preview.is_some(),
+            show_webview,
+        ) {
+            detail::set_page(&self.detail, page);
         }
         let files_page = matches!(
             detail::page(&self.detail),
@@ -5166,6 +5208,174 @@ mod tests {
         // Past a week the row shows a date instead of a count.
         assert_eq!(sidebar_time(local_noon(-8), now), "Oct 20");
         assert_eq!(sidebar_time(local_noon(-365), now), "25/10/28");
+    }
+
+    /// Issue #54 V1: a collapse is a visibility change, not a content change.
+    /// The reopen has to land on the file the user collapsed on, and the
+    /// panel has to stay shut until the user asks for it back.
+    #[test]
+    fn a_collapse_keeps_the_read_preview_and_the_reopen_restores_it() {
+        let mut app = App::new();
+        let task = app.begin_task("read notes").unwrap();
+        store_tool_read(
+            &mut app,
+            task,
+            std::path::Path::new("notes.md"),
+            "notes.md".into(),
+            &sample("hello", false),
+        );
+
+        collapse_detail(&mut app);
+        assert!(!app.detail_visible, "the panel is closed");
+        assert!(app.artifact_dismissed, "and stays closed for this task");
+        assert_eq!(
+            app.tool_preview.as_ref().map(|preview| preview.name.as_str()),
+            Some("notes.md"),
+            "the collapse must not drop the content the user was reading"
+        );
+        assert_eq!(app.tool_preview_task, Some(task));
+        assert!(
+            !detail_should_open(
+                app.detail_visible,
+                false,
+                app.preview_mode,
+                true,
+                false,
+                true,
+                false
+            ),
+            "retained content must not resurface the panel on its own"
+        );
+
+        reopen_detail(&mut app);
+        assert!(app.detail_visible, "the reopen claims the panel back");
+        assert!(!app.artifact_dismissed);
+        assert_eq!(
+            app.tool_preview.as_ref().map(|preview| preview.name.as_str()),
+            Some("notes.md"),
+            "and shows the file the user collapsed on"
+        );
+    }
+
+    /// A task whose only content is a reading has no written artifact, so the
+    /// old reopen — which asked for `task.artifact` — never brought the panel
+    /// back at all.
+    #[test]
+    fn a_task_with_only_a_reading_reopens_the_panel() {
+        let dir = std::env::temp_dir().join(format!("eb-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("notes.md"), "hello").unwrap();
+
+        let mut app = App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "w".into(),
+            name: "w".into(),
+            root: dir.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
+        let task = app.begin_task("read notes").unwrap();
+        app.tasks[task].workspace_id = Some("w".into());
+        app.open_reading(
+            task,
+            &dir.join("notes.md"),
+            eb_api::reading::ReadIntent::Explicit,
+            &eb_api::reading::FsBackend,
+        );
+        assert!(app.tasks[task].artifact.is_none(), "nothing was written");
+        assert!(app.reading(task).is_some(), "but there is a reading");
+
+        collapse_detail(&mut app);
+        reopen_detail(&mut app);
+        assert!(
+            app.detail_visible,
+            "a reading is content: the reopen must claim the panel"
+        );
+        assert_eq!(
+            app.reading(task).unwrap().path,
+            dir.join("notes.md"),
+            "and the snapshot is still the one the user collapsed on"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stay-closed half of V1: files arriving while the panel is collapsed
+    /// must not pop it, and the reopen is what brings it back.
+    #[test]
+    fn a_collapsed_panel_is_not_popped_by_a_new_file() {
+        let mut app = App::new();
+        let task = app.begin_task("write").unwrap();
+        collapse_detail(&mut app);
+        app.apply_agent_event(
+            task,
+            eb_api::AgentEvent::Artifact {
+                artifact: crate::model::Artifact {
+                    name: "out.py".into(),
+                    code: "x".into(),
+                },
+            },
+        );
+        assert!(!app.detail_visible, "stay closed until the user reopens");
+        assert!(app.tasks[task].artifact.is_some(), "the file is recorded");
+
+        reopen_detail(&mut app);
+        assert!(app.detail_visible);
+    }
+
+    /// Page routing: a collapsed panel is never re-routed, so the reopen
+    /// restores the page it was collapsed on; an open panel keeps the
+    /// documented auto-selection.
+    #[test]
+    fn a_collapsed_panel_keeps_its_page_for_the_reopen() {
+        use crate::detail::PanelPage;
+        assert_eq!(
+            auto_page(PanelPage::Files, false, false, false, false, false),
+            None,
+            "a closed panel keeps the page it was collapsed on"
+        );
+        assert_eq!(
+            auto_page(PanelPage::Artifacts, false, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            auto_page(PanelPage::Files, true, false, true, false, false),
+            Some(PanelPage::Artifacts),
+            "open: an empty registry drops the files page back"
+        );
+        assert_eq!(
+            auto_page(PanelPage::Delivery, true, false, true, false, false),
+            Some(PanelPage::Artifacts)
+        );
+        assert_eq!(
+            auto_page(PanelPage::Artifacts, true, true, false, false, false),
+            Some(PanelPage::Files),
+            "open: files alone select the files page"
+        );
+        assert_eq!(
+            auto_page(PanelPage::Artifacts, true, true, true, false, false),
+            None,
+            "an explicit toggle is not second-guessed"
+        );
+        assert_eq!(
+            auto_page(PanelPage::Artifacts, true, true, false, true, false),
+            None
+        );
+        assert_eq!(
+            auto_page(PanelPage::Artifacts, true, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            auto_page(PanelPage::Files, true, true, true, false, false),
+            None
+        );
+        assert_eq!(
+            auto_page(PanelPage::Review, true, false, true, false, false),
+            None
+        );
     }
 
     #[test]
