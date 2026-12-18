@@ -772,6 +772,18 @@
    "version": "1.0.20"
   },
   {
+   "bom-ref": "pkg:cargo/eb-handoff@0.7.42",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "name": "eb-handoff",
+   "purl": "pkg:cargo/eb-handoff@0.7.42",
+   "type": "library",
+   "version": "0.7.42"
+  },
+  {
    "bom-ref": "pkg:cargo/eb-kernel@0.7.42",
    "licenses": [
     {
@@ -3218,6 +3230,18 @@
    "purl": "pkg:cargo/unicode-ident@1.0.27",
    "type": "library",
    "version": "1.0.27"
+  },
+  {
+   "bom-ref": "pkg:cargo/unicode-normalization@0.1.26",
+   "licenses": [
+    {
+     "expression": "(MIT OR Apache-2.0) AND Unicode-3.0"
+    }
+   ],
+   "name": "unicode-normalization",
+   "purl": "pkg:cargo/unicode-normalization@0.1.26",
+   "type": "library",
+   "version": "0.1.26"
   },
   {
    "bom-ref": "pkg:cargo/unicode-segmentation@1.13.3",

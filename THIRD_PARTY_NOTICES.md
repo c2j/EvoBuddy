@@ -71,6 +71,7 @@ packages also include the components below. Full license texts are in
 | `dtoa-short` | 0.3.5 | MPL-2.0 |
 | `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | `dyn-clone` | 1.0.20 | MIT OR Apache-2.0 |
+| `eb-handoff` | 0.7.42 | MIT |
 | `eb-kernel` | 0.7.42 | MIT |
 | `eb-kernel-cli` | 0.7.42 | MIT |
 | `eb-plugin-ext-loader` | 0.7.42 | MIT |
@@ -275,6 +276,7 @@ packages also include the components below. Full license texts are in
 | `tracing-core` | 0.1.36 | MIT |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 |
 | `unicode-xid` | 0.2.6 | MIT OR Apache-2.0 |
 | `url` | 2.5.8 | MIT OR Apache-2.0 |
