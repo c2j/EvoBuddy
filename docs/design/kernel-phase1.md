@@ -936,3 +936,53 @@ Observer 通道**（宿主 owner + 第二个 Observer 会话 + 进程内 IPC）�
 MCP server，tools 映射到与 CLI 相同的 `operator::execute`，身份与审计沿用内核会话；届时
 §13.15 的对称性要求对 MCP 入口同样成立——每条 tool 调用恰好一条 `EntryAudited`，被拒调用
 同样 `allowed=false` 可查。在此之前，仓库里**不**存在任何 MCP server。
+
+### 13.16.1 触发条件满足后的重评估与落地（2026-12-18，issue #55 P2）
+
+§13.16 的触发条件已满足：宿主 `KernelBridge` 在**本进程内**持有内核 owner，并且已经能开第二个
+Observer 会话（`Kernel::observer_session()`，review 裁决走的就是这条路）。据此重评估，结论与
+落地如下——**仍然不实现 stdio MCP server**（§13.16 理由 2 的跨进程约束未变：GTK 宿主进程没有
+stdio 可供服务，另起进程要么抢 owner、要么够不到活宿主的未决审批），改为在**宿主进程内**提供
+MCP 入口，传输沿用宿主既有的 HTTP 约定（loopback + 能力 token）。**不做任何跨进程 attach/
+接管**，§13.16 的原决策在这一点上保持不变。
+
+- **入口**：`crates/eb/src/mcp_entry.rs`。只接受一个已打开的 `Kernel` 句柄：不自开数据目录、
+  不调用 `Kernel::shutdown`（observer 退出不取消任何东西）。默认关闭，操作者显式给端口与
+  token 才启动（`EVOBUDDY_MCP_ENTRY=1` + `EVOBUDDY_MCP_ENTRY_PORT` +
+  `EVOBUDDY_MCP_ENTRY_TOKEN`）；宿主不生成、不打印、不落盘凭据。绑定 `127.0.0.1`，路径
+  `/t/<token>/mcp`，POST-only，单条 JSON-RPC 消息、无批量、纯 JSON 响应（无 SSE、无服务端
+  主动消息）。传输层检查沿用 `plugin_web_server` / `preview_web_server` 的既有做法：Host
+  白名单、Origin、`Sec-Fetch-Site: cross-site`、常量时间 token 比对，以及头/体/连接数上限。
+- **工具目录（仅 Observer 可达）**：`kernel_mailbox`（只读）、`kernel_audit`（只读）、
+  `kernel_status`（只读）、`kernel_approve`（经内核审批中介，与 CLI operator 同一条路径、
+  同一套检查，无绕过）、`kernel_wake`（只写唤醒标记，不代为投递/ack）。需要控制会话的操作
+  （create / adopt / cancel / dispatch / retry / schedule）**不在目录内**；以这类名字调用会被
+  拒绝并落审计。读工具不需要额外授权。
+- **身份绑定**：每个 MCP 会话在 `initialize` 时由内核开**恰好一个** Observer 会话。客户端
+  持有的 `Mcp-Session-Id` 是服务端不透明句柄（32 位十六进制、线性常量时间比对、会话数上限 8、
+  空闲 30 分钟回收）；审计行里的 `session` / `kind` 由内核会话推导，客户端的 `clientInfo` 被
+  忽略且不进审计行——入口无法自封身份（§13.7）。
+- **审计规则（§13.15 的对称性对 MCP 入口成立）**：每条 `tools/call` **恰好一条** `EntryAudited`。
+  委托给内核变更入口的工具（`kernel_approve` → `respond_approval`、`kernel_wake` →
+  `wake_coordinator`）由该入口按结果写；其余（只读查询、入口层参数拒绝、未知工具、未认证
+  调用、把 `tools/call` 当 notification 发送）由新增的 `Kernel::audit_entry` 写
+  `op="mcp_tool_call"`。审计行落盘失败则整个调用失败（fail closed，不返回数据）。
+- **传输层拒绝不写审计行**：Host 不匹配、token 错、跨站、content-type 不对、解析失败、批量、
+  超长 body、非 POST 都在工具分发之前返回——探测 token 不得增长持久日志。唯一例外是
+  **未认证的 `tools/call`**：它按入口自己的匿名 Observer 会话记一条 `allowed=false`。
+- **触碰冻结边界披露（AGENTS §20）**：`crates/eb-kernel` 只新增一个公开方法
+  `Kernel::audit_entry(session, op, target, allowed, reason)`——身份取自 `session`，不新增枚举
+  变体，不改任何既有入口的语义；`crates/eb` 只新增 `KernelBridge::kernel()`（只读句柄，宿主
+  control 会话仍只由 `kernel_bridge` 自己关闭）。
+- **已知边界（未做，非缺口）**：无 SSE / 服务端主动消息，无 resources / prompts；`kernel_wake`
+  不重投递邮件（外部客户端不是收件人，且一次调用必须只留一条审计行）；读工具沿用内核既有的
+  物化（`all_messages()` / `events_since()`，与 CLI operator 相同），行数封顶并带 `truncated`
+  标志；§13.14 / §13.15 记下的 CLI `approve` 未审计边界**仍然存在**，本轮未改。
+
+回归探针：`crates/eb/src/mcp_entry.rs` 的 6 项（目录边界、每调用恰好一条审计行、身份来自内核、
+只有已认证 POST 能到达工具、会话数有界、MCP 客户端回答活宿主未决审批且该轮正常收敛），以及
+`crates/eb-kernel/tests/phase2.rs` 的
+`an_entry_layer_audit_line_takes_its_identity_from_the_session_and_survives_a_restart`
+（身份取自会话 + 跨重启持久）。变异验证（AGENTS §10）：去掉只读路径的审计行、让委托调用由
+入口再写一行、让 `audit_entry` 不从会话推导角色、把 token 比对跨度截短到前 8 字节——四项变异
+分别被探针抓住，随后已恢复原实现。
