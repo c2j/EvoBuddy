@@ -20,6 +20,7 @@ members = [
     "crates/plugins/eb-plugin-demo-agent",
     "crates/plugins/eb-plugin-acp-agent",
     "crates/plugins/eb-plugin-ext-loader",
+    "crates/eb-handoff",
 ]
 # The vendored plugin runtime is a path dependency, not a member: building its
 # own test target would drag in its dev-dependencies (tokio's multi-thread
