@@ -351,10 +351,16 @@ impl KernelBridge {
         for note in &capabilities.notes {
             eprintln!("kernel: capability limit — {note}");
         }
-        let reviews = shared.kernel().pending_reviews().len();
-        if reviews > 0 {
+        let pending: Vec<DispatchId> = shared
+            .kernel()
+            .pending_reviews()
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        if !pending.is_empty() {
             eprintln!(
-                "kernel: {reviews} dispatch(es) from an earlier run need review; nothing was re-dispatched"
+                "kernel: {} dispatch(es) from an earlier run need review; nothing was re-dispatched",
+                pending.len()
             );
         }
 
@@ -363,6 +369,18 @@ impl KernelBridge {
             .name("eb-kernel-pump".into())
             .spawn(move || run_pump(&pump))
             .map_err(|error| format!("could not start the kernel event pump: {error}"))?;
+
+        // The reconcile that raised these reviews wrote its events before the
+        // pump took its first cursor, so the pump can never see them: ask the
+        // window here, or the dispatch stays under review with nobody to
+        // answer it and its run stays frozen.
+        for dispatch in &pending {
+            ask_review(
+                &shared,
+                dispatch,
+                "an earlier owner left this dispatch unproven",
+            );
+        }
 
         Ok(KernelBridge { shared })
     }
@@ -1381,11 +1399,15 @@ fn ask_review(shared: &Arc<Shared>, dispatch: &DispatchId, reason: &str) {
             },
         };
         let kernel = shared.kernel();
-        shared.with_session(|session| {
-            if let Err(error) = kernel.resolve_review(session, &dispatch, verdict) {
-                eprintln!("kernel-bridge: review of {dispatch} refused: {error}");
-            }
-        });
+        // The verdict lands on an observer session, not on the host's control
+        // one: a review raised by the reconcile belongs to a run whose owner
+        // died with the previous process, and only an observer may address a
+        // run it does not own (P0.1). Closing it cancels nothing.
+        let session = kernel.observer_session();
+        if let Err(error) = kernel.resolve_review(&session, &dispatch, verdict) {
+            eprintln!("kernel-bridge: review of {dispatch} refused: {error}");
+        }
+        session.close();
     });
 }
 

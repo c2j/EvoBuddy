@@ -755,3 +755,113 @@ dispatch 取消与 Run 取消后的迟到答案、过期、提问键重放、glo
 三类额度、队列顺序与公平提升、依赖等待、依赖失败与新 DispatchId 重试、
 共享目录先停后放、未确认取消继续占用目录与额度、协调者测试替身（派发+回答+汇总）、
 跨入口审计。
+
+### 13.10 宿主接入：CLI operator 入口（本轮）
+
+`crates/eb-kernel-cli/src/operator.rs` 补齐 §13.1 留下的入口层：`mailbox`（信箱查询）、
+`approve`（审批应答）、`wake`（重投递未处理邮件 + 唤醒标记）、`audit`（跨入口审计查询）。
+入口语义与既有 run/task/dispatch/cancel/shutdown 一致——身份绑定、幂等、错误码全部由
+内核决定，入口层只排序调用并打印返回，**不能**自封身份或绕过审计。
+
+- 全部跑在 **Observer** 会话上，并且**绝不调用 `Kernel::shutdown()`**：它会取消目录里
+  每个未终态 Run，那不是 Observer 的权利。退出只 `session.close()` + `drop(kernel)`，
+  因此一次 operator 调用不会取消它不拥有的任何 Run。
+- 两种形态：
+  - 独立调用 `--data-dir DIR mailbox|approve|wake|audit …`。目录必须没有活 owner
+    （单 owner、无跨进程 attach）；有活 owner 时按目录锁冲突退出 2。
+  - 活运行控制台 `--operator-stdin`：同一进程内开第二个 Observer 会话读 stdin 指令。
+    这是 CLI 唯一能真正回答审批的形态——未决审批不跨 owner 重启存活（reconcile 失效
+    全部未决审批），而一个目录只有一个 owner。
+- 过滤：`--run` / `--dispatch` / `--kind` / `--state`（`open` = 仍未处理集合，其余为
+  精确状态）。`wake` 先重投递未处理邮件再写唤醒标记，**绝不派发**；唤醒键默认
+  `cli-wake:<run>:<reason>`，重复调用重放同一标记而不是写第二条。
+- 退出码沿用既有表：0 接受 / 1 被内核拒绝 / 2 用法、配置或目录锁错误。
+  查询类入口（`mailbox` / `audit`）是读操作，不落审计（§13.7 只审计变更类入口）。
+- 内核侧唯一新增的公开 API：`Kernel::all_messages()`——只读、按持久顺序返回目录内全部
+  `MessageRecord`，过滤留在入口层。理由：跨 Run 的信箱查询是入口层需求，而内核不应
+  知道入口的过滤形状；不新增任何变更类 API，语义保持冻结。
+
+### 13.11 宿主 UI：NeedsReview 对话框与权限弹层的实跑
+
+宿主 UI 上「只有窗口能回答」的两个入口现在都能无人值守实跑，并且实跑暴露出两处必须
+修的接入缺口：
+
+- **权限弹层**（既有）：`EB_FAKE_AGENT=1 EB_FAKE_PERMISSION_ASK=1
+  EB_PERMISSION_CLICK=allow` 驱动真实 `gtk::Popover`。
+- **审核对话框**（本轮）：`EB_REVIEW_AUTO=false` + `EB_REVIEW_CLICK=confirmed-exited|
+  still-running|abandon` 点击**对话框自己的按钮**。
+- `EB_REVIEW_AUTO` 语义收紧，与它原有注释「必须显式命名裁决」对齐：只有显式命名裁决
+  才短路；`false` / `off` / 拼错的值**不回答**，交给对话框。原先任何值都短路成
+  `Abandon`，等于把未命名裁决当成「放弃」，与 §13.8「未知状态不自动结算」相悖。
+- **宿主启动时必须自己问**：reconcile 写下的 `ReviewRequired` 早于 pump 的首个游标，
+  pump 永远读不到；`KernelBridge::open_in` 现在对 `pending_reviews()` 逐个 `ask_review`。
+  否则该 Dispatch 永远停在 `NeedsReview`、其 Run 永远冻结，而没有任何窗口能回答它。
+- **裁决落在 Observer 会话上**：reconcile 提起的审核属于「上一个 owner 的控制会话」的
+  Run，本进程的控制会话不是它的 owner，`require_run_owner` 会拒绝并审计
+  `run_owner allowed=false`。宿主改用 `kernel.observer_session()` 记录裁决（Observer 可
+  按显式 id 操作既有 Run，关闭时不取消任何东西）。
+- 实跑证据（macOS + GTK 3.24.52，宿主二进制）：
+  - 权限：`permission: popover "Fake agent wants to write notes.txt" (2 options)` →
+    `permission: decision Selected("allow-once")` → `ApprovalResolved(Allow)` →
+    `EntryAudited{op: respond_approval, kind: control, allowed: true}`；
+  - 审核：`kill -9` 宿主（Dispatch 停在 `Running`）→ 重启 → `kernel: 1 dispatch(es) from
+    an earlier run need review` → `review: dialog … visible=true mapped=true` →
+    `review: harness clicking the dialog` → `answered by the dialog: ConfirmedExited` →
+    `EntryAudited{op: resolve_review, kind: observer, allowed: true}` → `ReviewResolved`，
+    Task `NeedsReview → Ready`。
+- 边界（明确不做）：宿主**不**自动 `resume_control` 领养被冻结的 Run。裁决与领养是两件
+  事；领养会让本进程退出时取消该 Run（P0.1）。
+
+### 13.12 MCP 入口：本轮不做
+
+宿主目前只有 **MCP 客户端**能力：connector 文件 → ACP `session/new` 的 `mcpServers`
+（`eb-plugin-acp-agent::read_mcp_servers`），以及 `catalog.rs` 的 initialize 握手校验。
+仓库里**没有任何 MCP server** 暴露内核入口。
+
+不做的理由：
+
+1. 单 owner、无跨进程 attach：MCP server 进程要么自己当 owner（宿主窗口就不能再拥有
+   目录），要么只能作为**活宿主进程内**的 Observer——后者需要一条进程内 IPC，而内核不
+   提供跨进程 attach。
+2. MCP 客户端身份与内核会话身份需要绑定与审计对齐（`SenderRole` 由会话种类推导，入口
+   不能自封身份），需要额外的会话映射层与拒绝策略，属于独立的一轮。
+3. 本轮 CLI 已覆盖 operator 语义（信箱 / 审批 / 唤醒 / 审计），MCP 只会是同一组调用的
+   第二个传输层。
+
+后续计划：先在宿主进程内提供 Observer 入口的进程内通道（宿主 owner + 第二个 Observer
+会话），再在其上包一层 stdio MCP server（tools = mailbox / approve / wake / audit），每条
+tool 调用映射到与 CLI 相同的 `operator::execute`，身份与审计沿用内核会话。
+
+### 13.13 Scheduled 迁移边界
+
+- 宿主 Scheduled（`crates/eb/src/schedule.rs` / `schedule_ui.rs` /
+  `evobuddy schedule --run-due`）只负责**何时到期**：生成与过期每日计划、把已批准的条目
+  排队、创建侧栏任务。它**不创建任何内核状态、绝不派发 worker**；headless tick 明确忽略
+  `Tick::RunPrompt`，所以 OS 定时器无法启动一次执行。
+- 唯一启动路径：窗口内 `pump_dispatches` → `launch_turn` → `KernelBridge::submit` →
+  内核 `create_run → add_task → dispatch_batch`。因此「何时」归宿主，「能否现在启动、
+  以什么顺序、是否已经启动过」归内核（准入、队列公平、幂等键）。
+- 不重复处理同一任务：计划条目按 `plan_item_id` 去重，只生成一个侧栏任务；
+  `launch_turn` 先 `schedule::mark_started` 再提交；内核侧每次尝试一个 DispatchId 加幂等
+  键，重复提交不会产生第二次派发。内核 `schedule_run`（队列重排）目前只由内核测试驱动，
+  宿主仍走 `dispatch_batch`——两条路径不叠加。
+
+### 13.14 跨入口审计核对与已知缺口
+
+- 同一动作（`respond_approval`）经两个入口各执行一次：
+  - 宿主 UI 权限弹层 → `EntryAudited{op: respond_approval, kind: control, allowed: true}`
+    （实跑日志，经 CLI `audit` 入口回读）；
+  - CLI 控制台 → `EntryAudited{op: respond_approval, kind: observer, allowed: true}`
+    （`crates/eb-kernel-cli/tests/operator.rs`）。
+  两条记录字段形状一致，只有 `session` 与 `kind` 不同；两者都由会话种类推导，入口层无法
+  伪造。
+- 同一日志内两种入口并存：`create_run` / `add_task` / `dispatch_batch`（control）与
+  `resolve_review`（observer）出现在同一条耐久日志里。
+- 单 owner 约束使「同一日志里两个入口回答同一个审批」不可能：未决审批不跨 owner 重启
+  存活，而一个目录只有一个 owner。因此核对以「同一 op、两条日志」加「同一日志、两种
+  kind」两种方式给出。
+- **已知缺口（报告，不在本轮修，内核语义冻结）**：§13.7 声称被拒与被允许在日志里对称
+  可见，但 `respond_approval` / `revoke_approval` / `resolve_review` / `resume_control` /
+  `create_run` / `add_task` 走 `audit_ok`（只记成功），被拒调用（例如 `NotPending`、
+  陈旧 `grant_version`）**不落** `EntryAudited`；`require_run_owner` 的 `NotFound` 分支
+  同样不审计。入口层只能从返回错误看到拒绝，日志并不对称。

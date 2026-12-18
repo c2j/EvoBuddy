@@ -1232,17 +1232,32 @@ impl Runner {
     ///
     /// An unknown execution state is not a permission question, so
     /// `EB_PERMISSION_AUTO` does not answer it. Only the probe-only
-    /// `EB_REVIEW_AUTO` may, and it must name the verdict explicitly.
+    /// `EB_REVIEW_AUTO` may, and only when it names a verdict; any other value
+    /// (`false`, `off`, a typo) answers nothing and leaves the dialog to a
+    /// person. `EB_REVIEW_CLICK` drives that same dialog unattended by
+    /// clicking one of its buttons, which is what proves the dialog path
+    /// rather than the short-circuit above it.
     fn ask_review(&self, dispatch: &str, reason: &str, reply: SyncSender<ReviewChoice>) {
         if let Ok(mode) = std::env::var("EB_REVIEW_AUTO") {
             let choice = match mode.as_str() {
-                "confirmed-exited" => ReviewChoice::ConfirmedExited,
-                "still-running" => ReviewChoice::StillRunning,
-                _ => ReviewChoice::Abandon,
+                "confirmed-exited" => Some(ReviewChoice::ConfirmedExited),
+                "still-running" => Some(ReviewChoice::StillRunning),
+                "abandon" => Some(ReviewChoice::Abandon),
+                _ => None,
             };
-            eprintln!("kernel-bridge: review of {dispatch} answered by EB_REVIEW_AUTO ({mode})");
-            let _ = reply.send(choice);
-            return;
+            match choice {
+                Some(choice) => {
+                    eprintln!(
+                        "kernel-bridge: review of {dispatch} answered by EB_REVIEW_AUTO ({mode})"
+                    );
+                    let _ = reply.send(choice);
+                    return;
+                }
+                None => eprintln!(
+                    "kernel-bridge: EB_REVIEW_AUTO={mode:?} names no verdict; the review of \
+                     {dispatch} goes to the dialog"
+                ),
+            }
         }
         let dialog = gtk::MessageDialog::new(
             Some(&self.window),
@@ -1256,19 +1271,55 @@ impl Runner {
             "The kernel could not prove whether dispatch {dispatch} is still running. \
              Nothing was re-dispatched or settled automatically."
         )));
-        dialog.add_button("It has stopped", gtk::ResponseType::Accept);
-        dialog.add_button("It is still running", gtk::ResponseType::Yes);
-        dialog.add_button("Abandon it", gtk::ResponseType::Cancel);
+        let add = |label: &str, response: gtk::ResponseType| {
+            (dialog.add_button(label, response), response)
+        };
+        let stopped = add("It has stopped", gtk::ResponseType::Accept);
+        let running = add("It is still running", gtk::ResponseType::Yes);
+        let abandon = add("Abandon it", gtk::ResponseType::Cancel);
         dialog.set_keep_above(true);
         dialog.set_position(gtk::WindowPosition::CenterOnParent);
         dialog.show_all();
         dialog.present();
+        if std::env::var_os("EB_DEBUG").is_some() {
+            eprintln!(
+                "review: dialog for {dispatch} visible={} mapped={}",
+                dialog.is_visible(),
+                dialog.is_mapped()
+            );
+        }
+        if let Some(mode) = std::env::var("EB_REVIEW_CLICK").ok() {
+            let picked = match mode.as_str() {
+                "confirmed-exited" => Some(stopped),
+                "still-running" => Some(running),
+                "abandon" => Some(abandon),
+                other => {
+                    eprintln!(
+                        "review: EB_REVIEW_CLICK={other:?} names no button; the dialog of \
+                         {dispatch} stays open"
+                    );
+                    None
+                }
+            };
+            if let Some((button, response)) = picked {
+                let dialog = dialog.clone();
+                let dispatch = dispatch.to_string();
+                gtk::glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                    eprintln!("review: harness clicking the dialog of {dispatch}");
+                    match button.downcast::<gtk::Button>() {
+                        Ok(button) => button.clicked(),
+                        Err(_) => dialog.response(response),
+                    }
+                });
+            }
+        }
         let choice = match dialog.run() {
             gtk::ResponseType::Accept => ReviewChoice::ConfirmedExited,
             gtk::ResponseType::Yes => ReviewChoice::StillRunning,
             _ => ReviewChoice::Abandon,
         };
         dialog.close();
+        eprintln!("kernel-bridge: review of {dispatch} answered by the dialog: {choice:?}");
         let _ = reply.send(choice);
     }
 

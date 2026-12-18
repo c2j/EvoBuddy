@@ -6,24 +6,35 @@
 //! cancels, and shuts the kernel down. Every kernel rule stays in
 //! `eb-kernel` — this crate only sequences the calls.
 //!
+//! An invocation whose first argument names an operator command (`mailbox`,
+//! `approve`, `wake`, `audit`) is the other kind of client: an **observer**
+//! that addresses an existing run, owns nothing and cancels nothing
+//! ([`operator`]). The same commands are available on stdin while a run is in
+//! flight (`--operator-stdin`), which is the only way to answer an approval
+//! from a separate entry: a pending approval does not survive an owner
+//! restart, and one data directory has one owner.
+//!
 //! Output is JSON lines: one durable event per line, plus `{"cli":"note"}` and
 //! a final `{"cli":"summary"}`. Exit codes:
 //!
 //! | code | meaning                                        |
 //! |------|------------------------------------------------|
-//! | 0    | dispatch succeeded                             |
-//! | 1    | dispatch failed, or the dispatch was refused   |
+//! | 0    | dispatch succeeded / operator command accepted |
+//! | 1    | dispatch failed, refused, or operator refused  |
 //! | 2    | usage / configuration / data-dir lock error    |
 //! | 3    | the attempt needs a human verdict (review)     |
 //! | 4    | the attempt was cancelled                      |
 //! | 5    | the wait timed out                             |
+
+pub mod operator;
 
 use eb_kernel::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,13 +43,14 @@ eb-kernel-cli — headless entry to the EvoBuddy kernel (FEAT#55 phase 1)
 
 USAGE:
   eb-kernel-cli --data-dir DIR --workdir DIR --prompt TEXT [OPTIONS]
+  eb-kernel-cli <mailbox|approve|wake|audit> --data-dir DIR [OPTIONS]
 
-REQUIRED:
+REQUIRED (run):
   --data-dir DIR        kernel state directory (owner.lock, state.json, events.jsonl)
   --workdir DIR         working directory for a worker (repeatable, one per --prompt)
   --prompt TEXT         task prompt (repeatable; parallel tasks need independent workdirs)
 
-OPTIONS:
+OPTIONS (run):
   --goal TEXT           run goal (default: \"cli run\")
   --factory ID          backend factory to dispatch to (default: acp)
   --acp-program PATH    ACP agent executable (default: $EVOBUDDY_ACP_PROGRAM)
@@ -47,6 +59,8 @@ OPTIONS:
   --requires-approval   the worker asks for permission decisions mid-turn
   --read-only           read-only worker
   --approval POLICY     allow | deny | stdin (default: none — asks stay pending)
+  --operator-stdin      read operator commands from stdin while the run waits
+                        (observer session; excludes --approval stdin)
   --cancel-after-ms N   cancel the dispatch N ms after it starts
   --cancel-grace-ms N   kernel cancel grace (default: 5000)
   --timeout-ms N        stop waiting after N ms (default: 120000)
@@ -81,6 +95,9 @@ pub struct Options {
     pub requires_approval: bool,
     pub read_only: bool,
     pub approval: ApprovalPolicy,
+    /// Read operator commands from stdin while the run waits. They execute on
+    /// a second, observer session in this process.
+    pub operator_stdin: bool,
     pub cancel_after: Option<Duration>,
     pub cancel_grace: Duration,
     pub timeout: Duration,
@@ -103,6 +120,7 @@ impl Default for Options {
             requires_approval: false,
             read_only: false,
             approval: ApprovalPolicy::None,
+            operator_stdin: false,
             cancel_after: None,
             cancel_grace: Duration::from_millis(5000),
             timeout: Duration::from_millis(120_000),
@@ -194,6 +212,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     other => return Err(format!("--approval must be allow|deny|stdin, got {other:?}")),
                 };
             }
+            "--operator-stdin" => {
+                no_value(&flag, inline)?;
+                options.operator_stdin = true;
+            }
             "--cancel-after-ms" => {
                 let raw = take_value(args, &mut index, &flag, inline)?;
                 options.cancel_after = Some(parse_millis(&flag, &raw)?);
@@ -223,7 +245,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 /// scripted backend here instead of a real agent process.
 pub struct Io<'a> {
     pub out: &'a mut dyn Write,
-    pub input: &'a mut dyn BufRead,
+    /// `Send` because `--operator-stdin` reads it from a scoped thread while
+    /// the run loop keeps draining events.
+    pub input: &'a mut (dyn BufRead + Send),
     pub factories: Vec<Arc<dyn AgentFactory>>,
 }
 
@@ -344,13 +368,24 @@ fn drain_events(
     Ok(())
 }
 
-/// Run one headless session. `Ok(code)` is the process exit code; `Err` is a
-/// usage, configuration or data-dir lock failure (exit code 2).
+/// One invocation: an operator command, or a headless session. `Ok(code)` is
+/// the process exit code; `Err` is a usage, configuration or data-dir lock
+/// failure (exit code 2).
 pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
-    let options = parse(args)?;
     let Io { out, input, factories } = io;
+    if operator::leading_command(args).is_some() {
+        return operator::run_operator(args, out);
+    }
+    let args: Vec<String> = match args.first().map(String::as_str) {
+        Some("run") => args[1..].to_vec(),
+        Some(word) if !word.starts_with('-') => {
+            return Err(format!("unknown command {word:?}\n\n{}", operator::USAGE));
+        }
+        _ => args.to_vec(),
+    };
+    let options = parse(&args)?;
     if options.help {
-        let _ = write!(out, "{USAGE}");
+        let _ = write!(out, "{USAGE}\n{}", operator::USAGE);
         return Ok(0);
     }
     let data_dir = options
@@ -370,10 +405,50 @@ pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
             options.workdirs.len()
         ));
     }
+    if options.operator_stdin && options.approval == ApprovalPolicy::Stdin {
+        return Err("--operator-stdin and --approval stdin both read stdin".into());
+    }
+    if !options.operator_stdin {
+        return session(&options, &data_dir, out, input, factories, None);
+    }
+    // A scoped reader keeps the loop draining events and answering asks while
+    // the operator is thinking; blocking on stdin here would stall both.
+    let mut no_input = "".as_bytes();
+    std::thread::scope(|scope| {
+        let (lines, received) = std::sync::mpsc::channel::<String>();
+        scope.spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match input.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let command = line.trim().to_string();
+                        if !command.is_empty() && lines.send(command).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        session(&options, &data_dir, out, &mut no_input, factories, Some(&received))
+    })
+}
 
+/// The run itself: own the directory, plan every task, dispatch, stream the
+/// durable log, answer asks by policy, serve the operator console, settle and
+/// shut down.
+fn session(
+    options: &Options,
+    data_dir: &Path,
+    out: &mut dyn Write,
+    input: &mut (dyn BufRead + Send),
+    factories: Vec<Arc<dyn AgentFactory>>,
+    operator_lines: Option<&Receiver<String>>,
+) -> Result<i32, String> {
     let mut factories = factories;
     let injected: Vec<String> = factories.iter().map(|f| f.id().to_string()).collect();
-    match acp_config(&options)? {
+    match acp_config(options)? {
         Some(config) => factories.push(Arc::new(AcpFactory::new(config))),
         None => {
             if options.factory == "acp" && !injected.iter().any(|id| id == "acp") {
@@ -386,12 +461,13 @@ pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
     }
 
     let kernel = Kernel::open(
-        &data_dir,
+        data_dir,
         factories,
         KernelConfig { cancel_grace: options.cancel_grace, ..KernelConfig::default() },
     )
     .map_err(|error| format!("could not open {}: {error}", data_dir.display()))?;
     let ctl = kernel.control_session();
+    let operator = operator_lines.map(|_| kernel.observer_session());
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -450,6 +526,7 @@ pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
         }
     }
     if dispatches.is_empty() {
+        drop(operator);
         drop(ctl);
         kernel.shutdown();
         return Ok(1);
@@ -474,7 +551,22 @@ pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
     loop {
         drain_events(&kernel, &mut cursor, out, &mut events_file, options.quiet)?;
 
-        answer_approvals(&kernel, &ctl, &options, input, out, &mut seen);
+        answer_approvals(&kernel, &ctl, options, input, out, &mut seen);
+
+        if let (Some(lines), Some(operator)) = (operator_lines, operator.as_ref()) {
+            while let Ok(line) = lines.try_recv() {
+                match operator::parse_line(&line) {
+                    Ok(request) => {
+                        if operator::execute(&kernel, operator, &request, out) != 0 {
+                            note(out, format!("operator command {line:?} was refused"));
+                        }
+                    }
+                    Err(error) => {
+                        note(out, format!("operator command {line:?} is not usable: {error}"));
+                    }
+                }
+            }
+        }
 
         if let Some(after) = options.cancel_after {
             if started.elapsed() >= after {
@@ -559,6 +651,7 @@ pub fn run(args: &[String], io: Io<'_>) -> Result<i32, String> {
         }),
     );
 
+    drop(operator);
     drop(ctl);
     kernel.shutdown();
 
