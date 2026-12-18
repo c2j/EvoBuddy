@@ -397,6 +397,16 @@ fn expected_click(label: &str) -> &'static [&'static str] {
     }
 }
 
+/// The needles this step's observation is missing; empty when it holds.
+fn missing_click_observation(label: &str, observed: &str) -> Vec<&'static str> {
+    expected_click(label)
+        .iter()
+        .copied()
+        .filter(|needle| native_editor_needle_applies(observed, needle))
+        .filter(|needle| !observed.contains(needle))
+        .collect()
+}
+
 fn assert_click_observation(label: &str, observed: &str) {
     if !click_assert_requested() {
         return;
@@ -407,12 +417,7 @@ fn assert_click_observation(label: &str, observed: &str) {
         CLICK_FAILURES.fetch_add(1, Ordering::SeqCst);
         return;
     }
-    let missing: Vec<&str> = expected
-        .iter()
-        .copied()
-        .filter(|needle| native_editor_needle_applies(observed, needle))
-        .filter(|needle| !observed.contains(needle))
-        .collect();
+    let missing = missing_click_observation(label, observed);
     if missing.is_empty() {
         return;
     }
@@ -1210,6 +1215,18 @@ fn start_click_audit(views: &Rc<Views>, application: &gtk::Application) {
     });
 }
 
+/// Steps whose click target the shell may rebuild underneath them, so a missing
+/// observation is retried rather than counted. "regenerate answer" resubmits a
+/// turn whose attempt fails asynchronously; when that failure lands the shell
+/// rebuilds the transcript, destroying the button the next step clicked
+/// together with the popover it opened. A user would click again; only the last
+/// attempt decides.
+const RETRYABLE_CLICKS: &[&str] = &["rate answer"];
+
+/// Attempts spent on the step in flight, reset when the audit advances.
+static CLICK_RETRIES: AtomicUsize = AtomicUsize::new(0);
+const CLICK_RETRY_LIMIT: usize = 3;
+
 fn drive(
     views: Rc<Views>,
     steps: Rc<Vec<Step>>,
@@ -1247,6 +1264,22 @@ fn drive(
     gtk::glib::idle_add_local_once(move || {
         let observed = observe(&views);
         println!("click: {label:<34} {observed}");
+        let spent = CLICK_RETRIES.load(Ordering::SeqCst);
+        if spent < CLICK_RETRY_LIMIT
+            && click_assert_requested()
+            && RETRYABLE_CLICKS.contains(&label.as_str())
+            && !expected_click(&label).is_empty()
+            && !missing_click_observation(&label, &observed).is_empty()
+        {
+            CLICK_RETRIES.store(spent + 1, Ordering::SeqCst);
+            println!(
+                "click:   retrying {label} ({}/{CLICK_RETRY_LIMIT}): the UI was rebuilt under the click",
+                spent + 1
+            );
+            drive(views, steps, index, application);
+            return;
+        }
+        CLICK_RETRIES.store(0, Ordering::SeqCst);
         assert_click_observation(&label, &observed);
         index.set(position + 1);
         drive(views, steps, index, application);
@@ -3051,56 +3084,121 @@ fn assert_geometry(
     // Conversation-only blocks: the three-pane layout does not fit when the
     // window is clamped to a small screen, so only assert with room.
     if roomy {
-        let detail_open = probes
-            .iter()
-            .find(|(probe, _)| probe == "eb-detail")
+        let detail = probes.iter().find(|(probe, _)| probe == "eb-detail");
+        let detail_open = detail
             .map(|(_, widget)| widget.is_visible())
             .unwrap_or(false);
-        let chat_width = if detail_open {
-            spec::CHAT_CARD_WIDTH
-        } else {
-            spec::CHAT_CARD_WIDTH_CLOSED
+        let width_of = |name: &str| {
+            probes
+                .iter()
+                .find(|(probe, _)| probe == name)
+                .map(|(_, widget)| widget.allocation().width())
         };
-        let messages_width = if detail_open {
-            spec::MESSAGE_WIDTH
-        } else {
-            spec::MESSAGE_WIDTH_CLOSED
-        };
-        if let Some((_, widget)) = probes.iter().find(|(probe, _)| probe == "eb-messages") {
-            if widget.is_visible() {
-                check(
-                    widget.allocation().width() == messages_width,
-                    format!(
-                        "eb-messages is {} wide, want {messages_width} (detail open={detail_open})",
-                        widget.allocation().width()
-                    ),
+        if detail_open {
+            // With the panel open the widths are derived, not captured: the
+            // panel is capped at its share of the window and the conversation
+            // keeps its dialog floor, so what is asserted is the rule and not
+            // one window's numbers. The floor is allowed to degrade only once
+            // the panel has been squeezed to its own content minimum, where its
+            // header buttons stop being reachable (§10-31).
+            let panel_floor = detail
+                .map(|(_, widget)| widget.preferred_width().0)
+                .unwrap_or(0);
+            let cap = allocation.width() * crate::shell::OPEN_PANEL_SHARE_PERCENT / 100;
+            match (
+                width_of("eb-detail"),
+                width_of("eb-messages"),
+                width_of("eb-input-area"),
+                width_of("eb-chat-card"),
+            ) {
+                (Some(panel), Some(messages), Some(input), Some(card)) => {
+                    check(
+                        panel <= cap + 1,
+                        format!("the panel took {panel}px, over its {cap}px share of the window"),
+                        &mut failures,
+                    );
+                    check(
+                        messages >= crate::shell::OPEN_DIALOG_COLUMN || panel <= panel_floor + 1,
+                        format!(
+                            "the dialog column is {messages}px, under the {}px floor, while the \
+                             panel still has room ({panel}px over a {panel_floor}px minimum)",
+                            crate::shell::OPEN_DIALOG_COLUMN
+                        ),
+                        &mut failures,
+                    );
+                    check(
+                        messages <= input && card <= input && card >= messages,
+                        format!(
+                            "the dialog column ({messages}px) and its input card ({card}px) do \
+                             not fit the {input}px pane"
+                        ),
+                        &mut failures,
+                    );
+                    if let Some((_, widget)) = detail {
+                        check(
+                            widget.allocation().height() == allocation.height(),
+                            format!(
+                                "eb-detail is {} tall, want the window's {}",
+                                widget.allocation().height(),
+                                allocation.height()
+                            ),
+                            &mut failures,
+                        );
+                    }
+                    // Only the widths are derived while the panel is open; the
+                    // card's height is still the captured number.
+                    if let Some((_, widget)) =
+                        probes.iter().find(|(probe, _)| probe == "eb-chat-card")
+                    {
+                        check(
+                            widget.allocation().height() == spec::CHAT_CARD_HEIGHT,
+                            format!(
+                                "eb-chat-card is {} tall, want {}",
+                                widget.allocation().height(),
+                                spec::CHAT_CARD_HEIGHT
+                            ),
+                            &mut failures,
+                        );
+                    }
+                }
+                _ => check(
+                    false,
+                    "a conversation probe is missing".to_string(),
                     &mut failures,
-                );
-            }
-        }
-        for (name, want_width, want_height) in [
-            ("eb-chat-card", chat_width, spec::CHAT_CARD_HEIGHT),
-            // The panel spans the window's full height, and the window may be
-            // height-clamped on a short screen even when it is 1440 wide.
-            ("eb-detail", spec::DETAIL_WIDTH, allocation.height()),
-        ] {
-            let Some((_, widget)) = probes.iter().find(|(probe, _)| probe == name) else {
-                check(false, format!("probe {name} is missing"), &mut failures);
-                continue;
-            };
-            if !widget.is_visible() {
-                continue;
-            }
-            let actual = widget.allocation();
-            check(
-                actual.width() == want_width && actual.height() == want_height,
-                format!(
-                    "{name} is {}x{}, want {want_width}x{want_height}",
-                    actual.width(),
-                    actual.height()
                 ),
-                &mut failures,
-            );
+            }
+        } else {
+            // Panel closed: the captured column and card are still exact.
+            if let Some((_, widget)) = probes.iter().find(|(probe, _)| probe == "eb-messages") {
+                if widget.is_visible() {
+                    check(
+                        widget.allocation().width() == spec::MESSAGE_WIDTH_CLOSED,
+                        format!(
+                            "eb-messages is {} wide, want {} with the panel closed",
+                            widget.allocation().width(),
+                            spec::MESSAGE_WIDTH_CLOSED
+                        ),
+                        &mut failures,
+                    );
+                }
+            }
+            if let Some((_, widget)) = probes.iter().find(|(probe, _)| probe == "eb-chat-card") {
+                if widget.is_visible() {
+                    let actual = widget.allocation();
+                    check(
+                        actual.width() == spec::CHAT_CARD_WIDTH_CLOSED
+                            && actual.height() == spec::CHAT_CARD_HEIGHT,
+                        format!(
+                            "eb-chat-card is {}x{}, want {}x{}",
+                            actual.width(),
+                            actual.height(),
+                            spec::CHAT_CARD_WIDTH_CLOSED,
+                            spec::CHAT_CARD_HEIGHT
+                        ),
+                        &mut failures,
+                    );
+                }
+            }
         }
     }
 

@@ -430,6 +430,20 @@ pub fn set_permission_mode(mode: usize) {
     PERMISSION_MODE.store(mode.min(2), Ordering::SeqCst);
 }
 
+/// One lock for the whole process, for every test that writes the composer
+/// permission mode or asserts on what a gated tool call does under it. The
+/// mode is a single process-global, so a lock private to one test module only
+/// stops that module's own tests from colliding — two modules still write the
+/// same global in parallel. Test-only: nothing in the product takes it.
+#[cfg(test)]
+pub fn mode_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that panicked while holding it must not turn every later test
+    // into a lock-poisoning panic: the failure that matters is already
+    // reported by the test that made it.
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Remember the composer ◇ choice across restarts. `load` only updates the
 /// in-memory mode; the picker is what writes `router.json`.
 pub fn persist_permission_mode(mode: usize) {

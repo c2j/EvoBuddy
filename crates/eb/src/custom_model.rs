@@ -1616,10 +1616,10 @@ hi");
 
     /// The composer permission mode is process-global; the tests that touch it
     /// serialize on this lock so parallel tests cannot answer each other's
-    /// prompts.
+    /// prompts. It is the router's one process-wide lock, not a private one:
+    /// the tool tests in `tools::` write the same global.
     fn mode_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap()
+        crate::router::mode_test_lock()
     }
 
     fn python_available() -> bool {

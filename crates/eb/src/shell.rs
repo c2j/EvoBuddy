@@ -3138,10 +3138,15 @@ impl Views {
         // the closed card's own padding band (832 area vs 752 column). In a
         // drawer the card fills the slot instead: centring it would only ask
         // the drawer for more width than it has.
+        // The input band is the message column plus the measured 80px the
+        // closed capture shows (832 vs 752), and never wider than the pane it
+        // sits in — a wider request would push the pane's own minimum up and
+        // take the sash away from the user.
         let input_width = match drawer_width {
             Some(width) => width,
-            None if open => spec::CONVERSATION_WIDTH,
-            None => message_width + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED),
+            None => (message_width
+                + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED))
+            .min(column_width),
         };
         let input_margin = ((column_width - input_width) / 2).max(0);
         self.chat_composer.root.set_margin_start(input_margin);
@@ -3187,27 +3192,61 @@ fn chat_drawer_width(pane_width: i32) -> i32 {
 /// at (the selftest asserts it). But past twice the design width the fixed
 /// column wastes most of the screen, so the column grows to two thirds of
 /// the pane, capped at 1600 for readability.
-fn adaptive_message_width(pane_width: i32, panel_open: bool) -> i32 {
-    let design = if panel_open {
-        spec::MESSAGE_WIDTH
-    } else {
-        spec::MESSAGE_WIDTH_CLOSED
-    };
-    if !panel_open && pane_width > 2 * spec::MESSAGE_WIDTH_CLOSED {
+///
+/// With the panel open the column instead *fills* the pane it was given, minus
+/// the measured gutters, and never drops under the captured 500 unless the pane
+/// itself is narrower. That is what makes [`OPEN_DIALOG_COLUMN`] visible: a
+/// 640px pane shows 560px of messages rather than 500px stranded in the middle
+/// of it.
+pub fn adaptive_message_width(pane_width: i32, panel_open: bool) -> i32 {
+    if panel_open {
+        (pane_width - 2 * spec::MESSAGE_GUTTER)
+            .max(spec::MESSAGE_WIDTH.min(pane_width))
+            .min(spec::MESSAGE_WIDTH_CLOSED)
+    } else if pane_width > 2 * spec::MESSAGE_WIDTH_CLOSED {
         ((pane_width * 2) / 3).clamp(spec::MESSAGE_WIDTH_CLOSED, 1600)
     } else {
-        design.min(pane_width)
+        spec::MESSAGE_WIDTH_CLOSED.min(pane_width)
     }
+}
+
+/// The dialog column's guaranteed width while the artifact panel is open.
+///
+/// The pane is not what a reader sees: at the captured 1440 window the
+/// conversation pane was 579 wide but its message column only 500, so the panel
+/// beside it read wider than the conversation. The floor is on the *column* —
+/// 560px of messages plus the two measured gutters.
+pub const OPEN_DIALOG_COLUMN: i32 = 560;
+
+/// The panel's default share of the window while it is open, in percent. The
+/// captured 580px is 40% of 1440; past that width the panel stops growing and
+/// the conversation takes the slack, because the panel is a fixed reading pane.
+pub const OPEN_PANEL_SHARE_PERCENT: i32 = 40;
+
+/// The panel's default width while it is open: its captured share, capped at
+/// [`OPEN_PANEL_SHARE_PERCENT`] of the window, and never so wide that the
+/// conversation drops under [`OPEN_DIALOG_COLUMN`]. When the window cannot hold
+/// both, the panel keeps its own content minimum — its header buttons must stay
+/// reachable (§10-31) — and the dialog floor degrades instead.
+///
+/// This is a default, not a clamp: the message column's width request only
+/// pins the natural width inside its scroller (which advertises a 1px minimum
+/// of its own), so a user who drags the sash narrower keeps that width.
+pub fn open_panel_width(width: i32, sidebar: i32, panel_floor: i32) -> i32 {
+    let share_cap = width * OPEN_PANEL_SHARE_PERCENT / 100;
+    let dialog_pane = OPEN_DIALOG_COLUMN + 2 * spec::MESSAGE_GUTTER;
+    let room = (width - sidebar - dialog_pane).max(panel_floor);
+    spec::ARTIFACT_PANEL_WIDTH.min(share_cap).min(room)
 }
 
 /// The outer sash for one layout state. The pane margins below are derived from
 /// its return value, so the sash and the centring can never disagree.
 ///
-/// The panel keeps its captured 580px share; the conversation column takes what
-/// the window has left, but never so little that the 500px message bubbles
-/// collapse (a 1100px window used to leave the message list 1px wide).
-/// Below that the panel keeps its own content minimum so its header buttons
-/// stay reachable (§10-31).
+/// The panel keeps its captured 580px share, capped at its share of the window
+/// and by the conversation's dialog floor ([`open_panel_width`]); the
+/// conversation column takes what the window has left, but never so little that
+/// the message bubbles collapse (a 1100px window used to leave the message list
+/// 1px wide).
 fn outer_sash(width: i32, sidebar: i32, open: bool, maximised: bool, panel_floor: i32) -> i32 {
     if !open {
         width
@@ -3216,10 +3255,8 @@ fn outer_sash(width: i32, sidebar: i32, open: bool, maximised: bool, panel_floor
         // and the conversation column is squeezed to nothing.
         sidebar
     } else {
-        let conversation_floor = sidebar + spec::MESSAGE_WIDTH + 24;
-        let sash = (width - spec::ARTIFACT_PANEL_WIDTH).max(conversation_floor);
-        let panel_room = (width - panel_floor).max(sidebar + spec::CONVERSATION_MIN_WIDTH);
-        sash.min(panel_room)
+        (width - open_panel_width(width, sidebar, panel_floor))
+            .max(sidebar + spec::CONVERSATION_MIN_WIDTH)
     }
 }
 
@@ -4840,8 +4877,16 @@ mod tests {
         assert_eq!(adaptive_message_width(3160, false), 1600);
         // A pane too small for the design column shrinks with it.
         assert_eq!(adaptive_message_width(600, false), 600);
-        // The artifact-open branch keeps its measured 500.
-        assert_eq!(adaptive_message_width(1640, true), 500);
+        // The artifact-open branch fills the pane it was given, minus the two
+        // measured gutters, so the dialog is never stranded narrower than the
+        // panel beside it; the captured 500 is now a floor, and the closed
+        // design width is the cap.
+        assert_eq!(adaptive_message_width(640, true), 560);
+        assert_eq!(adaptive_message_width(1640, true), 752);
+        // The captured 579px pane still shows its measured 500.
+        assert_eq!(adaptive_message_width(579, true), 500);
+        // A pane narrower than that shrinks with it.
+        assert_eq!(adaptive_message_width(300, true), 300);
     }
 
     /// The drawer is a guest in a plugin's pane: it takes the width the compacted
@@ -5104,19 +5149,25 @@ mod tests {
         );
     }
 
-    /// The 1440 baseline is a captured number (ui-spec §4.4) and must not move;
-    /// the narrow-window floors are the invented rule recorded in §10-31.
-    /// `panel_floor` is the panel's live content minimum, 332 with the two-file
-    /// tab strip the `EB_ARTIFACT` seed produces.
+    /// The wide baseline is the captured share (ui-spec §4.4); below it the
+    /// invented rule recorded in §10-31 applies, with one change: the open
+    /// panel no longer takes its captured 580 at the 1440 window, because the
+    /// dialog column beside it was then narrower than the panel (issue: 右栏
+    /// 打开时对话区过瘦). `panel_floor` is the panel's live content minimum,
+    /// 332 with the two-file tab strip the `EB_ARTIFACT` seed produces.
     #[test]
     fn the_outer_sash_holds_the_captured_share_then_the_two_floors() {
         let sidebar = spec::SIDEBAR_WIDTH;
         let panel = 332;
         let sash = |width: i32| outer_sash(width, sidebar, true, false, panel);
         assert_eq!(sash(1920), 1340, "the panel keeps 580 while there is room");
-        assert_eq!(sash(1440), 860, "captured baseline: sash 860, panel 580");
-        assert_eq!(sash(1136), 804, "the conversation keeps its 500+24 floor");
-        assert_eq!(sash(1100), 768, "then the panel keeps its content minimum");
+        assert_eq!(
+            sash(1440),
+            920,
+            "the dialog column's 560+2x40 floor decides: panel 520"
+        );
+        assert_eq!(sash(1136), 804, "then the panel keeps its content minimum");
+        assert_eq!(sash(1100), 768, "and keeps it as the window narrows");
         assert_eq!(
             sash(1082),
             750,
@@ -5135,6 +5186,43 @@ mod tests {
             assert!(
                 (sidebar..=width).contains(&sash),
                 "width {width} put the sash at {sash}"
+            );
+        }
+    }
+
+    /// The panel's default while open is the smallest of three caps: its
+    /// captured share, 40% of the window, and whatever leaves the dialog column
+    /// its floor. When the window cannot hold both floors the panel keeps its
+    /// own — its header controls must stay reachable (§10-31).
+    #[test]
+    fn the_open_panel_default_holds_the_share_cap_and_the_dialog_floor() {
+        let sidebar = spec::SIDEBAR_WIDTH;
+        let floor = 332;
+        assert_eq!(
+            open_panel_width(1920, sidebar, floor),
+            spec::ARTIFACT_PANEL_WIDTH,
+            "room for everything: the captured share, unchanged"
+        );
+        assert_eq!(
+            open_panel_width(1440, sidebar, floor),
+            520,
+            "the dialog column's floor decides at the captured window"
+        );
+        assert_eq!(
+            open_panel_width(1136, sidebar, floor),
+            floor,
+            "too narrow for both: the panel keeps its content minimum"
+        );
+        for width in (640..=2400).step_by(20) {
+            let panel = open_panel_width(width, sidebar, floor);
+            let share_cap = width * OPEN_PANEL_SHARE_PERCENT / 100;
+            assert!(
+                panel <= share_cap,
+                "width {width} gave the panel {panel}px, past its {share_cap}px share"
+            );
+            assert!(
+                panel >= floor.min(share_cap),
+                "width {width} squeezed the panel to {panel}px"
             );
         }
     }
