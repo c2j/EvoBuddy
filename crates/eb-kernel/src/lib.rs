@@ -14,7 +14,10 @@ pub mod approvals;
 pub mod events;
 pub mod id;
 pub mod kernel;
+pub mod mailbox;
 pub mod owner;
+pub mod queue;
+pub mod questions;
 pub mod sessions;
 pub mod states;
 pub mod store;
@@ -26,6 +29,16 @@ pub use approvals::*;
 pub use events::*;
 pub use id::*;
 pub use kernel::{Kernel, KernelConfig, KernelError, SessionHandle};
+pub use mailbox::*;
+pub use queue::*;
+// `check_answer` exists in both `approvals` and `questions`; the approvals
+// one stays the crate-root name (phase 1 API), the question variant is
+// reached as `questions::check_answer`.
+pub use questions::{
+    cap_text as cap_question_text, expire as expire_questions,
+    invalidate as invalidate_questions, QuestionError, QuestionRecord, QuestionStatus,
+    QUESTION_TEXT_CAP,
+};
 pub use owner::{AcquireError, OwnerGuard, OwnerInfo};
 pub use sessions::{SessionKind, SessionState};
 pub use states::*;

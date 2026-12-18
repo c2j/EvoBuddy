@@ -24,6 +24,10 @@ pub enum TaskStatus {
     Blocked,
     Ready,
     InProgress,
+    /// The attempt's turn ended but the task needs a further conversation:
+    /// it is alive, holds its resources, and resumes on the next instruction
+    /// or answer (FEAT#55 phase 2 §2).
+    AwaitingInput,
     Settled,
     Failed,
     Cancelled,
@@ -39,6 +43,10 @@ pub enum DispatchStatus {
     Intent,
     Starting,
     Running,
+    /// Turn boundary: the worker finished a turn and waits for a follow-up
+    /// instruction or answer. Still an open attempt — it holds quota and
+    /// directory admission, and a result from it still settles.
+    AwaitingInput,
     Succeeded,
     Failed,
     CancelRequested,
@@ -110,6 +118,16 @@ const TASK_TABLE: &[(TaskStatus, TaskStatus)] = &[
     (TaskStatus::InProgress, TaskStatus::Failed),
     (TaskStatus::InProgress, TaskStatus::Cancelled),
     (TaskStatus::InProgress, TaskStatus::NeedsReview),
+    // Turn boundary: the task stays open while it waits for more input.
+    (TaskStatus::InProgress, TaskStatus::AwaitingInput),
+    (TaskStatus::AwaitingInput, TaskStatus::InProgress),
+    (TaskStatus::AwaitingInput, TaskStatus::Settled),
+    (TaskStatus::AwaitingInput, TaskStatus::Failed),
+    (TaskStatus::AwaitingInput, TaskStatus::Cancelled),
+    (TaskStatus::AwaitingInput, TaskStatus::NeedsReview),
+    // Explicit retry: an operator/coordinator decision re-opens a failed task
+    // under a NEW DispatchId (never a resurrection of the old attempt).
+    (TaskStatus::Failed, TaskStatus::Ready),
     (TaskStatus::NeedsReview, TaskStatus::Ready),  // ConfirmedExited → retry allowed
     (TaskStatus::NeedsReview, TaskStatus::Failed), // Abandon
     // ConfirmedExited while the run can no longer dispatch (Cancelling /
@@ -133,6 +151,13 @@ const DISPATCH_TABLE: &[(DispatchStatus, DispatchStatus)] = &[
     (DispatchStatus::Running, DispatchStatus::Failed),
     (DispatchStatus::Running, DispatchStatus::CancelRequested),
     (DispatchStatus::Running, DispatchStatus::NeedsReview),  // reconcile / late unknown
+    // Turn boundary: an ended turn is not an ended attempt.
+    (DispatchStatus::Running, DispatchStatus::AwaitingInput),
+    (DispatchStatus::AwaitingInput, DispatchStatus::Running),  // instruction/answer delivered
+    (DispatchStatus::AwaitingInput, DispatchStatus::Succeeded),
+    (DispatchStatus::AwaitingInput, DispatchStatus::Failed),
+    (DispatchStatus::AwaitingInput, DispatchStatus::CancelRequested),
+    (DispatchStatus::AwaitingInput, DispatchStatus::NeedsReview),
     (DispatchStatus::CancelRequested, DispatchStatus::Cancelled),
     (DispatchStatus::CancelRequested, DispatchStatus::CancelUnconfirmed),
     (DispatchStatus::CancelRequested, DispatchStatus::NeedsReview),
@@ -185,6 +210,10 @@ impl TaskStatus {
             TaskStatus::Settled | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NeedsReview
         )
     }
+    /// A task that follows the fate of its live dispatch attempt.
+    pub fn rides_dispatch(self) -> bool {
+        matches!(self, TaskStatus::InProgress | TaskStatus::AwaitingInput)
+    }
     pub fn transition(self, to: TaskStatus) -> Result<TaskStatus, TransitionError> {
         if self == to {
             return Ok(self);
@@ -207,6 +236,18 @@ impl DispatchStatus {
                 | DispatchStatus::NeedsReview
         )
     }
+    /// An attempt that may still be given work: an instruction or an answer is
+    /// only deliverable while this holds (issue §4: a late answer must never
+    /// resume an execution that can no longer run).
+    pub fn is_executable(self) -> bool {
+        matches!(
+            self,
+            DispatchStatus::Intent
+                | DispatchStatus::Starting
+                | DispatchStatus::Running
+                | DispatchStatus::AwaitingInput
+        )
+    }
     /// Statuses that still occupy concurrency quota and directory admission.
     pub fn holds_resources(self) -> bool {
         matches!(
@@ -214,6 +255,7 @@ impl DispatchStatus {
             DispatchStatus::Intent
                 | DispatchStatus::Starting
                 | DispatchStatus::Running
+                | DispatchStatus::AwaitingInput
                 | DispatchStatus::CancelRequested
                 | DispatchStatus::CancelUnconfirmed
                 | DispatchStatus::NeedsReview

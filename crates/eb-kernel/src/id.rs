@@ -85,6 +85,8 @@ id_type!(WorkerId, "wrk");
 id_type!(SessionId, "sess");
 id_type!(ApprovalId, "appr");
 id_type!(LegacyGrantId, "grant");
+id_type!(MessageId, "msg");
+id_type!(QuestionId, "qst");
 
 /// Caller-supplied dedup key for create/dispatch/approval requests. The kernel
 /// stores `key -> entity` so a retried request replays the original result

@@ -7,6 +7,7 @@
 
 use crate::approvals::ApprovalScope;
 use crate::id::*;
+use crate::mailbox::MessageKind;
 use crate::states::DispatchOutcome;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -81,6 +82,31 @@ pub enum WorkerEvent {
     /// `ask_approval` hit its TTL unanswered; the kernel marks the record
     /// Expired. Internal — factories should use `WorkerEventSink::ask_approval`.
     ApprovalTimeout,
+    /// The turn ended but the attempt stays open: it waits for a follow-up
+    /// instruction or answer (phase 2 §2 — "回合结束但任务需要继续对话").
+    TurnEnded,
+    /// The worker asks the coordinator a question and blocks until it is
+    /// answered, invalidated or `ttl` elapses.
+    AskQuestion {
+        question: String,
+        reply: mpsc::Sender<QuestionReply>,
+        ttl: Duration,
+    },
+    /// `ask_question` hit its TTL unanswered. Internal.
+    QuestionTimeout,
+    /// The worker sends a durable message to the run's coordinator.
+    Mailbox { kind: MessageKind, body: String },
+    /// The worker finished handling an instruction/answer the kernel delivered.
+    MessageHandled { message: MessageId },
+}
+
+/// What a question answer resolves to for the waiting worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionReply {
+    Answered { answer: String },
+    /// The question was invalidated (dispatch/run gone) or expired unanswered.
+    /// A late answer never reaches the worker through this path.
+    Cancelled,
 }
 
 /// What an approval answer resolves to for the waiting worker.
@@ -132,6 +158,36 @@ impl WorkerEventSink {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(WorkerEventClosed),
         }
     }
+
+    /// Ask the coordinator a question and block until it is answered,
+    /// invalidated or `ttl` elapses. An answer that arrives after the attempt
+    /// was cancelled resolves to `QuestionReply::Cancelled` — it never resumes
+    /// anything (phase 2 §4).
+    pub fn ask_question(
+        &self,
+        question: impl Into<String>,
+        ttl: Duration,
+    ) -> Result<QuestionReply, WorkerEventClosed> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.emit(WorkerEvent::AskQuestion {
+            question: question.into(),
+            reply: reply_tx,
+            ttl,
+        })?;
+        match reply_rx.recv_timeout(ttl) {
+            Ok(reply) => Ok(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.emit(WorkerEvent::QuestionTimeout);
+                Ok(QuestionReply::Cancelled)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(WorkerEventClosed),
+        }
+    }
+
+    /// Send a durable message to the run's coordinator.
+    pub fn send_mailbox(&self, kind: MessageKind, body: impl Into<String>) -> Result<(), WorkerEventClosed> {
+        self.emit(WorkerEvent::Mailbox { kind, body: body.into() })
+    }
 }
 
 impl std::fmt::Debug for WorkerEventSink {
@@ -164,6 +220,12 @@ pub trait WorkerHandle: Send {
     /// Cheap liveness probe; `None`/`Unknown` means "cannot say".
     fn poll_exit(&self) -> WorkerLiveness {
         WorkerLiveness::Unknown
+    }
+    /// Hand a follow-up instruction/answer to a live attempt. The default is
+    /// "unsupported": the kernel then records the message as undeliverable
+    /// instead of claiming a delivery it cannot make.
+    fn deliver_message(&self, _message: &MessageId, _body: &str) -> Result<(), String> {
+        Err("backend cannot receive follow-up messages".into())
     }
 }
 
@@ -226,6 +288,16 @@ pub enum FakeStep {
     WaitThen { ms: u64, on_done: Vec<WorkerEvent> },
     /// Emit an approval request resolved by `respond_approval`.
     Ask(ApprovalScope),
+    /// Ask the coordinator a question; blocks until answered/invalidated/ttl.
+    AskQuestion(String),
+}
+
+/// One instruction the kernel handed to a fake worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeDelivery {
+    pub dispatch: DispatchId,
+    pub message: MessageId,
+    pub body: String,
 }
 
 /// A factory whose workers run a script. Tests inject behavior purely through
@@ -233,6 +305,8 @@ pub enum FakeStep {
 pub struct FakeFactory {
     scripts: std::sync::Mutex<std::collections::VecDeque<Vec<FakeStep>>>,
     capabilities: AgentCapabilities,
+    deliveries: std::sync::Arc<std::sync::Mutex<Vec<FakeDelivery>>>,
+    auto_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeFactory {
@@ -240,6 +314,8 @@ impl FakeFactory {
         Self {
             scripts: std::sync::Mutex::new(std::collections::VecDeque::new()),
             capabilities,
+            deliveries: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            auto_ack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -247,11 +323,27 @@ impl FakeFactory {
     pub fn push_script(&self, steps: Vec<FakeStep>) {
         self.scripts.lock().unwrap().push_back(steps);
     }
+
+    /// Every instruction the kernel delivered to a worker of this factory.
+    pub fn deliveries(&self) -> Vec<FakeDelivery> {
+        self.deliveries.lock().unwrap().clone()
+    }
+
+    /// When false, delivered instructions are recorded but NOT acknowledged:
+    /// the message stays unhandled, so a restart must redeliver it.
+    pub fn set_auto_ack(&self, auto_ack: bool) {
+        self.auto_ack
+            .store(auto_ack, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 struct FakeHandle {
     cancelled: std::sync::atomic::AtomicBool,
     liveness: std::sync::Mutex<WorkerLiveness>,
+    sink: WorkerEventSink,
+    dispatch: DispatchId,
+    deliveries: std::sync::Arc<std::sync::Mutex<Vec<FakeDelivery>>>,
+    auto_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkerHandle for FakeHandle {
@@ -260,6 +352,19 @@ impl WorkerHandle for FakeHandle {
     }
     fn poll_exit(&self) -> WorkerLiveness {
         *self.liveness.lock().unwrap()
+    }
+    fn deliver_message(&self, message: &MessageId, body: &str) -> Result<(), String> {
+        self.deliveries.lock().unwrap().push(FakeDelivery {
+            dispatch: self.dispatch.clone(),
+            message: message.clone(),
+            body: body.to_string(),
+        });
+        if self.auto_ack.load(std::sync::atomic::Ordering::SeqCst) {
+            self.sink
+                .emit(WorkerEvent::MessageHandled { message: message.clone() })
+                .map_err(|_| "worker event channel closed".to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +401,9 @@ impl FakeFactory {
                         FakeStep::Ask(scope) => {
                             let _ = sink.ask_approval(scope, Duration::from_secs(30));
                         }
+                        FakeStep::AskQuestion(question) => {
+                            let _ = sink.ask_question(question, Duration::from_secs(30));
+                        }
                     }
                 }
             })
@@ -310,7 +418,7 @@ impl AgentFactory for FakeFactory {
     fn capabilities(&self) -> AgentCapabilities {
         self.capabilities.clone()
     }
-    fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
+    fn spawn(&self, spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
         let steps = self
             .scripts
             .lock()
@@ -320,6 +428,10 @@ impl AgentFactory for FakeFactory {
         let inner = std::sync::Arc::new(FakeHandle {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             liveness: std::sync::Mutex::new(WorkerLiveness::Running),
+            sink: sink.clone(),
+            dispatch: spec.dispatch_id.clone(),
+            deliveries: self.deliveries.clone(),
+            auto_ack: self.auto_ack.clone(),
         });
         Self::finish_worker(inner.clone(), steps, sink);
         Ok(Box::new(SharedFakeHandle { inner }))
@@ -343,6 +455,9 @@ impl WorkerHandle for SharedFakeHandle {
     }
     fn poll_exit(&self) -> WorkerLiveness {
         self.inner.poll_exit()
+    }
+    fn deliver_message(&self, message: &MessageId, body: &str) -> Result<(), String> {
+        self.inner.deliver_message(message, body)
     }
 }
 
