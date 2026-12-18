@@ -541,13 +541,10 @@ impl CustomModel {
                     .map(|names| names.iter().map(String::as_str).collect());
                 let tool_defs = crate::tools::tool_definitions_for(allowed_ref.as_deref());
                 let mut ask = |class: &str, path: Option<&std::path::Path>, title: &str| -> PermissionDecision {
-                    // The headless verification path answers before the card:
-                    // EB_PERMISSION_AUTO=allow|reject short-circuits it.
-                    match std::env::var("EB_PERMISSION_AUTO").as_deref() {
-                        Ok("allow") => return PermissionDecision::Selected("allow_once".into()),
-                        Ok("reject") => return PermissionDecision::Cancelled,
-                        _ => {}
-                    }
+                    // Every ask leaves as an event, even in a headless run: the
+                    // host turns it into a kernel approval record before
+                    // anything is authorized. Answering here instead would
+                    // authorize the tool with no record at all.
                     let (reply, receiver) = std::sync::mpsc::channel();
                     let request = PermissionRequest {
                         title: title.to_string(),
@@ -1197,6 +1194,10 @@ mod tests {
                     assert!(primary.starts_with("Write "));
                     assert_eq!(status, "Ran");
                 }
+                // The ask leaves as an event; this test plays the window.
+                Ok(eb_api::AgentEvent::PermissionRequested { responder, .. }) => {
+                    let _ = responder.respond(PermissionDecision::Selected("allow_once".into()));
+                }
                 Ok(eb_api::AgentEvent::Failed { message }) => {
                     panic!("turn failed: {message}");
                 }
@@ -1289,6 +1290,10 @@ mod tests {
                     }
                     _ => {}
                 },
+                // The ask leaves as an event; this test plays the window.
+                Ok(eb_api::AgentEvent::PermissionRequested { responder, .. }) => {
+                    let _ = responder.respond(PermissionDecision::Selected("allow_once".into()));
+                }
                 Ok(eb_api::AgentEvent::Failed { message }) => {
                     panic!("turn failed: {message}");
                 }

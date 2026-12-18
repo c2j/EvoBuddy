@@ -1229,13 +1229,18 @@ impl Runner {
 
     /// A dispatch whose execution state the kernel could not prove. It stays
     /// under review until the user says what happened — never auto-settled.
+    ///
+    /// An unknown execution state is not a permission question, so
+    /// `EB_PERMISSION_AUTO` does not answer it. Only the probe-only
+    /// `EB_REVIEW_AUTO` may, and it must name the verdict explicitly.
     fn ask_review(&self, dispatch: &str, reason: &str, reply: SyncSender<ReviewChoice>) {
-        if let Ok(mode) = std::env::var("EB_PERMISSION_AUTO") {
-            let choice = if mode == "allow" {
-                ReviewChoice::ConfirmedExited
-            } else {
-                ReviewChoice::Abandon
+        if let Ok(mode) = std::env::var("EB_REVIEW_AUTO") {
+            let choice = match mode.as_str() {
+                "confirmed-exited" => ReviewChoice::ConfirmedExited,
+                "still-running" => ReviewChoice::StillRunning,
+                _ => ReviewChoice::Abandon,
             };
+            eprintln!("kernel-bridge: review of {dispatch} answered by EB_REVIEW_AUTO ({mode})");
             let _ = reply.send(choice);
             return;
         }

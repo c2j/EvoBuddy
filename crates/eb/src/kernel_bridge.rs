@@ -148,6 +148,9 @@ struct Turn {
 struct Shared {
     kernel: OnceLock<Kernel>,
     session: Mutex<Option<SessionHandle>>,
+    /// This process's control session id: the component that keeps every
+    /// idempotency key unique across restarts.
+    seed: OnceLock<String>,
     source: Arc<dyn AnswerSource>,
     runtime: Arc<AgentRuntime>,
     dir: PathBuf,
@@ -167,6 +170,13 @@ impl Shared {
         self.kernel
             .get()
             .expect("the kernel is installed before any turn runs")
+    }
+
+    /// The per-process half of every idempotency key. The kernel binds a key
+    /// to the entity's owning session for the life of the data directory, so a
+    /// key reused by a later process is refused as "owned by another session".
+    fn key_seed(&self) -> &str {
+        self.seed.get().map(String::as_str).unwrap_or("unseeded")
     }
 
     fn with_session<R>(&self, f: impl FnOnce(&SessionHandle) -> R) -> Option<R> {
@@ -291,6 +301,7 @@ impl KernelBridge {
         let shared = Arc::new(Shared {
             kernel: OnceLock::new(),
             session: Mutex::new(None),
+            seed: OnceLock::new(),
             source,
             runtime,
             dir: dir.to_path_buf(),
@@ -315,11 +326,15 @@ impl KernelBridge {
             approval_ttl: APPROVAL_TTL,
         };
         let factory: Arc<dyn AgentFactory> = Arc::new(HostFactory {
-            shared: shared.clone(),
+            shared: Arc::downgrade(&shared),
         });
         let kernel = Kernel::open(dir, vec![factory], config)
             .map_err(|error| format!("kernel unavailable at {}: {error}", dir.display()))?;
         let session = kernel.control_session();
+        // Every idempotency key carries this session id, so a later process on
+        // the same data directory never replays a key the kernel still binds
+        // to this one's entities.
+        let _ = shared.seed.set(session.id.to_string());
         let _ = shared.kernel.set(kernel);
         *shared.session.lock().unwrap() = Some(session);
 
@@ -489,6 +504,22 @@ fn host_capabilities() -> AgentCapabilities {
 
 // ---------- submit ----------
 
+/// One kernel call under the session lock, which is released as soon as the
+/// call returns. Every wait that can be long — a user answer, a directory
+/// retry, a cancel — happens with no lock held, so a cancel, a shutdown and
+/// another turn's approval never queue behind it.
+fn session_call<T>(
+    shared: &Shared,
+    refused: &str,
+    call: impl FnOnce(&SessionHandle) -> Result<T, KernelError>,
+) -> Result<T, String> {
+    match shared.with_session(call) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => Err(format!("{refused}: {error}")),
+        None => Err(format!("{refused}: the kernel control session is closed")),
+    }
+}
+
 fn submit_turn(
     shared: &Shared,
     token: u64,
@@ -496,25 +527,22 @@ fn submit_turn(
     workdir: &Path,
 ) -> Result<(), String> {
     let kernel = shared.kernel();
-    let guard = shared.session.lock().unwrap();
-    let session = guard
-        .as_ref()
-        .ok_or_else(|| "the kernel control session is closed".to_string())?;
+    let seed = shared.key_seed();
 
     // The old always-allow approval becomes a question before anything runs.
     let legacy_grant = match &request.legacy_plan {
-        Some(plan) => Some(migrate_legacy_plan(shared, session, plan)?),
+        Some(plan) => Some(migrate_legacy_plan(shared, token, plan)?),
         None => None,
     };
 
     let goal: String = request.prompt.chars().take(200).collect();
-    let run = kernel
-        .create_run(
+    let run = session_call(shared, "the kernel refused to create the run", |session| {
+        kernel.create_run(
             session,
             &goal,
-            IdempotencyKey::new(format!("eb-run-{token}")),
+            IdempotencyKey::new(format!("eb-run-{seed}-{token}")),
         )
-        .map_err(|error| format!("the kernel refused to create the run: {error}"))?;
+    })?;
     shared.update_turn(token, |turn| turn.run = Some(run.clone()));
 
     let spec = TaskSpec {
@@ -532,22 +560,23 @@ fn submit_turn(
             }
         }),
     };
-    let task = kernel
-        .add_task(
+    let task = session_call(shared, "the kernel refused the task", |session| {
+        kernel.add_task(
             session,
             &run,
             spec,
-            IdempotencyKey::new(format!("eb-task-{token}")),
+            IdempotencyKey::new(format!("eb-task-{seed}-{token}")),
         )
-        .map_err(|error| format!("the kernel refused the task: {error}"))?;
+    })?;
     shared.update_turn(token, |turn| turn.task = Some(task.clone()));
 
-    let key = IdempotencyKey::new(format!("eb-dispatch-{token}"));
+    let key = IdempotencyKey::new(format!("eb-dispatch-{seed}-{token}"));
     let deadline = Instant::now() + DISPATCH_RETRY_BUDGET;
     let mut announced = false;
     let dispatch = loop {
-        let outcome = kernel
-            .dispatch_batch(session, &[(task.clone(), key.clone())])
+        let outcome = shared
+            .with_session(|session| kernel.dispatch_batch(session, &[(task.clone(), key.clone())]))
+            .ok_or_else(|| "the kernel control session is closed".to_string())?
             .into_iter()
             .next();
         match outcome {
@@ -569,6 +598,9 @@ fn submit_turn(
                 if shared.cancel_requested(token) {
                     return Err("Cancelled".into());
                 }
+                if shared.stop.load(Ordering::SeqCst) {
+                    return Err("the kernel is shutting down".into());
+                }
                 if Instant::now() >= deadline {
                     return Err(format!(
                         "{} is still held by another turn",
@@ -583,7 +615,7 @@ fn submit_turn(
     };
     shared.update_turn(token, |turn| turn.dispatch = Some(dispatch.clone()));
     if shared.cancel_requested(token) {
-        let _ = kernel.cancel_dispatch(session, &dispatch);
+        let _ = shared.with_session(|session| kernel.cancel_dispatch(session, &dispatch));
     }
     Ok(())
 }
@@ -595,10 +627,13 @@ fn submit_turn(
 /// confirmation is spent by exactly one dispatch.
 fn migrate_legacy_plan(
     shared: &Shared,
-    session: &SessionHandle,
+    token: u64,
     plan: &LegacyPlanRef,
 ) -> Result<LegacyGrantId, String> {
     let kernel = shared.kernel();
+    // Deliberately stable across restarts: the key names the plan item, so a
+    // later process replays the same migrated grant instead of migrating the
+    // same approval a second time.
     let key = IdempotencyKey::new(format!("eb-legacy-{}", plan.plan_id));
     let legacy = LegacyPlanGrant {
         plan_id: plan.plan_id.clone(),
@@ -607,9 +642,9 @@ fn migrate_legacy_plan(
         // The old path recorded no scope at all: it allowed every tool.
         explicit_scope: None,
     };
-    let grant = kernel
-        .migrate_legacy_plan_grant(session, legacy, key)
-        .map_err(|error| format!("could not migrate the plan approval: {error}"))?;
+    let grant = session_call(shared, "could not migrate the plan approval", |session| {
+        kernel.migrate_legacy_plan_grant(session, legacy, key)
+    })?;
     let record = kernel
         .legacy_grant(&grant)
         .ok_or_else(|| format!("the migrated plan approval {grant} disappeared"))?;
@@ -635,30 +670,27 @@ fn migrate_legacy_plan(
                 baseline: record.baseline_scope.clone(),
                 reply,
             });
-            let confirmed = answer
-                .recv_timeout(LEGACY_CONFIRM_TTL)
-                .unwrap_or_else(|_| {
-                    eprintln!(
-                        "kernel-bridge: plan item {} was never re-confirmed; refusing the turn",
-                        plan.plan_id
-                    );
-                    false
-                });
+            // The dialog may stay open for minutes: wait without the session
+            // lock, and give up the moment the turn is cancelled or the host
+            // shuts down.
+            let confirmed = wait_for_legacy_answer(shared, token, &plan.plan_id, &answer)?;
             if !confirmed {
-                let _ = kernel.revoke_legacy_grant(session, &grant, "re-confirmation declined");
+                let _ = session_call(shared, "could not revoke the migrated approval", |session| {
+                    kernel.revoke_legacy_grant(session, &grant, "re-confirmation declined")
+                });
                 return Err(format!(
                     "plan item {} needs its authorization re-confirmed before it can run",
                     plan.plan_id
                 ));
             }
-            kernel
-                .confirm_legacy_grant_scope(
+            session_call(shared, "could not record the re-confirmed scope", |session| {
+                kernel.confirm_legacy_grant_scope(
                     session,
                     &grant,
                     record.grant_version,
                     record.baseline_scope.clone(),
                 )
-                .map_err(|error| format!("could not record the re-confirmed scope: {error}"))?;
+            })?;
             eprintln!(
                 "kernel-bridge: plan item {} re-confirmed as {} {:?} — spent by this turn only",
                 plan.plan_id, record.baseline_scope.tool_class, record.baseline_scope.path_prefix
@@ -668,10 +700,45 @@ fn migrate_legacy_plan(
     }
 }
 
+/// Wait for the window's answer to a migrated plan approval, with no session
+/// lock held. A cancelled turn or a shutting-down host stops the wait at once
+/// instead of leaving it parked until the TTL.
+fn wait_for_legacy_answer(
+    shared: &Shared,
+    token: u64,
+    plan_id: &str,
+    answer: &Receiver<bool>,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + LEGACY_CONFIRM_TTL;
+    loop {
+        match answer.try_recv() {
+            Ok(confirmed) => return Ok(confirmed),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if shared.cancel_requested(token) {
+            return Err("Cancelled".into());
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err("the kernel is shutting down".into());
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "kernel-bridge: plan item {plan_id} was never re-confirmed; refusing the turn"
+            );
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // ---------- worker side ----------
 
 struct HostFactory {
-    shared: Arc<Shared>,
+    /// Weak on purpose: the kernel keeps its factories for its whole life, so
+    /// a strong handle here would make `Shared → Kernel → factory → Shared` a
+    /// cycle and keep the data directory's owner lock after shutdown.
+    shared: std::sync::Weak<Shared>,
 }
 
 impl AgentFactory for HostFactory {
@@ -688,6 +755,10 @@ impl AgentFactory for HostFactory {
         spec: WorkerSpec,
         sink: WorkerEventSink,
     ) -> Result<Box<dyn WorkerHandle>, String> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| "the host bridge is gone".to_string())?;
         let token = spec
             .meta
             .pointer("/eb/token")
@@ -711,7 +782,7 @@ impl AgentFactory for HostFactory {
 
         // Registered before the first event so the pump can attribute every
         // event of this dispatch to its turn.
-        self.shared
+        shared
             .dispatch_tokens
             .lock()
             .unwrap()
@@ -719,12 +790,12 @@ impl AgentFactory for HostFactory {
 
         let (host_sink, host_stream) = AgentSink::channel();
         let prompter: Arc<dyn PermissionPrompter> = Arc::new(KernelPrompter {
-            shared: self.shared.clone(),
+            shared: shared.clone(),
             sink: sink.clone(),
             dispatch: spec.dispatch_id.clone(),
         });
-        let handle = self.shared.runtime.start(
-            self.shared.source.clone(),
+        let handle = shared.runtime.start(
+            shared.source.clone(),
             spec.prompt.clone(),
             host_sink,
             prompter,
@@ -740,7 +811,6 @@ impl AgentFactory for HostFactory {
             finished: finished.clone(),
             source: Mutex::new(Some(handle)),
         };
-        let shared = self.shared.clone();
         let dispatch = spec.dispatch_id.clone();
         std::thread::Builder::new()
             .name(format!("eb-kernel-forward-{dispatch}"))
@@ -1449,6 +1519,20 @@ mod tests {
         KernelBridge::open_in(dir, source, Arc::new(AgentRuntime::new())).unwrap()
     }
 
+    /// The previous owner released the directory only when its lock file is
+    /// gone; until then a second `open` would rightly be refused.
+    fn wait_for_owner_release(dir: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dir.join("owner.lock").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the previous owner never released {}",
+                dir.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_for(bridge: &KernelBridge, token: u64, what: &str) -> Vec<AgentEvent> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut seen = Vec::new();
@@ -1851,6 +1935,256 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(source.started.load(Ordering::SeqCst), 1, "nothing may run twice");
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean exit and a restart on the same data directory must leave the
+    /// first chat turn usable. The kernel binds an idempotency key to the
+    /// entity's owning session for the life of the directory, so a key that
+    /// only counted turns inside one process was refused as "owned by another
+    /// session" on every restart.
+    #[test]
+    fn a_restarted_host_can_chat_again_in_the_same_directory() {
+        let dir = temp_dir("restart");
+        let kernel_dir = dir.join("kernel");
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let source = Scripted::new(|sink, _| {
+            let _ = sink.send(AgentEvent::Started { name: "test".into() });
+            let _ = sink.send(AgentEvent::Finished);
+        });
+
+        let first = bridge(&kernel_dir, source.clone());
+        let token = first.submit(request("before the restart", &workdir));
+        let events = wait_for(&first, token, "the first turn");
+        assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
+        first.shutdown();
+        drop(first);
+        wait_for_owner_release(&kernel_dir);
+
+        let second = bridge(&kernel_dir, source.clone());
+        let token = second.submit(request("after the restart", &workdir));
+        let events = wait_for(&second, token, "the first turn after a restart");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Failed { message } if message.contains("idempotency")
+            )),
+            "a restart must not be refused as a replay: {events:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
+        assert_eq!(source.started.load(Ordering::SeqCst), 2);
+        second.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-confirmation dialog may stay open for minutes. Nothing else may
+    /// queue behind it: a second turn's approval must still be answered, and a
+    /// cancel must take effect at once.
+    #[test]
+    fn a_pending_reconfirmation_blocks_nothing_else() {
+        let dir = temp_dir("legacy-lock");
+        let kernel_dir = dir.join("kernel");
+        let first_dir = dir.join("a");
+        let second_dir = dir.join("b");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let target = second_dir.join("b.txt");
+        let source = Scripted::new(move |sink, prompter| {
+            let decision = prompter.ask_scoped(
+                PermissionRequest {
+                    title: "Write b.txt".into(),
+                    options: vec![
+                        PermissionOption {
+                            id: "allow_once".into(),
+                            label: "Allow".into(),
+                            kind: "allow_once".into(),
+                        },
+                        PermissionOption {
+                            id: "reject_once".into(),
+                            label: "Reject".into(),
+                            kind: "reject_once".into(),
+                        },
+                    ],
+                },
+                PermissionScope {
+                    tool_class: Some("fs.write".into()),
+                    path: Some(target.clone()),
+                },
+            );
+            let _ = sink.send(AgentEvent::Delta {
+                text: format!("{decision:?}"),
+            });
+            let _ = sink.send(AgentEvent::Finished);
+        });
+        let bridge = bridge(&kernel_dir, source);
+
+        // Turn one parks on a migrated plan approval that nobody answers.
+        let mut waiting_turn = request("plan item", &first_dir);
+        waiting_turn.legacy_plan = Some(LegacyPlanRef {
+            plan_id: "item-open".into(),
+            workspace: first_dir.clone(),
+            approved_at_ms: 1,
+        });
+        let waiting = bridge.submit(waiting_turn);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut open_dialog = None;
+        while open_dialog.is_none() && Instant::now() < deadline {
+            for item in bridge.take_host_requests() {
+                if let HostRequest::LegacyConfirm { reply, .. } = item {
+                    // Held, never answered: the dialog stays open.
+                    open_dialog = Some(reply);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let open_dialog = open_dialog.expect("the migration must ask the window to re-confirm");
+
+        // A second turn must still reach the kernel and have its ask answered
+        // while that dialog is open.
+        let second = bridge.submit(request("second", &second_dir));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ask = None;
+        while ask.is_none() && Instant::now() < deadline {
+            for item in bridge.take_host_requests() {
+                if let HostRequest::Permission { reply, .. } = item {
+                    ask = Some(reply);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ask = ask.expect("a concurrent approval must not queue behind the open dialog");
+        ask.send(PermissionDecision::Selected("allow_once".into()))
+            .unwrap();
+        let events = wait_for(&bridge, second, "the second turn");
+        assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
+
+        // And a cancel must land immediately instead of waiting out the TTL.
+        let cancelled_at = Instant::now();
+        bridge.cancel(waiting);
+        let events = wait_for(&bridge, waiting, "the cancelled turn");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "cancel waited for the dialog: {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Failed { message } if message == "Cancelled"
+            )),
+            "{events:?}"
+        );
+
+        let shutdown_at = Instant::now();
+        bridge.shutdown();
+        assert!(
+            shutdown_at.elapsed() < Duration::from_secs(5),
+            "shutdown waited for the dialog: {:?}",
+            shutdown_at.elapsed()
+        );
+        drop(open_dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two concurrent dispatches of one real plugin backend, each in its own
+    /// directory: separate sessions, separate messages, a cancel that touches
+    /// only its own attempt, and results that stay in their own directory.
+    #[test]
+    fn two_workers_in_independent_directories_stay_isolated() {
+        let dir = temp_dir("dual");
+        let kernel_dir = dir.join("kernel");
+        let first_dir = dir.join("worker-a");
+        let second_dir = dir.join("worker-b");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        let source: Arc<dyn AnswerSource> = Arc::new(
+            eb_plugin_demo_agent::FakeAgent::writing_workspace(Duration::from_millis(40), 8),
+        );
+        let bridge = bridge(&kernel_dir, source);
+        let first = bridge.submit(request("first", &first_dir));
+        let second = bridge.submit(request("second", &second_dir));
+
+        // Cancel one attempt mid-stream; the other must run to its own end.
+        std::thread::sleep(Duration::from_millis(120));
+        bridge.cancel(first);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen_first = Vec::new();
+        let mut seen_second = Vec::new();
+        let terminal = |events: &[AgentEvent]| {
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. }))
+        };
+        while !(terminal(&seen_first) && terminal(&seen_second)) {
+            for item in bridge.drain_events() {
+                if item.token == first {
+                    seen_first.push(item.event);
+                } else if item.token == second {
+                    seen_second.push(item.event);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out: first={seen_first:?} second={seen_second:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Cancel isolation: only the cancelled attempt stopped.
+        assert!(
+            seen_first.iter().any(|event| matches!(
+                event,
+                AgentEvent::Failed { message } if message == "Cancelled"
+            )),
+            "{seen_first:?}"
+        );
+        assert!(matches!(seen_second.last(), Some(AgentEvent::Finished)), "{seen_second:?}");
+
+        // Message isolation: neither turn ever mentions the other's directory,
+        // and neither was made to wait for it.
+        let mentions = |events: &[AgentEvent], needle: &str| {
+            events.iter().any(|event| match event {
+                AgentEvent::Status { text } | AgentEvent::Delta { text } => text.contains(needle),
+                _ => false,
+            })
+        };
+        assert!(mentions(&seen_first, &first_dir.display().to_string()), "{seen_first:?}");
+        assert!(!mentions(&seen_first, &second_dir.display().to_string()), "{seen_first:?}");
+        assert!(mentions(&seen_second, &second_dir.display().to_string()), "{seen_second:?}");
+        assert!(!mentions(&seen_second, &first_dir.display().to_string()), "{seen_second:?}");
+        for events in [&seen_first, &seen_second] {
+            assert!(
+                !mentions(events, "in use by another turn"),
+                "independent directories must be admitted together: {events:?}"
+            );
+        }
+
+        // Result isolation: each worker wrote only into the directory it was
+        // handed, and nothing else landed there.
+        for (workdir, other) in [(&first_dir, &second_dir), (&second_dir, &first_dir)] {
+            let entries: Vec<String> = std::fs::read_dir(workdir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["agent-note.txt".to_string()], "{entries:?}");
+            let note = std::fs::read_to_string(workdir.join("agent-note.txt")).unwrap();
+            assert!(note.contains(&workdir.display().to_string()), "{note}");
+            assert!(!note.contains(&other.display().to_string()), "{note}");
+        }
+
+        // Two attempts, two workers — not one shared session.
+        let log = std::fs::read_to_string(kernel_dir.join("events.jsonl")).unwrap_or_default();
+        let dispatches: std::collections::HashSet<&str> = log
+            .lines()
+            .filter(|line| line.contains("\"type\":\"dispatch_intent\""))
+            .filter_map(|line| line.split("\"dispatch\":\"").nth(1))
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(dispatches.len(), 2, "each turn must own its dispatch: {log}");
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

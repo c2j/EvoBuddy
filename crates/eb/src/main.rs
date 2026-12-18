@@ -686,6 +686,32 @@ fn build_ui(application: &gtk::Application) {
             eprintln!(
                 "[evobuddy] the execution kernel is unavailable; refusing to run turns without it"
             );
+            // A launcher shows no stderr: say it in a window too, so an owner
+            // conflict is visible to the person who double-clicked the icon.
+            // Harness runs stay headless and exit immediately.
+            if !selftest::requested() {
+                let dialog = gtk::MessageDialog::new(
+                    None::<&gtk::Window>,
+                    gtk::DialogFlags::MODAL,
+                    gtk::MessageType::Error,
+                    gtk::ButtonsType::Close,
+                    "EvoBuddy cannot start",
+                );
+                dialog.set_title("EvoBuddy");
+                dialog.format_secondary_text(Some(&format!(
+                    "{message}\n\nThe execution kernel is unavailable, so this window refuses \
+                     to run turns without it."
+                )));
+                dialog.show_all();
+                // Bounded: an unattended launch must still exit instead of
+                // parking a process on a dialog nobody will answer.
+                let unattended = dialog.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                    unattended.response(gtk::ResponseType::Close);
+                });
+                dialog.run();
+                dialog.close();
+            }
             std::process::exit(2);
         }
     };
