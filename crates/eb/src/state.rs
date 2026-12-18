@@ -296,6 +296,8 @@ mod tests {
                 file_size: 12,
                 image: None,
                 pdf: None,
+                office: None,
+                web: None,
             }),
             pending_update: true,
             object_replaced: false,

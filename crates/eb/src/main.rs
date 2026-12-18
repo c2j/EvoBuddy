@@ -43,6 +43,8 @@ mod composer;
 mod conversation;
 mod custom_model;
 mod detail;
+mod delivery_view;
+mod document_view;
 mod dsh_agent;
 mod ext_plugins_ui;
 mod host;

@@ -22,15 +22,19 @@
 //! both directions.
 
 pub mod contrib;
+pub mod delivery;
 pub mod files;
 pub mod media;
 pub mod model;
+pub mod office;
 pub mod pdf;
 pub mod process;
 pub mod reading;
 pub mod review;
 pub mod rpc;
 pub mod structured;
+pub mod web;
+pub(crate) mod xml;
 
 pub use rutis::CordisError;
 use rutis::Ctx;
