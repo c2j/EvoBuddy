@@ -1175,7 +1175,6 @@ mod tests {
             ..Default::default()
         });
         let (sink, stream) = eb_api::AgentSink::channel();
-        std::env::set_var("EB_PERMISSION_AUTO", "allow");
         let handle = model.start_in(
             "write it",
             sink,
@@ -1208,7 +1207,6 @@ mod tests {
         };
         handle.cancel();
         let _ = server.kill();
-        std::env::remove_var("EB_PERMISSION_AUTO");
         assert!(finished, "the tool round never finished");
         assert_eq!(text, "tool result seen");
         let written =
@@ -1260,7 +1258,6 @@ mod tests {
             ..Default::default()
         });
         let (sink, stream) = eb_api::AgentSink::channel();
-        std::env::set_var("EB_PERMISSION_AUTO", "allow");
         let handle = model.start_in(
             "fix the marker",
             sink,
@@ -1304,7 +1301,6 @@ mod tests {
         };
         handle.cancel();
         let _ = server.kill();
-        std::env::remove_var("EB_PERMISSION_AUTO");
         assert!(finished, "the multi-tool turn never finished");
         assert!(saw_search, "no Search tool row on the transcript");
         assert!(saw_edit, "no Edit tool row on the transcript");

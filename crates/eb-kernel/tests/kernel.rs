@@ -2213,6 +2213,11 @@ fn a_batch_persists_every_intent_before_any_worker_settles() {
         // the DispatchSettled event is appended right after that — a polling
         // thread can observe the status a moment before the event lands.
         // Wait for the event itself instead of reading immediately.
+        //
+        // Disclosure: this window note and the wait-for-settle-event assertion
+        // were introduced by PR#61's CI fix (see 273c889) and were accepted by
+        // the coordinator as a freeze exception — comment and test only, no
+        // behaviour change.
         assert!(
             wait_for(
                 || k
