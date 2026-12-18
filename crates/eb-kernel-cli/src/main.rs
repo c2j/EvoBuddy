@@ -9,7 +9,9 @@ fn main() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let stdin = io::stdin();
-    let mut input = BufReader::new(stdin.lock());
+    // `Stdin`, not `StdinLock`: the lock guard is not `Send`, and
+    // `--operator-stdin` reads stdin from a scoped thread.
+    let mut input = BufReader::new(stdin);
     let code = match run(
         &args,
         Io { out: &mut out, input: &mut input, factories: Vec::new() },

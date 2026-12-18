@@ -2764,6 +2764,14 @@ impl Kernel {
         self.with_store(|s| s.messages_of_run(run))
     }
 
+    /// Every durable message in the data directory, in persistence order.
+    /// Read-only: an entry point that lists mail across runs (CLI/MCP mailbox
+    /// query) needs it, and filtering stays in the entry layer. Reads are not
+    /// audited — §13.7 audits mutating entries only.
+    pub fn all_messages(&self) -> Vec<MessageRecord> {
+        self.with_store(|s| s.state.messages.clone())
+    }
+
     /// Everything a recipient has not finished handling — the record a
     /// restarted coordinator re-reads.
     pub fn unprocessed_messages(&self, recipient: &Recipient) -> Vec<MessageRecord> {
