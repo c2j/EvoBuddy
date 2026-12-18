@@ -69,10 +69,16 @@ pub fn requested() -> bool {
         "EB_SCHEDULE_FLOW",
         "EB_PLUGIN_FLOW",
         "EB_PLUGIN_MOUNT",
+        "EB_PANEL_RESTORE",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
 }
+
+/// The reading `EB_PANEL_RESTORE` seeds: one file, one snapshot, and no
+/// written artifact — the state a user collapses the panel in.
+pub const PANEL_RESTORE_NAME: &str = "restore-notes.txt";
+pub const PANEL_RESTORE_BODY: &str = "collapse restore probe";
 
 pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application) {
     let window = views.window.clone();
@@ -173,6 +179,10 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
                     // observation has to wait for the deferred repaint, so it
                     // drives itself through idles and quits at the end.
                     start_click_audit(&views, &application);
+                    return;
+                }
+                if panel_restore_requested() {
+                    start_panel_restore(&views, &application);
                     return;
                 }
                 if shot_requested() {
@@ -1179,6 +1189,100 @@ fn walk_widgets(widget: &gtk::Widget, visit: &mut dyn FnMut(&gtk::Widget)) {
             walk_widgets(&child, visit);
         }
     }
+}
+
+fn panel_restore_requested() -> bool {
+    std::env::var_os("EB_PANEL_RESTORE").is_some()
+}
+
+/// Issue #54 V1, end to end: collapse the panel while a reading page is on
+/// screen, reopen it, and the same file's reading page has to come back — not
+/// the written-files strip, not the file list. `main.rs` seeds the task under
+/// the same flag.
+fn start_panel_restore(views: &Rc<Views>, application: &gtk::Application) {
+    views.window.present();
+    let views = views.clone();
+    let application = application.clone();
+    gtk::glib::idle_add_local_once(move || {
+        drive_panel_restore(views, application, Rc::new(Cell::new(0)));
+    });
+}
+
+fn drive_panel_restore(views: Rc<Views>, application: gtk::Application, step: Rc<Cell<u8>>) {
+    let index = step.get();
+    let result = match index {
+        0 => expect_reading_page(&views, "before the collapse"),
+        1 => click_tooltip(&views, "Hide artifact panel"),
+        2 => expect_panel_collapsed(&views),
+        3 => click_tooltip(&views, "Open right panel ⇧⌘B"),
+        4 => expect_reading_page(&views, "after the reopen"),
+        _ => {
+            println!("panel-restore: OK");
+            application.quit();
+            return;
+        }
+    };
+    if let Err(reason) = result {
+        eprintln!("panel-restore: FAIL step {index}: {reason}");
+        eprintln!(
+            "panel-restore: panel:\n{}",
+            widget_text(views.detail.root.upcast_ref())
+        );
+        application.quit();
+        std::process::exit(1);
+    }
+    step.set(index + 1);
+    gtk::glib::idle_add_local_once(move || {
+        drive_panel_restore(views, application, step);
+    });
+}
+
+fn click_tooltip(views: &Views, tooltip: &str) -> Result<(), String> {
+    let button =
+        by_tooltip(views, tooltip).ok_or_else(|| format!("no {tooltip:?} button on screen"))?;
+    click(&button, &views.window);
+    Ok(())
+}
+
+fn expect_panel_collapsed(views: &Views) -> Result<(), String> {
+    if views.detail.root.is_visible() {
+        return Err("the panel did not collapse".into());
+    }
+    Ok(())
+}
+
+/// The panel is open, the reading page is the page on screen, and it shows
+/// the seeded file with the seeded snapshot bytes.
+fn expect_reading_page(views: &Views, when: &str) -> Result<(), String> {
+    if !views.detail.root.is_visible() {
+        return Err(format!("the panel is not open {when}"));
+    }
+    let column = by_class(views, "eb-files-reading")
+        .ok_or_else(|| format!("the reading page is not the page on screen {when}"))?;
+    let mut name = None;
+    let mut body = String::new();
+    walk_widgets(&column, &mut |widget| {
+        if name.is_none() && widget.style_context().has_class("eb-detail-file") {
+            if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
+                name = Some(label.text().to_string());
+            }
+        }
+        if let Ok(view) = widget.clone().downcast::<gtk::TextView>() {
+            body.push_str(&text_of(&view));
+        }
+    });
+    let name = name.ok_or_else(|| format!("the reading page has no file name {when}"))?;
+    if name != PANEL_RESTORE_NAME {
+        return Err(format!(
+            "the reading page shows {name:?} {when}, want {PANEL_RESTORE_NAME:?}"
+        ));
+    }
+    if !body.contains(PANEL_RESTORE_BODY) {
+        return Err(format!(
+            "the snapshot text is gone {when} (page shows {body:?})"
+        ));
+    }
+    Ok(())
 }
 
 fn start_click_audit(views: &Rc<Views>, application: &gtk::Application) {
