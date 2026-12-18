@@ -506,9 +506,22 @@ mod scratch_tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), names.len(), "every name differs");
+        // The symlink-planting attack needs the EXACT path, so assert no
+        // name equals a pid-derived predictable construction. A substring
+        // heuristic is meaningless on hex names: any 4-digit decimal pid
+        // appears in 32 hex chars with near certainty.
         let pid = std::process::id().to_string();
+        let predictable: Vec<String> = (0..8)
+            .flat_map(|n| {
+                [
+                    format!("evobuddy-pdf-in-{pid}-{n}"),
+                    format!("evobuddy-pdf-out-{pid}-{n}"),
+                    format!("evobuddy-pdf-{pid}-{n}"),
+                ]
+            })
+            .collect();
         assert!(
-            names.iter().all(|name| !name.contains(&pid)),
+            names.iter().all(|name| !predictable.iter().any(|p| name == p)),
             "the name must not be derivable from the process id"
         );
         assert!(

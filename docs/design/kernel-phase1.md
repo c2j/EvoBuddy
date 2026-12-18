@@ -865,3 +865,74 @@ tool 调用映射到与 CLI 相同的 `operator::execute`，身份与审计沿�
   `create_run` / `add_task` 走 `audit_ok`（只记成功），被拒调用（例如 `NotPending`、
   陈旧 `grant_version`）**不落** `EntryAudited`；`require_run_owner` 的 `NotFound` 分支
   同样不审计。入口层只能从返回错误看到拒绝，日志并不对称。
+
+### 13.15 跨入口审计对称性收尾（本轮，关闭 §13.14 的两项缺口）
+
+§13.14 报告的缺口里，`respond_approval` 与 `resolve_review` 两项在本轮闭合（内核语义不变，
+只改审计的写入点与覆盖范围）：
+
+- **`resolve_review` 的审计行改为裁决落定后发出**。此前 `audit_ok` 写在裁决应用**之前**：
+  裁决路径上的任何失败（状态转换、`persist`、事件追加）都会留下一条 `allowed=true` 的记录，
+  而日志里并没有对应的裁决——审计声称了一个它没发生的决定。现在入口按**结果**写一行
+  `EntryAudited{op: resolve_review}`：成功在裁决与 `ReviewResolved` 落定之后写，被拒写
+  `allowed=false` 并带内核错误原文。**每次调用恰好一行**。
+- **`respond_approval` 的被拒调用落审计**。`NotFound` / `NotPending` / `Expired` /
+  `StaleApproval` 此前只从返回值可见；现在同样写 `EntryAudited{op: respond_approval,
+  allowed: false, reason}`。记录是授权本体（任何存活会话都可回答），所以被拒与被允许
+  在日志里对称。
+- **归属拒绝仍按既有约定记 `op: "run_owner"`**（`require_run_owner` 内），因此一次被归属
+  拒绝的 `resolve_review` 现在有两行：`run_owner`（归属明细）+ `resolve_review`
+  （入口结果）。其余入口的归属拒绝语义不变。
+- 回归探针（`crates/eb-kernel/tests/phase2.rs`）：
+  `a_refused_approval_answer_is_audited_like_an_accepted_one`（陈旧版本 / 未知 id / 重复
+  应答三种拒绝 + 一次允许，逐条核对 `allowed` 与 `reason`）与
+  `a_review_verdict_is_audited_after_it_is_durable_and_refusals_are_audited_too`
+  （断言允许行的 `seq` **大于** `ReviewResolved` 的 `seq`，即审计不早于裁决）。两条探针
+  经变异验证：临时改回旧实现后均失败（review 探针正是被「审计行必须晚于裁决」这条断言
+  抓住），恢复修复后全绿。
+
+**`require_live` 拒绝（`ShuttingDown`）不落审计——这是刻意的已知边界，不是遗漏**：
+`require_live(&self, op: &str)` 不接收会话参数，没有会话就没有身份绑定，而 §13.7 的前提是
+入口**不能自封身份**；写一条无 `session` / `kind` 的 `EntryAudited` 会让审计行失去它唯一
+的归属依据。`create_run` / `add_task` / `dispatch` / `schedule_run` / `retry_task` /
+`send_message` / `deliver_messages` / `ask_question` / `migrate_legacy_plan_grant` 在内核
+停止后的拒绝目前只能从返回值看到。要闭合它必须给 `require_live` 传入会话并逐入口改签名，
+属于独立的一轮，本轮不动（内核语义冻结）。
+
+**仍未闭合（报告）**：`create_run` / `add_task` / `resume_control` / `revoke_approval` 仍走
+`audit_ok`，其自身错误（幂等键冲突、`NotFound`、终态 `Forbidden`、审批 `NotFound`）不落
+审计；`require_run_owner` 的 `NotFound` 分支同样不审计；`revoke_approval` 对已 `Invalidated`
+记录的幂等早返回不写任何审计行。其余变更类入口（`dispatch` / `dispatch_batch` /
+`cancel_run` / `cancel_dispatch` / `send_message` / `deliver_messages` / `ack_read` /
+`mark_handled` / `settle_message` / `wake_coordinator` / `ask_question` / `answer_question` /
+`schedule_run` / `retry_task` / `requeue_blocked`）本就按结果写审计，允许与拒绝对称。
+
+入口层还有一处边界（既有行为，本轮未改）：CLI `approve` 在调用方**未**显式给
+`--grant-version` 且记录不存在时，于入口层直接返回「approval not found」
+（`crates/eb-kernel-cli/src/operator.rs`），不进入内核，因此也不落审计行；带
+`--grant-version` 或记录存在时走内核，被拒会落 `EntryAudited{allowed: false}`。
+
+### 13.16 MCP 入口：最终决策（不再推迟）
+
+§13.12 记的是「本轮不做」。本轮给出**最终决策**：**不实现 stdio MCP server**。内核控制面
+对外的入口形态就此定格为 CLI operator（§13.10/§13.11），MCP 不作为它的第二个传输层。
+
+理由（逐条对应现状证据）：
+
+1. **能力零增量**：MCP 能暴露的 tools 就是 `mailbox` / `approve` / `wake` / `audit`，与
+   `operator::execute` 完全同构；第三个传输层不带来任何新语义。
+2. **审批这一入口 MCP 进程结构上够不到**：未决审批不跨 owner 重启存活（reconcile 失效全部
+   未决审批），而一个目录只有一个 owner、内核不提供跨进程 attach。MCP server 进程要么自己
+   当 owner（宿主窗口就不能再拥有该目录），要么只能作 Observer 且够不到活宿主的未决审批——
+   后者只剩只读查询（`mailbox` / `audit`）与 `wake`，仍是 CLI 的子集。
+3. **身份绑定要单独一轮**：`SenderRole` 由会话种类推导、入口不能自封身份（§13.7）；MCP
+   客户端身份到内核会话需要一层映射与拒绝策略，不是包一层协议就能安全成立的。
+4. **成本与攻击面不划算**：workspace 里没有任何 MCP server 依赖（无 SDK），手写 JSON-RPC
+   帧与工具分发解析器必须按敌意输入设计（截断、超长、嵌套、声明尺寸撒谎——见 AGENTS §17），
+   这是一个新的攻击面，换来的能力是 0。
+
+**后续计划与触发条件**（不是「以后再说」，而是明确的前置条件）：当宿主提供**进程内
+Observer 通道**（宿主 owner + 第二个 Observer 会话 + 进程内 IPC）之后，才在其上包一层 stdio
+MCP server，tools 映射到与 CLI 相同的 `operator::execute`，身份与审计沿用内核会话；届时
+§13.15 的对称性要求对 MCP 入口同样成立——每条 tool 调用恰好一条 `EntryAudited`，被拒调用
+同样 `allowed=false` 可查。在此之前，仓库里**不**存在任何 MCP server。

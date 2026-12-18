@@ -1435,7 +1435,22 @@ impl Kernel {
     /// Human verdict on a NeedsReview dispatch (P0.2: the ONLY way unknown
     /// executions leave review — never automatic). Callable by the run's
     /// control session or by an observer command addressing this dispatch.
+    ///
+    /// One audit line per call, written only once the verdict is settled: a
+    /// line emitted before the verdict is applied would record an acceptance
+    /// the log may never show (§13.15).
     pub fn resolve_review(
+        &self,
+        session: &SessionHandle,
+        dispatch: &DispatchId,
+        verdict: ReviewVerdict,
+    ) -> Result<(), KernelError> {
+        let result = self.apply_review_verdict(session, dispatch, verdict);
+        self.audit(session, "resolve_review", dispatch.to_string(), &result);
+        result
+    }
+
+    fn apply_review_verdict(
         &self,
         session: &SessionHandle,
         dispatch: &DispatchId,
@@ -1464,7 +1479,6 @@ impl Kernel {
         // anything: an answer or instruction still in flight is now late.
         self.invalidate_questions_for_dispatch(dispatch, "review resolved");
         self.drop_messages_for_dispatch(dispatch, "review resolved");
-        self.audit_ok(session, "resolve_review", dispatch.to_string());
 
         match verdict {
             ReviewVerdict::ConfirmedExited => {
@@ -1670,6 +1684,9 @@ impl Kernel {
     /// Answer a pending approval. `grant_version` must match the record's
     /// current version; stale versions are rejected so revoked grants cannot
     /// be resurrected by late answers.
+    ///
+    /// Any live session may answer — the record is the authorization — and a
+    /// refusal is audited exactly like an acceptance (§13.15).
     pub fn respond_approval(
         &self,
         session: &SessionHandle,
@@ -1677,10 +1694,8 @@ impl Kernel {
         grant_version: u64,
         allow: bool,
     ) -> Result<(), KernelError> {
-        let _ = session; // any live session may answer; the record is the auth
         let now = now_ms();
-        let (reply, decision, appended) = {
-            let mut store = self.inner.store.lock().unwrap();
+        let applied = self.with_store(|store| {
             let rec = store.approval(approval).ok_or(ApprovalError::NotFound(approval.clone()))?;
             approvals::check_answer(rec, grant_version, now)?;
             let decision = if allow { ApprovalDecision::Allow } else { ApprovalDecision::Deny };
@@ -1700,14 +1715,16 @@ impl Kernel {
                 approval: approval.clone(),
                 decision: format!("{decision:?}"),
             })?;
-            (sender, reply, appended)
-        };
-        if let Some(tx) = reply {
-            let _ = tx.send(decision);
-        }
-        self.inner.bus.publish(&appended);
-        self.audit_ok(session, "respond_approval", approval.to_string());
-        Ok(())
+            Ok::<_, KernelError>((sender, reply, appended))
+        });
+        let result = applied.map(|(sender, reply, appended)| {
+            if let Some(tx) = sender {
+                let _ = tx.send(reply);
+            }
+            self.inner.bus.publish(&appended);
+        });
+        self.audit(session, "respond_approval", approval.to_string(), &result);
+        result
     }
 
     /// Revoke an approval (P0.3): the record becomes `Invalidated`, its

@@ -1422,6 +1422,149 @@ fn every_entry_point_records_its_identity_and_its_refusals() {
     std::fs::remove_dir_all(&work).ok();
 }
 
+/// §13.15: a refused answer is as visible in the durable log as an accepted
+/// one — one `EntryAudited` line per call, whichever way the kernel decided.
+#[test]
+fn a_refused_approval_answer_is_audited_like_an_accepted_one() {
+    let dir = tmpdir("audit-approval");
+    let f = factory();
+    f.push_script(vec![
+        FakeStep::Ask(ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: None,
+            description: "write file".into(),
+        }),
+        FakeStep::Emit(vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "wrote".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ]),
+    ]);
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let obs = k.observer_session();
+    let work = tmpdir("work-audit-approval");
+    let (_run, task) = run_task(&k, &ctl, &work, "audit-approval");
+    k.dispatch(&ctl, &task, IdempotencyKey::new("d-audit-approval")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&obs).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&obs)[0].clone();
+
+    // Refused: a stale version cannot resurrect a grant.
+    let err = k
+        .respond_approval(&obs, &appr.id, appr.grant_version + 1, true)
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Approval(ApprovalError::StaleApproval { .. })), "{err}");
+    // Refused: an id that was never persisted.
+    let err = k.respond_approval(&obs, &ApprovalId::new(), 0, true).unwrap_err();
+    assert!(matches!(err, KernelError::Approval(ApprovalError::NotFound(_))), "{err}");
+    // Allowed.
+    k.respond_approval(&obs, &appr.id, appr.grant_version, true).unwrap();
+    // Refused: an approval is answered exactly once.
+    let err = k
+        .respond_approval(&obs, &appr.id, appr.grant_version, true)
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Approval(ApprovalError::NotPending(_))), "{err}");
+
+    let audits: Vec<(bool, Option<String>)> = k
+        .events_since(EventCursor(0))
+        .iter()
+        .filter_map(|e| match &e.event {
+            KernelEvent::EntryAudited { op, allowed, reason, .. } if op == "respond_approval" => {
+                Some((*allowed, reason.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audits.len(), 4, "one audit line per call: {audits:?}");
+    assert_eq!(audits.iter().filter(|(allowed, _)| *allowed).count(), 1);
+    let refused: Vec<&(bool, Option<String>)> = audits.iter().filter(|(allowed, _)| !*allowed).collect();
+    assert_eq!(refused.len(), 3, "{audits:?}");
+    assert!(refused.iter().all(|(_, reason)| reason.is_some()), "{audits:?}");
+    assert!(
+        refused.iter().any(|(_, reason)| reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("version mismatch"))),
+        "{audits:?}"
+    );
+
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// §13.15: the verdict's audit line follows the verdict. A line written before
+/// the verdict is applied would record an acceptance the log may never show.
+#[test]
+fn a_review_verdict_is_audited_after_it_is_durable_and_refusals_are_audited_too() {
+    let dir = tmpdir("audit-review");
+    let f = factory();
+    f.push_script(unconfirmable());
+    let k = open(&dir, f);
+    let ctl = k.control_session();
+    let obs = k.observer_session();
+    let work = tmpdir("work-audit-review");
+    let (_run, task) = run_task(&k, &ctl, &work, "audit-review");
+    let d = k.dispatch(&ctl, &task, IdempotencyKey::new("d-audit-review")).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::Running,
+        Duration::from_secs(3)
+    ));
+    k.cancel_dispatch(&ctl, &d).unwrap();
+    assert!(wait_for(
+        || k.get_dispatch(&d).unwrap().status == DispatchStatus::NeedsReview,
+        Duration::from_secs(5)
+    ));
+
+    // Refused: no such dispatch.
+    let err = k
+        .resolve_review(&obs, &DispatchId::new(), ReviewVerdict::ConfirmedExited)
+        .unwrap_err();
+    assert!(matches!(err, KernelError::NotFound(_)), "{err}");
+    // Allowed: an observer records the verdict on a run it does not own.
+    k.resolve_review(&obs, &d, ReviewVerdict::ConfirmedExited).unwrap();
+    // Refused: the verdict is already recorded.
+    let err = k.resolve_review(&obs, &d, ReviewVerdict::ConfirmedExited).unwrap_err();
+    assert!(matches!(err, KernelError::NotUnderReview { .. }), "{err}");
+
+    let events = k.events_since(EventCursor(0));
+    let verdict_seq = events
+        .iter()
+        .find(|e| matches!(&e.event, KernelEvent::ReviewResolved { dispatch, .. } if *dispatch == d))
+        .expect("the verdict must be in the log")
+        .seq;
+    let audits: Vec<(u64, bool, Option<String>)> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            KernelEvent::EntryAudited { op, allowed, reason, .. } if op == "resolve_review" => {
+                Some((e.seq, *allowed, reason.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audits.len(), 3, "one audit line per call: {audits:?}");
+    let accepted = audits
+        .iter()
+        .find(|(_, allowed, _)| *allowed)
+        .expect("the accepted verdict is audited");
+    assert!(
+        accepted.0 > verdict_seq,
+        "the audit line must follow the verdict: audit {} vs verdict {verdict_seq}",
+        accepted.0
+    );
+    let refused: Vec<&(u64, bool, Option<String>)> =
+        audits.iter().filter(|(_, allowed, _)| !*allowed).collect();
+    assert_eq!(refused.len(), 2, "{audits:?}");
+    assert!(refused.iter().all(|(_, _, reason)| reason.is_some()), "{audits:?}");
+
+    drop(k);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
 // ---------- one question takes exactly one answer ----------
 
 #[test]
