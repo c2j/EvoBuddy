@@ -10,6 +10,12 @@
 //!
 //! The kernel owns every rule (identity binding, idempotency, refusal codes);
 //! this module only sequences calls and prints what they returned.
+//!
+//! This is the kernel control plane's only external entry. An MCP transport is
+//! a settled no (docs §13.16): it would be a second transport for exactly
+//! these calls, and a separate process cannot reach a live owner's pending
+//! approvals. A stdio MCP server maps onto this module only after the host
+//! grows an in-process observer channel.
 
 use eb_kernel::*;
 use serde_json::{json, Value};
