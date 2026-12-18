@@ -1174,21 +1174,13 @@ button.eb-tab-close:hover {
   font-weight: 600;
 }
 
-/* 32x32 add-tab button, radius 8px. */
-button.eb-detail-add {
-  background: none;
-  border-width: 0;
-  box-shadow: none;
-  padding: 0;
-  min-width: 32px;
-  min-height: 32px;
-  border-radius: 8px;
-  color: @eb_text_secondary;
-  font-size: 16px;
-}
-
-button.eb-detail-add:hover {
-  background-color: @bg_hover_light;
+/* The hairline between two groups of panel-header controls: the three page
+   toggles, the window actions, and the overflow. The controls themselves are
+   all `button.eb-icon` carrying a 20px mark, so the row is one family. */
+separator.eb-detail-group-separator {
+  background-color: @border_strong;
+  min-width: 1px;
+  margin: 0 2px;
 }
 
 /* Editor toolbar: 579x72, `padding: 0 16px`, 8px gap, hairline underneath. */

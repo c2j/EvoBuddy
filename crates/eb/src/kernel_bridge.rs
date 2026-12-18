@@ -2130,7 +2130,20 @@ mod tests {
         let second = bridge.submit(request("second", &second_dir));
 
         // Cancel one attempt mid-stream; the other must run to its own end.
-        std::thread::sleep(Duration::from_millis(120));
+        // Mid-stream means after the worker has started, so wait for the note
+        // it writes before it streams instead of sleeping a fixed 120ms: on a
+        // loaded machine that sleep can land before the worker thread has run
+        // at all, and the result-isolation assertions below would then fail on
+        // an empty directory rather than on anything about isolation.
+        let started_by = Instant::now() + Duration::from_secs(20);
+        while !first_dir.join("agent-note.txt").exists() {
+            assert!(
+                Instant::now() < started_by,
+                "the first worker never wrote its note into {}",
+                first_dir.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         bridge.cancel(first);
 
         let deadline = Instant::now() + Duration::from_secs(20);

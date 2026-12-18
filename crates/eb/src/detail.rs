@@ -359,6 +359,53 @@ fn rebuild(view: &Rc<RefCell<ArtifactView>>) {
     }
 }
 
+/// One panel-header control: a 32x32 ghost button carrying a 20px mark from
+/// the generated icon set. Every control in the header goes through this, so
+/// the row stays one family — same size, same weight, same hover.
+fn header_action(icon: &str, tooltip: &str) -> gtk::Button {
+    let button = flat_button("eb-icon");
+    button.set_valign(gtk::Align::Center);
+    button.set_tooltip_text(Some(tooltip));
+    button.add(&crate::icons::named(icon, 20, "eb-glyph"));
+    button
+}
+
+/// The hairline between two groups of header controls.
+fn group_separator() -> gtk::Widget {
+    let separator = gtk::Separator::new(gtk::Orientation::Vertical);
+    class(&separator, "eb-detail-group-separator");
+    separator.upcast()
+}
+
+/// The overflow menu: the two global UI-plugin launchers. They open a plugin
+/// surface anchored on the panel, so they are not panel actions and do not
+/// belong in the panel's own action row.
+fn plugin_menu(button: &gtk::Button, plugin: &Rc<dyn Fn(&'static str)>) {
+    let popover = gtk::Popover::new(Some(button));
+    popover.set_position(gtk::PositionType::Bottom);
+    class(&popover, "eb-menu");
+    let column = vbox(0);
+    class(&column, "eb-menu-body");
+    for (label, id) in [
+        ("主题 UI 插件", "ui-theme"),
+        ("反馈 UI 插件", "ui-message-feedback"),
+    ] {
+        let row = flat_button("eb-menu-item");
+        row.add(&text(label, "eb-menu-item-label"));
+        let plugin = plugin.clone();
+        let popover = popover.clone();
+        row.connect_clicked(move |_| {
+            popover.popdown();
+            plugin(id);
+        });
+        column.pack_start(&row, false, false, 0);
+    }
+    popover.add(&column);
+    column.show_all();
+    hide_from_show_all(&popover);
+    popover.popup();
+}
+
 pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
     let root = vbox(0);
     class(&root, "eb-detail");
@@ -390,7 +437,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
     // 120px minimum and the strip clips the tabs to nothing.
     header.pack_start(&tabs_scroll, true, true, 0);
 
-    let add = icon_button("+", "eb-detail-add", "New tab");
+    // Every control in this row is one 20px mark from the generated icon set,
+    // so the header cannot mix a PNG mark with a 13px text glyph again — that
+    // mix is what made the row read as two unrelated families.
+    let add = header_action("plus", "New tab");
     attach_notice(&add, contribs.notice("detail.new_tab"));
     header.pack_start(&add, false, false, 0);
 
@@ -398,33 +448,29 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
     actions.set_valign(gtk::Align::Center);
     header.pack_end(&actions, false, false, 0);
 
-    let theme_plugin = icon_button("◐", "eb-icon", "Open theme UI plugin");
-    theme_plugin.connect_clicked({
-        let plugin = wiring.plugin.clone();
-        move |_| plugin("ui-theme")
-    });
-    actions.pack_start(&theme_plugin, false, false, 0);
-
-    let feedback_plugin = icon_button("✦", "eb-icon", "Open feedback UI plugin");
-    feedback_plugin.connect_clicked({
-        let plugin = wiring.plugin.clone();
-        move |_| plugin("ui-message-feedback")
-    });
-    actions.pack_start(&feedback_plugin, false, false, 0);
-
-    let expand = icon_button("⤢", "eb-icon", "Give the panel the whole window");
+    // The window-level group and the overflow are built here and packed with
+    // the page toggles below, once `view` exists: the row reads
+    // [pages] | [window] | [overflow], left to right.
+    let expand = header_action("expand", "Give the panel the whole window");
     expand.connect_clicked({
         let expand = wiring.expand.clone();
         move |_| expand()
     });
-    actions.pack_start(&expand, false, false, 0);
 
-    let close = icon_button("▥", "eb-icon", "Hide artifact panel");
+    let close = header_action("collapse", "Hide artifact panel");
     close.connect_clicked({
         let close = wiring.close.clone();
         move |_| close()
     });
-    actions.pack_start(&close, false, false, 0);
+
+    // The two UI-plugin launchers are global, not panel actions — they open a
+    // plugin surface anchored on the panel — so they sit behind one overflow
+    // control instead of standing in the panel's own action row.
+    let overflow = header_action("chevron-down", "More");
+    overflow.connect_clicked({
+        let plugin = wiring.plugin.clone();
+        move |button| plugin_menu(button, &plugin)
+    });
 
     root.pack_start(&header, false, false, 0);
 
@@ -490,7 +536,7 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
     // body between the artifact strip and the V1 registry list; the rebuild
     // uses the data the last `fill`/`fill_files` cached, so no store round
     // trip is needed for the switch itself.
-    let files_toggle = icon_button("≡", "eb-icon", "Task files");
+    let files_toggle = header_action("menu", "Task files");
     files_toggle.connect_clicked({
         let view = Rc::downgrade(&view);
         move |_| {
@@ -504,11 +550,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
             rebuild_current(&view);
         }
     });
-    actions.pack_start(&files_toggle, false, false, 0);
 
     // The V3 delivery page toggle: the panel's fourth page. Marking, binding
     // and exporting all live behind it.
-    let delivery_toggle = icon_button("⤓", "eb-icon", "Delivery");
+    let delivery_toggle = header_action("share", "Delivery");
     delivery_toggle.connect_clicked({
         let view = Rc::downgrade(&view);
         move |_| {
@@ -521,11 +566,10 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
             rebuild_current(&view);
         }
     });
-    actions.pack_start(&delivery_toggle, false, false, 0);
 
     // The V2 review page toggle: the panel's third page, beside the files
     // toggle. Switching back leaves through the same button.
-    let review_toggle = icon_button("✓", "eb-icon", "Change review");
+    let review_toggle = header_action("check", "Change review");
     review_toggle.connect_clicked({
         let view = Rc::downgrade(&view);
         move |_| {
@@ -538,7 +582,18 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Detail {
             rebuild_current(&view);
         }
     });
+
+    // The row, left to right: the three panel pages, then the window-level
+    // actions, then the overflow. The `+` is its own group on the far side of
+    // the tab strip, which already separates it from everything here.
+    actions.pack_start(&files_toggle, false, false, 0);
+    actions.pack_start(&delivery_toggle, false, false, 0);
     actions.pack_start(&review_toggle, false, false, 0);
+    actions.pack_start(&group_separator(), false, false, 0);
+    actions.pack_start(&expand, false, false, 0);
+    actions.pack_start(&close, false, false, 0);
+    actions.pack_start(&group_separator(), false, false, 0);
+    actions.pack_start(&overflow, false, false, 0);
 
     Detail {
         root,

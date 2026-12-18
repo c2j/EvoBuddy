@@ -1087,11 +1087,27 @@ fn terminal_run_refuses_new_tasks_and_dispatches() {
     let ctl = k.control_session();
     let work = tmpdir("work-terminal");
     let (run, task) = run_task(&k, &ctl, &work, "tr");
-    k.dispatch(&ctl, &task, IdempotencyKey::new("d-tr")).unwrap();
+    let first = k.dispatch(&ctl, &task, IdempotencyKey::new("d-tr")).unwrap();
     assert!(wait_for(
         || k.run(&run).unwrap().status == RunStatus::Completed,
         Duration::from_secs(5)
     ));
+    // A completed run has not necessarily released its directory: a worker
+    // keeps it until its exit is proven, and admission into a directory still
+    // held by a live worker is refused. Wait for that release — the dispatch
+    // below is into the same directory.
+    assert!(
+        wait_for(
+            || {
+                let record = k.get_dispatch(&first).unwrap();
+                let worker = k.worker(&record.worker).unwrap();
+                !record.status.holds_resources() && worker.status == WorkerStatus::Exited
+            },
+            Duration::from_secs(5)
+        ),
+        "the finished turn never released {}",
+        work.display()
+    );
 
     // `Completed` is terminal: new work needs a new run, never a silent
     // append to a finished one.
@@ -1101,7 +1117,8 @@ fn terminal_run_refuses_new_tasks_and_dispatches() {
     ));
     let run2 = k.create_run(&ctl, "g2", IdempotencyKey::new("run-tr2")).unwrap();
     let t2 = k.add_task(&ctl, &run2, task_spec(&work), IdempotencyKey::new("t-tr3")).unwrap();
-    assert!(k.dispatch(&ctl, &t2, IdempotencyKey::new("d-tr3")).is_ok());
+    let refused = k.dispatch(&ctl, &t2, IdempotencyKey::new("d-tr3"));
+    assert!(refused.is_ok(), "the new run must dispatch: {refused:?}");
     drop(k);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&work).ok();

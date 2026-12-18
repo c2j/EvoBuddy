@@ -418,6 +418,9 @@ mod tests {
     /// text the model reads keeps the exit-code line.
     #[test]
     fn run_command_is_a_collapsed_group_with_the_output_inside() {
+        // The composer permission mode is process-global: hold the router's
+        // test lock for as long as this test depends on the mode it sets.
+        let _guard = crate::router::mode_test_lock();
         let (sink, stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();

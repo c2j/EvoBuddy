@@ -546,6 +546,10 @@ mod tests {
         sink: eb_api::AgentSink,
         stream: &eb_api::AgentStream,
     ) -> (String, Vec<eb_api::model::Block>) {
+        // A write, delete or command tool is gated on the process-global
+        // composer permission mode, which parallel tests in other modules
+        // write; hold the router's test lock for the call.
+        let _guard = crate::router::mode_test_lock();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
         let mut ask =
@@ -651,6 +655,7 @@ mod tests {
 
     #[test]
     fn todo_write_emits_a_plan_and_reports_progress() {
+        let _guard = crate::router::mode_test_lock();
         let (sink, stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
@@ -686,6 +691,9 @@ mod tests {
 
     #[test]
     fn background_commands_start_poll_and_die() {
+        // `run_command` is gated on the process-global composer permission
+        // mode; hold the router's test lock while this test depends on it.
+        let _guard = crate::router::mode_test_lock();
         let (sink, _stream) = eb_api::AgentSink::channel();
         let mut consent = ToolConsent::default();
         let mut jobs = JobTable::default();
