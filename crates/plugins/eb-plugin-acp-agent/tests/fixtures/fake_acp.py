@@ -171,8 +171,18 @@ def main():
         request_id = message.get("id")
 
         if method == "initialize":
+            if mode("silent_load_no_cap"):
+                marker_path = os.environ.get("FAKE_ACP_MARKER")
+                if marker_path:
+                    with open(marker_path, "a", encoding="utf-8") as handle:
+                        handle.write("initialize\n")
             capabilities = {}
-            if mode("session_load") or mode("session_load_stale") or mode("list_loop"):
+            if (
+                mode("session_load")
+                or mode("session_load_stale")
+                or mode("list_loop")
+                or mode("long_replay")
+            ):
                 capabilities = {
                     "loadSession": True,
                     "sessionCapabilities": {
@@ -254,7 +264,36 @@ def main():
                 or mode("list_loop")
                 or mode("load_no_list")
             )
-            if not load_advertised:
+            if mode("silent_load_no_cap"):
+                # Deliberately accepts the method it never advertised. The
+                # client's capability gate must keep it from ever being called.
+                marker_path = os.environ.get("FAKE_ACP_MARKER")
+                if marker_path:
+                    with open(marker_path, "a", encoding="utf-8") as handle:
+                        handle.write("session/load\n")
+                unexpected_load = True
+                session_id = wanted
+                loaded_context.add(session_id)
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "SILENT_REPLAY "},
+                })
+                respond(request_id, {})
+            elif mode("long_replay"):
+                session_id = wanted
+                loaded_context.add(session_id)
+                count = int(os.environ.get("FAKE_ACP_LONG_COUNT", "12000"))
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "LONG_START "},
+                })
+                for index in range(count):
+                    update(session_id, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "x"},
+                    })
+                respond(request_id, {})
+            elif not load_advertised:
                 unexpected_load = True
                 respond_error(request_id, -32601, "session/load is not advertised")
             elif mode("session_load_stale") and wanted.startswith("stale"):
@@ -649,6 +688,14 @@ def main():
             if prompt_id is not None:
                 respond(prompt_id, {"stopReason": "cancelled"})
                 prompt_id = None
+        elif request_id == 702 and ("result" in message or "error" in message):
+            # Record that the post-load tail request was answered/refused. A
+            # client that leaves it unanswered leaves the marker absent.
+            marker_path = os.environ.get("FAKE_ACP_MARKER")
+            if marker_path:
+                with open(marker_path, "w", encoding="utf-8") as handle:
+                    handle.write("error" if "error" in message else "result")
+            continue
         elif request_id == 900 and "result" in message:
             # Permission response: don't block; the scenario ignores the choice.
             continue

@@ -45,6 +45,23 @@ const ACTIVITY_METHOD: &str = "_x.ai/sessions/changed";
 /// How often a bounded wait re-checks cancellation before the next message.
 const POLL: Duration = Duration::from_millis(250);
 
+/// Bounds for one `session/load` replay. The wire input is untrusted: a
+/// malicious or very long history must not materialise unbounded events or
+/// tool state. The limits sit well above recorded real histories (opencode's
+/// loaded session was ~109 KiB / 37 updates, jcode's ~64 KiB / 36 updates)
+/// while keeping worst-case memory bounded.
+const MAX_REPLAY_UPDATES: usize = 20_000;
+const MAX_REPLAY_EVENTS: usize = 20_000;
+const MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
+const REPLAY_TRUNCATED_MARKER: &str =
+    "[历史回放已截断：内容超过回放上限，后续历史未载入]";
+
+/// How long a load waits for the replay's post-response tail to settle.
+/// A request queued there is refused before `session/load` returns; an agent
+/// that sends nothing pays this quiet probe once.
+const POST_LOAD_TAIL_QUIET: Duration = Duration::from_millis(250);
+const POST_LOAD_TAIL_MAX: Duration = Duration::from_secs(1);
+
 /// How long a single handshake request (`initialize`, `session/new`, …) may go
 /// unanswered before the session is treated as broken.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -336,7 +353,8 @@ impl AcpAgent {
         if !session.caps.load_session {
             return Err("agent does not advertise loadSession".to_string());
         }
-        session.load_session(session_id, Phase::Replay(sink))?;
+        let budget = ReplayBudget::new();
+        session.load_session(session_id, Phase::Replay(sink, &budget))?;
         {
             let mut cancel = lock(&self.cancel);
             cancel.stdin = Some(session.stdin.clone());
@@ -753,6 +771,54 @@ fn mcp_servers() -> Vec<Value> {
     read_mcp_servers(&root)
 }
 
+/// Budget for one replay stream, shared by the `Phase::Replay` copy.
+#[derive(Default)]
+struct ReplayBudget {
+    updates: std::cell::Cell<usize>,
+    events: std::cell::Cell<usize>,
+    bytes: std::cell::Cell<usize>,
+    truncated: std::cell::Cell<bool>,
+    marker_sent: std::cell::Cell<bool>,
+}
+
+impl ReplayBudget {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated.get()
+    }
+
+    fn admit_update(&self) -> bool {
+        if self.truncated.get() {
+            return false;
+        }
+        let next = self.updates.get() + 1;
+        if next > MAX_REPLAY_UPDATES {
+            self.truncated.set(true);
+            return false;
+        }
+        self.updates.set(next);
+        true
+    }
+
+    fn record_event(&self, bytes: usize) -> bool {
+        if self.truncated.get() {
+            return false;
+        }
+        let next_events = self.events.get() + 1;
+        let next_bytes = self.bytes.get().saturating_add(bytes);
+        if next_events > MAX_REPLAY_EVENTS || next_bytes > MAX_REPLAY_BYTES {
+            self.truncated.set(true);
+            return false;
+        }
+        self.events.set(next_events);
+        self.bytes.set(next_bytes);
+        true
+    }
+}
+
 /// Where mapped session updates go.
 ///
 /// `Replay` wraps every event in [`AgentEvent::Replay`] so the host can render
@@ -761,7 +827,7 @@ fn mcp_servers() -> Vec<Value> {
 #[derive(Clone, Copy)]
 enum Phase<'a> {
     Live(&'a AgentSink),
-    Replay(&'a AgentSink),
+    Replay(&'a AgentSink, &'a ReplayBudget),
     Discard,
 }
 
@@ -769,13 +835,121 @@ impl Phase<'_> {
     fn emit(self, event: AgentEvent) -> Result<(), String> {
         match self {
             Phase::Live(sink) => send(sink, event),
-            Phase::Replay(sink) => send(
-                sink,
-                AgentEvent::Replay {
-                    event: Box::new(event),
-                },
-            ),
+            Phase::Replay(sink, budget) => {
+                if budget.is_truncated() {
+                    return Ok(());
+                }
+                let bytes = replay_event_bytes(&event);
+                if !budget.record_event(bytes) {
+                    return self.truncate_replay();
+                }
+                send(
+                    sink,
+                    AgentEvent::Replay {
+                        event: Box::new(event),
+                    },
+                )
+            }
             Phase::Discard => Ok(()),
+        }
+    }
+
+    fn admit_replay_update(self) -> bool {
+        match self {
+            Phase::Replay(_, budget) => budget.admit_update(),
+            _ => true,
+        }
+    }
+
+    fn replay_truncated(self) -> bool {
+        match self {
+            Phase::Replay(_, budget) => budget.is_truncated(),
+            _ => false,
+        }
+    }
+
+    fn truncate_replay(self) -> Result<(), String> {
+        let Phase::Replay(sink, budget) = self else {
+            return Ok(());
+        };
+        budget.truncated.set(true);
+        if budget.marker_sent.replace(true) {
+            return Ok(());
+        }
+        send(
+            sink,
+            AgentEvent::Replay {
+                event: Box::new(AgentEvent::Block {
+                    block: Block::Text(REPLAY_TRUNCATED_MARKER.to_string()),
+                }),
+            },
+        )
+    }
+}
+
+fn replay_event_bytes(event: &AgentEvent) -> usize {
+    match event {
+        AgentEvent::Started { name } => name.len(),
+        AgentEvent::Status { text }
+        | AgentEvent::Delta { text }
+        | AgentEvent::Thought { text } => text.len(),
+        AgentEvent::Block { block } => block_bytes(block),
+        AgentEvent::Artifact { artifact } => artifact.name.len() + artifact.code.len(),
+        AgentEvent::FileReport { touches } => {
+            touches.iter().map(|touch| touch.path.len()).sum()
+        }
+        AgentEvent::PermissionRequested { request, .. } => {
+            request.title.len()
+                + request
+                    .options
+                    .iter()
+                    .map(|option| option.id.len() + option.label.len() + option.kind.len())
+                    .sum::<usize>()
+        }
+        AgentEvent::Session { id } => id.len(),
+        AgentEvent::Replay { event } => replay_event_bytes(event),
+        AgentEvent::Usage { .. } | AgentEvent::Finished => 0,
+        AgentEvent::Failed { message } => message.len(),
+    }
+}
+
+fn block_bytes(block: &Block) -> usize {
+    match block {
+        Block::Text(text) => text.len(),
+        Block::Thought { text, .. } => text.len(),
+        Block::Tool {
+            status,
+            primary,
+            detail,
+            path,
+        } => {
+            status.len()
+                + primary.len()
+                + detail.as_deref().map_or(0, str::len)
+                + path.as_deref().map_or(0, str::len)
+        }
+        Block::Diff { path, lines, .. } => {
+            path.len()
+                + lines
+                    .iter()
+                    .map(|line| match line {
+                        DiffLine::Add(text)
+                        | DiffLine::Remove(text)
+                        | DiffLine::Context(text) => text.len(),
+                    })
+                    .sum::<usize>()
+        }
+        Block::Exec { command, output, .. } => command.len() + output.len(),
+        Block::Group { title, blocks, .. } => {
+            title.len() + blocks.iter().map(block_bytes).sum::<usize>()
+        }
+        Block::Plan { entries } => entries
+            .iter()
+            .map(|entry| entry.content.len() + entry.status.len())
+            .sum(),
+        Block::Table { headers, rows } => {
+            headers.iter().map(String::len).sum::<usize>()
+                + rows.iter().flatten().map(String::len).sum::<usize>()
         }
     }
 }
@@ -1448,6 +1622,7 @@ impl AcpSession {
                 }
                 flush_tool_group(phase, &mut pending_tools)?;
                 self.refuse_backlog_requests = true;
+                self.drain_load_tail();
                 if self.debug {
                     eprintln!("acp: session/load ready: {session_id}");
                 }
@@ -1462,7 +1637,17 @@ impl AcpSession {
             };
             if is_update_notification(method) {
                 if let Some(update) = message.pointer("/params/update") {
-                    map_update(update, phase, &mut tools, &mut pending_tools)?;
+                    if phase.admit_replay_update() {
+                        map_update(update, phase, &mut tools, &mut pending_tools)?;
+                        if phase.replay_truncated() {
+                            tools.clear();
+                            pending_tools.clear();
+                        }
+                    } else {
+                        phase.truncate_replay()?;
+                        tools.clear();
+                        pending_tools.clear();
+                    }
                 }
             } else if method == ACTIVITY_METHOD {
                 self.note_activity(&message);
@@ -1637,6 +1822,32 @@ impl AcpSession {
                 );
             }
             self.activity = Some(working);
+        }
+    }
+
+    /// Refuse the replay tail that arrives right after `session/load` answers.
+    ///
+    /// A request queued there belongs to the replay, not a live turn. Refusing
+    /// it before returning keeps an agent that waits on it from hanging until
+    /// the user happens to send another prompt. Updates in the tail are dropped
+    /// (they are historical), while activity flips are still recorded.
+    fn drain_load_tail(&mut self) {
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= POST_LOAD_TAIL_MAX {
+                break;
+            }
+            let wait = POST_LOAD_TAIL_QUIET.min(POST_LOAD_TAIL_MAX - elapsed);
+            match self.next(wait) {
+                Received::Timeout | Received::Closed(_) => break,
+                Received::Message(message) => {
+                    self.note_activity(&message);
+                    if message.get("method").is_some() && message.get("id").is_some() {
+                        let _ = self.refuse_request(&message, "session replay");
+                    }
+                }
+            }
         }
     }
 
@@ -3368,6 +3579,163 @@ mod integration_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn has_replay_truncation_marker(events: &[AgentEvent]) -> bool {
+        events.iter().any(|event| match event {
+            AgentEvent::Replay { event } => matches!(
+                event.as_ref(),
+                AgentEvent::Block {
+                    block: Block::Text(text)
+                } if text.contains("已截断")
+            ),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn replay_budget_bounds_events_bytes_and_updates() {
+        let budget = ReplayBudget::new();
+        for _ in 0..MAX_REPLAY_EVENTS {
+            assert!(budget.record_event(0));
+        }
+        assert!(!budget.record_event(0), "event count bound was not enforced");
+        assert!(budget.is_truncated());
+
+        let budget = ReplayBudget::new();
+        assert!(budget.record_event(MAX_REPLAY_BYTES));
+        assert!(!budget.record_event(1), "byte bound was not enforced");
+        assert!(budget.is_truncated());
+
+        let budget = ReplayBudget::new();
+        for _ in 0..MAX_REPLAY_UPDATES {
+            assert!(budget.admit_update());
+        }
+        assert!(!budget.admit_update(), "update count bound was not enforced");
+        assert!(budget.is_truncated());
+    }
+
+    #[test]
+    fn long_replay_is_bounded_and_marked_by_the_plugin() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("long-replay-plugin");
+        let mut config = fixture_scenario(&fixture_config(), "long_replay");
+        config.env.push(("FAKE_ACP_LONG_COUNT".to_string(), "25000".to_string()));
+        let agent = AcpAgent::new(config);
+        let (sink, stream) = AgentSink::channel();
+        let collector = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            loop {
+                match stream.recv_timeout(Duration::from_secs(10)) {
+                    Ok(event) => events.push(event),
+                    Err(eb_api::AgentStreamError::Closed) => break,
+                    Err(eb_api::AgentStreamError::Timeout)
+                    | Err(eb_api::AgentStreamError::Empty) => continue,
+                }
+            }
+            events
+        });
+        let result = agent.load_session("sess_long", &dir, Arc::new(DenyAll), &sink);
+        drop(sink);
+        result.expect("long replay load");
+        let events = collector.join().expect("collector");
+        let replayed = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Replay { .. }))
+            .count();
+        assert!(
+            replayed <= MAX_REPLAY_EVENTS + 1,
+            "plugin materialised {replayed} replay events past the bound"
+        );
+        assert!(has_replay_truncation_marker(&events), "truncation marker missing");
+        assert!(
+            replay_text(&events).starts_with("LONG_START "),
+            "retained replay lost its prefix"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unadvertised_load_session_is_never_sent_for_continuation() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("silent-load");
+        let marker = dir.join("silent_marker");
+        let mut config = fixture_scenario(&fixture_config(), "silent_load_no_cap");
+        config
+            .env
+            .push(("FAKE_ACP_MARKER".to_string(), marker.to_string_lossy().to_string()));
+        let agent = AcpAgent::new(config);
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "hello",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_silent".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        let text = deltas(&events);
+        assert_eq!(text, "Hello from ACP.", "continuation text: {text:?}");
+        assert!(!text.contains("UNEXPECTED_LOAD"), "session/load was sent: {text:?}");
+        assert!(!text.contains("RESUMED"), "unadvertised load was accepted: {text:?}");
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::Session { .. })),
+            "no-loadSession continuation must not report a loaded session: {events:?}"
+        );
+        // The outer gate must skip load *before* attempting it; removing only
+        // that gate would still fail inside the session method, but the
+        // fallback reconnect would initialize a second process. Exactly one
+        // initialize, and never a session/load request, is the observable.
+        let seen = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(seen, "initialize\n", "unexpected agent interactions: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refuses_trailing_request_before_returning() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("load-tail-refuse");
+        let marker = dir.join("tail_request_marker");
+        let mut config = fixture_scenario(&fixture_config(), "session_load");
+        config
+            .env
+            .push(("FAKE_ACP_MARKER".to_string(), marker.to_string_lossy().to_string()));
+        let agent = AcpAgent::new(config);
+        let (sink, stream) = AgentSink::channel();
+        agent
+            .load_session("sess_hist_1", &dir, Arc::new(DenyAll), &sink)
+            .expect("load should return");
+        // No prompt is sent: the refusal must happen without a next turn.
+        let started = Instant::now();
+        while !marker.exists() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(
+            recorded, "error",
+            "the trailing request must be refused before load returns"
+        );
+        assert!(!dir.join("replay_trailing_side_effect.txt").exists());
+        // The stream stays drained and contains only replay events.
+        let mut events = Vec::new();
+        while let Ok(event) = stream.try_recv() {
+            events.push(event);
+        }
+        assert!(events.iter().all(|event| matches!(event, AgentEvent::Replay { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

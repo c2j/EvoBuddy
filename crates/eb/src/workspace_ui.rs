@@ -2,10 +2,22 @@
 
 use gtk::prelude::*;
 
-use crate::model::{Store, WorkspaceState};
+use crate::model::{Block, DiffLine, Store, WorkspaceState};
 use crate::shell::Refresher;
 use crate::sidebar::WorkspaceAction;
 use crate::widgets::{class, text};
+
+/// Hard bounds on one `session/load` replay materialised into a transcript.
+///
+/// The replay stream comes from an external agent and is untrusted. Recorded
+/// real histories for #42 were ~109 KiB / 37 updates (opencode) and ~64 KiB /
+/// 36 updates (jcode), so 10,000 events and 4 MiB of payload leave orders of
+/// magnitude of headroom while keeping a malicious history's memory and
+/// persisted task bounded (a few MiB, not an unbounded vector).
+const MAX_REPLAY_EVENTS: usize = 10_000;
+const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+const REPLAY_TRUNCATED_MARKER: &str =
+    "[历史回放已截断：内容超过回放上限，后续历史未载入]";
 
 /// WorkBuddy-style "+ New Workspace": ask for a name, create
 /// `<default storage path>/<name>`, and select it.
@@ -726,19 +738,128 @@ fn collect_loaded_events(
             let _ = done_tx.send(result);
         })
         .map_err(|error| format!("spawn session load worker: {error}"))?;
-    let mut events = Vec::new();
+    let mut collector = ReplayCollector::new();
     loop {
         match stream.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(event) => events.push(event),
+            Ok(event) => collector.push(event),
             Err(eb_api::AgentStreamError::Timeout)
             | Err(eb_api::AgentStreamError::Empty) => continue,
             Err(eb_api::AgentStreamError::Closed) => break,
         }
     }
     match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(Ok(())) => Ok(events),
+        Ok(Ok(())) => Ok(collector.finish()),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("session load worker did not report a result".to_string()),
+    }
+}
+
+/// Bounded sink for a replay stream. Once either cap is exceeded the rest of
+/// the stream is drained and dropped (the producer must not block), and one
+/// explicit marker is appended so the transcript never silently loses history.
+struct ReplayCollector {
+    events: Vec<eb_api::AgentEvent>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl ReplayCollector {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, event: eb_api::AgentEvent) {
+        if self.truncated {
+            return;
+        }
+        let bytes = replay_event_bytes(&event);
+        if self.events.len() >= MAX_REPLAY_EVENTS
+            || self.bytes.saturating_add(bytes) > MAX_REPLAY_BYTES
+        {
+            self.truncated = true;
+            self.events.push(eb_api::AgentEvent::Replay {
+                event: Box::new(eb_api::AgentEvent::Block {
+                    block: Block::Text(REPLAY_TRUNCATED_MARKER.to_string()),
+                }),
+            });
+            return;
+        }
+        self.events.push(event);
+        self.bytes += bytes;
+    }
+
+    fn finish(self) -> Vec<eb_api::AgentEvent> {
+        self.events
+    }
+}
+
+fn replay_event_bytes(event: &eb_api::AgentEvent) -> usize {
+    use eb_api::AgentEvent;
+    match event {
+        AgentEvent::Started { name } => name.len(),
+        AgentEvent::Status { text } | AgentEvent::Delta { text } | AgentEvent::Thought { text } => {
+            text.len()
+        }
+        AgentEvent::Block { block } => block_bytes(block),
+        AgentEvent::Artifact { artifact } => artifact.name.len() + artifact.code.len(),
+        AgentEvent::FileReport { touches } => touches.iter().map(|touch| touch.path.len()).sum(),
+        AgentEvent::PermissionRequested { request, .. } => {
+            request.title.len()
+                + request
+                    .options
+                    .iter()
+                    .map(|option| option.id.len() + option.label.len() + option.kind.len())
+                    .sum::<usize>()
+        }
+        AgentEvent::Session { id } => id.len(),
+        AgentEvent::Replay { event } => replay_event_bytes(event),
+        AgentEvent::Usage { .. } | AgentEvent::Finished => 0,
+        AgentEvent::Failed { message } => message.len(),
+    }
+}
+
+fn block_bytes(block: &Block) -> usize {
+    match block {
+        Block::Text(text) => text.len(),
+        Block::Thought { text, .. } => text.len(),
+        Block::Tool {
+            status,
+            primary,
+            detail,
+            path,
+        } => {
+            status.len()
+                + primary.len()
+                + detail.as_deref().map_or(0, str::len)
+                + path.as_deref().map_or(0, str::len)
+        }
+        Block::Diff { path, lines, .. } => {
+            path.len()
+                + lines
+                    .iter()
+                    .map(|line| match line {
+                        DiffLine::Add(text)
+                        | DiffLine::Remove(text)
+                        | DiffLine::Context(text) => text.len(),
+                    })
+                    .sum::<usize>()
+        }
+        Block::Exec { command, output, .. } => command.len() + output.len(),
+        Block::Group { title, blocks, .. } => {
+            title.len() + blocks.iter().map(block_bytes).sum::<usize>()
+        }
+        Block::Plan { entries } => entries
+            .iter()
+            .map(|entry| entry.content.len() + entry.status.len())
+            .sum(),
+        Block::Table { headers, rows } => {
+            headers.iter().map(String::len).sum::<usize>()
+                + rows.iter().flatten().map(String::len).sum::<usize>()
+        }
     }
 }
 
@@ -1008,4 +1129,113 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|time| time.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eb_plugin_acp_agent::{AcpAgent, AcpConfig, TailPolicy};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eb-workspace-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixture_agent(scenario: &str, extra_env: Vec<(String, String)>) -> Arc<AcpAgent> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py");
+        let mut env = vec![("FAKE_ACP_SCENARIO".to_string(), scenario.to_string())];
+        env.extend(extra_env);
+        Arc::new(AcpAgent::new(AcpConfig {
+            program: "python3".to_string(),
+            args: vec![fixture.to_string_lossy().to_string()],
+            cwd: std::env::temp_dir(),
+            auto_approve: false,
+            name: "test".to_string(),
+            debug: false,
+            env,
+            auth_method: None,
+            tail: TailPolicy::default(),
+            log: None,
+        }))
+    }
+
+    fn has_truncation_marker(events: &[eb_api::AgentEvent]) -> bool {
+        events.iter().any(|event| match event {
+            eb_api::AgentEvent::Replay { event } => matches!(
+                event.as_ref(),
+                eb_api::AgentEvent::Block {
+                    block: Block::Text(text)
+                } if text.contains("已截断")
+            ),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn long_replay_is_truncated_with_an_explicit_marker() {
+        if !python_available() {
+            eprintln!("skipping workspace replay test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("long-replay");
+        let agent = fixture_agent(
+            "long_replay",
+            vec![("FAKE_ACP_LONG_COUNT".to_string(), "12000".to_string())],
+        );
+        let events = collect_loaded_events(agent, "sess_long", &dir).expect("load");
+        let replayed = events
+            .iter()
+            .filter(|event| matches!(event, eb_api::AgentEvent::Replay { .. }))
+            .count();
+        assert!(
+            replayed <= MAX_REPLAY_EVENTS + 1,
+            "replay materialised {replayed} events past the bound {MAX_REPLAY_EVENTS}"
+        );
+        assert!(has_truncation_marker(&events), "truncation marker missing");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                eb_api::AgentEvent::Replay { event }
+                    if matches!(event.as_ref(), eb_api::AgentEvent::Delta { text } if text == "LONG_START ")
+            )),
+            "the retained prefix should still contain the start of history"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_collector_enforces_its_byte_budget() {
+        let mut collector = ReplayCollector::new();
+        let chunk = "a".repeat(MAX_REPLAY_BYTES / 2);
+        for _ in 0..3 {
+            collector.push(eb_api::AgentEvent::Replay {
+                event: Box::new(eb_api::AgentEvent::Delta { text: chunk.clone() }),
+            });
+        }
+        let events = collector.finish();
+        assert!(events.len() <= 3, "byte budget did not stop the collector");
+        assert!(has_truncation_marker(&events), "byte-limit marker missing");
+    }
 }
