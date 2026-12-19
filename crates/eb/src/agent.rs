@@ -1867,6 +1867,7 @@ mod tests {
             origin: None,
             plan_item_id: None,
             dispatch_queued: false,
+            adopted: false,
             cross_workspace: false,
         }
     }

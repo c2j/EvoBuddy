@@ -552,15 +552,20 @@ pub struct TaskSnap {
     /// A turn recovered mid-dispatch. It stays open until a kernel review
     /// verdict writes the outcome back to the host task.
     pub interrupted: bool,
+    /// A review verdict adopted the still-running dispatch. Such a snapshot
+    /// is no longer open for carryover: approving the same work again would
+    /// run a second attempt beside the adopted one.
+    pub adopted: bool,
     pub plan_item_id: Option<String>,
     pub excerpt: String,
 }
 
 impl TaskSnap {
     /// A snapshot the next plan must pick up again: a turn is still running,
-    /// failed, queued, or was interrupted by a host crash.
+    /// failed, queued, or was interrupted by a host crash. An adopted
+    /// dispatch is excluded: it must not be dispatched a second time.
     fn open(&self) -> bool {
-        self.streaming || self.failed || self.queued || self.interrupted
+        !self.adopted && (self.streaming || self.failed || self.queued || self.interrupted)
     }
 }
 
@@ -624,6 +629,7 @@ pub fn snapshots(tasks: &[Task], workspaces: &[Workspace]) -> Vec<TaskSnap> {
                 failed,
                 queued: task.dispatch_queued,
                 interrupted,
+                adopted: task.adopted,
                 plan_item_id: task.plan_item_id.clone(),
                 excerpt,
             }
@@ -1907,6 +1913,7 @@ mod tests {
             failed,
             queued: false,
             interrupted: false,
+            adopted: false,
             plan_item_id: None,
             excerpt: format!("notes for {title}"),
         }
@@ -2577,6 +2584,14 @@ mod tests {
         skipped.approved = false;
         skipped.skipped = true;
         assert!(should_carry(&skipped, &[interrupted_clone(&skipped.id)]));
+
+        // An adopted still-running link is not carried: approving it again
+        // would dispatch a second attempt beside the adopted one.
+        let mut adopted = interrupted_clone(&old.id);
+        adopted.adopted = true;
+        assert!(finished_link(&old.id, &[adopted.clone()]));
+        assert!(!should_carry(&old, &[adopted.clone()]));
+        assert!(!should_carry(&skipped, &[adopted]));
     }
 
     fn interrupted_clone(item_id: &str) -> TaskSnap {
@@ -2893,5 +2908,151 @@ mod tests {
         assert_eq!(plan.items[0].risk, "high");
         assert!(plan.summary.contains("Still open 1"));
         bridge.shutdown();
+    }
+
+    /// A StillRunning verdict adopts the old dispatch: the host must not carry
+    /// the item into the next plan (no parallel second dispatch), and a
+    /// restart must re-assert the adoption without asking the user again.
+    #[test]
+    fn still_running_adoption_does_not_carry_or_reask_after_restart() {
+        let dir = temp_dir("still-running");
+        let _guard = DirGuard::push(dir.clone());
+        let day = 10_000 * 86_400;
+        let slot = day + 510 * 60;
+        std::fs::write(
+            dir.join("scheduled.json"),
+            serde_json::json!([{
+                "id": "job-1",
+                "kind": "plan",
+                "title": "Daily",
+                "daily_minutes": 510,
+                "next_run_at": slot,
+                "deadline_minutes": 45,
+                "suggest": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        tick_at(&dir, slot, 0, &[snap("Fix login", slot - 10, true)]);
+        let plan_id = plans()[0].id.clone();
+        assert_eq!(decide(&plan_id, DecisionKind::All), 1);
+        let item_id = plans()[0].items[0].id.clone();
+        mark_started(&item_id);
+        assert!(dispatch_queue().is_empty());
+
+        let mut app = crate::model::App::new();
+        let index = crash_task(
+            &mut app,
+            "Fix login",
+            "repair the login bug",
+            Some(item_id.clone()),
+            slot - 20,
+        );
+        assert_eq!(crate::state::mark_interrupted(&mut app.tasks), 1);
+
+        let kernel_dir = dir.join("kernel");
+        let work_dir = dir.join("work");
+        let dispatch = seed_crashed_kernel(&kernel_dir, &work_dir, &item_id);
+        let bridge = crate::kernel_bridge::KernelBridge::open_in(
+            &kernel_dir,
+            std::sync::Arc::new(SilentSource),
+            std::sync::Arc::new(crate::agent::AgentRuntime::new()),
+        )
+        .expect("open the bridge on the crashed kernel");
+        let reply = wait_until(|| {
+            for request in bridge.take_host_requests() {
+                match request {
+                    crate::kernel_bridge::HostRequest::Review {
+                        dispatch: asked,
+                        reply,
+                        ..
+                    } => {
+                        assert_eq!(asked, dispatch);
+                        return Some(reply);
+                    }
+                    other => panic!("unexpected host request {}", other.label()),
+                }
+            }
+            None
+        });
+        reply
+            .send(crate::kernel_bridge::ReviewChoice::StillRunning)
+            .unwrap();
+        let resolution = wait_until(|| bridge.take_review_resolutions().into_iter().next());
+        assert_eq!(resolution.dispatch, dispatch);
+        assert_eq!(resolution.plan_item_id.as_deref(), Some(item_id.as_str()));
+        assert_eq!(
+            resolution.choice,
+            crate::kernel_bridge::ReviewChoice::StillRunning
+        );
+        assert_eq!(
+            bridge.kernel().get_dispatch(&dispatch).unwrap().status,
+            eb_kernel::DispatchStatus::Running
+        );
+
+        // The host marks the item adopted; it is no longer open or carried.
+        assert!(crate::state::apply_review_resolution(
+            &mut app.tasks,
+            &resolution
+        ));
+        assert!(app.tasks[index].adopted);
+        let after = snapshots(&app.tasks, &app.workspaces);
+        assert!(after[0].adopted);
+        assert!(!after[0].open());
+
+        let next = next_daily_run(slot, 510, 0);
+        let events = tick_at(&dir, next, 0, &after);
+        assert!(matches!(&events[0], Tick::PlanReady { items: 0, .. }));
+        let plan = plans().into_iter().last().unwrap();
+        assert!(
+            plan.items.is_empty(),
+            "adopted work must not be carried into the next plan"
+        );
+        assert_eq!(decide(&plan.id, DecisionKind::All), 0);
+        assert!(
+            dispatch_queue().is_empty(),
+            "approving the next plan must not queue a second attempt"
+        );
+
+        // Restart on the same kernel directory: reconcile sees the dispatch
+        // again, but the host must keep the adoption silently.
+        bridge.shutdown();
+        drop(bridge);
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kernel_dir.join("owner.lock").exists() {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "the first bridge never released its owner lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let restarted = crate::kernel_bridge::KernelBridge::open_in(
+            &kernel_dir,
+            std::sync::Arc::new(SilentSource),
+            std::sync::Arc::new(crate::agent::AgentRuntime::new()),
+        )
+        .expect("reopen the bridge after a restart");
+        assert!(
+            restarted.take_host_requests().is_empty(),
+            "an adopted dispatch must not be asked again after restart"
+        );
+        let again = wait_until(|| restarted.take_review_resolutions().into_iter().next());
+        assert_eq!(again.dispatch, dispatch);
+        assert_eq!(
+            again.choice,
+            crate::kernel_bridge::ReviewChoice::StillRunning
+        );
+        assert_eq!(again.plan_item_id.as_deref(), Some(item_id.as_str()));
+        assert!(restarted.take_host_requests().is_empty());
+        restarted.shutdown();
+        drop(restarted);
+
+        let store = eb_kernel::Store::open(&kernel_dir).unwrap();
+        assert_eq!(
+            store.state.dispatches.len(),
+            1,
+            "there must be no second dispatch beside the adopted attempt"
+        );
+        assert_eq!(store.state.dispatches[0].id, dispatch);
     }
 }

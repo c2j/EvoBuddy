@@ -162,8 +162,9 @@ PlanItem          单条计划任务：title, source(昨日未完成|计划新�
 DispatchSession   派发的后台会话：session_id, plan_item_id, status, result  ← 回流数据源
 ```
 
-宿主会话侧：`Turn::Agent` 新增 `interrupted: bool`（serde 默认 false，旧 `tasks.json` 兼容）；
-内核侧不改 schema，关联 id 放在既有的 `TaskSpec.meta`（`eb.plan_item_id`），供审核裁决回写。
+宿主会话侧：`Turn::Agent` 新增 `interrupted: bool`，`Task` 新增 `adopted: bool`（serde 默认 false，
+旧 `tasks.json` 兼容）；内核侧不改 schema，关联 id 放在既有的 `TaskSpec.meta`（`eb.plan_item_id`），
+供审核裁决回写。
 
 派发的会话与普通会话同库记录（复用现有任务记录），保证次日汇总可读。
 
@@ -175,7 +176,8 @@ DispatchSession   派发的后台会话：session_id, plan_item_id, status, resu
 4. **微调记忆**：详情里点"保存为模板偏好"把 Agent/工作区/提示词微调写回任务模板。
 5. **幂等**：同一 PlanItem 不会重复派发（派发后锁定 session_id）；重复点击批准去重。
 6. **崩溃恢复不静默丢弃**：宿主重启把恢复出的 streaming turn 标为 `interrupted`（`status=Interrupted`，侧栏按 Failed 呈现，不显示完成）；计划快照把中断视为 open，`should_carry` 让未完成（已批准或已开始）条目继续顺延，不再出现「既未重派也未结转」的悬空窗口。
-7. **与内核 NeedsReview 联动**：宿主提交时把 `plan_item_id` 写进 `TaskSpec.meta.eb`；内核 reconcile 提起审核、宿主 `review` 裁决成功后产生 `ReviewResolution`，Runner 在下一轮计划前回写对应中断会话：`ConfirmedExited`/`Abandon` 清除中断并记为未完成失败（仍结转），`StillRunning` 保留中断且不标失败。
+7. **与内核 NeedsReview 联动**：宿主提交时把 `plan_item_id` 写进 `TaskSpec.meta.eb`；内核 reconcile 提起审核、宿主 `review` 裁决成功后产生 `ReviewResolution`，Runner 在下一轮计划前回写对应中断会话：`ConfirmedExited`/`Abandon` 清除中断并记为未完成失败（仍结转）；`StillRunning` 保留中断（侧栏仍按 Failed 呈现）、写 `Task.adopted=true`、不标 `failure_unseen`，该条目视为已采纳、`TaskSnap::open()` 为 false，不再结转也不出现在下一计划（否则批准后会与仍在运行的旧 dispatch 并行双派发）。桥接层把已采纳的 dispatch id 原子写入内核目录旁的 `review-adopted.json`；重启 reconcile 再次看到该 dispatch 时直接按 `StillRunning` 复述裁决、不重复弹审核框，宿主回写也因 `adopted` 幂等。
+8. **状态文件原子落盘与损坏拒绝**：`state::save` 用同目录唯一临时文件（`0600` 排他创建）+ `write_all`/`sync_all` + `rename` 原子替换 `tasks.json`/`workspaces.json`，写失败保留旧文件；`load_readable()` 对损坏/截断的 JSON 返回错误，GUI 启动弹窗并以退出码 2 拒绝启动（不生成计划），headless `--run-due` 同样拒绝执行。
 
 ## 7. 待商榷（开放问题）
 

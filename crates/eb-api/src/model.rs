@@ -158,6 +158,10 @@ pub struct Task {
     pub plan_item_id: Option<String>,
     /// The agent has not been started; the row is waiting for a free slot.
     pub dispatch_queued: bool,
+    /// A kernel review verdict confirmed this task's dispatch is still
+    /// running and the host adopted it. Schedule carryover must not dispatch
+    /// the same work again while that attempt exists.
+    pub adopted: bool,
     /// A cross-workspace run binds to no workspace and searches every
     /// agent's and custom model's conversations.
     pub cross_workspace: bool,
@@ -482,6 +486,7 @@ impl App {
             origin: None,
             plan_item_id: None,
             dispatch_queued: false,
+            adopted: false,
             cross_workspace: false,
         });
 
@@ -540,6 +545,7 @@ impl App {
             origin: Some("dispatched".into()),
             plan_item_id: None,
             dispatch_queued: true,
+            adopted: false,
             cross_workspace: false,
         });
         Some(index)
@@ -555,6 +561,7 @@ impl App {
         }
         let task = self.tasks.get_mut(index)?;
         task.meta = "now".to_string();
+        task.adopted = false;
         task.turns.push(Turn::User {
             text: text.to_string(),
             // Unix seconds as text; the renderer formats it date-aware
@@ -1416,6 +1423,7 @@ mod tests {
             origin: None,
             plan_item_id: None,
             dispatch_queued: false,
+            adopted: false,
         }
     }
 

@@ -173,6 +173,9 @@ struct Shared {
     host_tx: Sender<HostRequest>,
     host_rx: Mutex<Receiver<HostRequest>>,
     reviewed: Mutex<HashSet<String>>,
+    /// Dispatches the user already adopted as still running. Persisted beside
+    /// the kernel state so a restart re-asserts adoption without asking again.
+    adopted: Mutex<HashSet<String>>,
     review_resolutions: Mutex<Vec<ReviewResolution>>,
     next_token: AtomicU64,
     stop: AtomicBool,
@@ -293,6 +296,23 @@ impl Shared {
             .and_then(|value| value.as_str())
             .map(str::to_string)
     }
+
+    fn remember_adopted(&self, dispatch: &DispatchId) {
+        let mut adopted = self.adopted.lock().unwrap();
+        if !adopted.insert(dispatch.to_string()) {
+            return;
+        }
+        let mut ids: Vec<String> = adopted.iter().cloned().collect();
+        ids.sort();
+        let Ok(bytes) = serde_json::to_vec_pretty(&ids) else {
+            return;
+        };
+        if let Err(error) = crate::state::write_atomic(&adopted_reviews_path(&self.dir), &bytes) {
+            eprintln!(
+                "kernel-bridge: could not persist adopted review {dispatch}: {error}"
+            );
+        }
+    }
 }
 
 /// The host's handle on the kernel. Cheap to clone; every clone talks to the
@@ -322,6 +342,7 @@ impl KernelBridge {
         runtime: Arc<AgentRuntime>,
     ) -> Result<KernelBridge, String> {
         let (host_tx, host_rx) = mpsc::channel();
+        let adopted = load_adopted_reviews(dir);
         let shared = Arc::new(Shared {
             kernel: OnceLock::new(),
             session: Mutex::new(None),
@@ -336,6 +357,7 @@ impl KernelBridge {
             host_tx,
             host_rx: Mutex::new(host_rx),
             reviewed: Mutex::new(HashSet::new()),
+            adopted: Mutex::new(adopted),
             review_resolutions: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -1407,6 +1429,27 @@ fn close_turn(shared: &Shared, dispatch: &DispatchId, token: u64, event: AgentEv
     shared.push_event(token, event);
 }
 
+fn adopted_reviews_path(dir: &Path) -> PathBuf {
+    dir.join("review-adopted.json")
+}
+
+fn load_adopted_reviews(dir: &Path) -> HashSet<String> {
+    match std::fs::read_to_string(adopted_reviews_path(dir)) {
+        Ok(text) => match serde_json::from_str::<Vec<String>>(&text) {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(error) => {
+                eprintln!("kernel-bridge: adopted-review file is unreadable: {error}");
+                HashSet::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(error) => {
+            eprintln!("kernel-bridge: could not read adopted reviews: {error}");
+            HashSet::new()
+        }
+    }
+}
+
 fn ask_review(shared: &Arc<Shared>, dispatch: &DispatchId, reason: &str) {
     if !shared
         .reviewed
@@ -1414,6 +1457,25 @@ fn ask_review(shared: &Arc<Shared>, dispatch: &DispatchId, reason: &str) {
         .unwrap()
         .insert(dispatch.to_string())
     {
+        return;
+    }
+    let adopted = shared
+        .adopted
+        .lock()
+        .unwrap()
+        .contains(dispatch.as_str());
+    if adopted {
+        // The user already adopted this still-running attempt before a
+        // restart. Re-assert the verdict without asking again, so the host
+        // writeback can still heal a crash between verdict and host save.
+        eprintln!(
+            "kernel-bridge: review of {dispatch} was adopted earlier; keeping the adoption"
+        );
+        let shared = shared.clone();
+        let dispatch = dispatch.clone();
+        std::thread::spawn(move || {
+            resolve_review_choice(&shared, &dispatch, ReviewChoice::StillRunning);
+        });
         return;
     }
     let (reply, answer) = mpsc::sync_channel(1);
@@ -1430,35 +1492,42 @@ fn ask_review(shared: &Arc<Shared>, dispatch: &DispatchId, reason: &str) {
         let Ok(choice) = answer.recv() else {
             return;
         };
-        let verdict = match choice {
-            ReviewChoice::ConfirmedExited => ReviewVerdict::ConfirmedExited,
-            ReviewChoice::StillRunning => ReviewVerdict::StillRunning,
-            ReviewChoice::Abandon => ReviewVerdict::Abandon {
-                reason: "the user abandoned the attempt".into(),
-            },
-        };
-        let kernel = shared.kernel();
-        // The verdict lands on an observer session, not on the host's control
-        // one: a review raised by the reconcile belongs to a run whose owner
-        // died with the previous process, and only an observer may address a
-        // run it does not own (P0.1). Closing it cancels nothing.
-        let session = kernel.observer_session();
-        if let Err(error) = kernel.resolve_review(&session, &dispatch, verdict) {
-            eprintln!("kernel-bridge: review of {dispatch} refused: {error}");
-        } else {
-            let plan_item_id = shared.plan_item_of(&dispatch);
-            shared
-                .review_resolutions
-                .lock()
-                .unwrap()
-                .push(ReviewResolution {
-                    dispatch: dispatch.clone(),
-                    plan_item_id,
-                    choice,
-                });
-        }
-        session.close();
+        resolve_review_choice(&shared, &dispatch, choice);
     });
+}
+
+fn resolve_review_choice(shared: &Shared, dispatch: &DispatchId, choice: ReviewChoice) {
+    let verdict = match choice {
+        ReviewChoice::ConfirmedExited => ReviewVerdict::ConfirmedExited,
+        ReviewChoice::StillRunning => ReviewVerdict::StillRunning,
+        ReviewChoice::Abandon => ReviewVerdict::Abandon {
+            reason: "the user abandoned the attempt".into(),
+        },
+    };
+    let kernel = shared.kernel();
+    // The verdict lands on an observer session, not on the host's control
+    // one: a review raised by the reconcile belongs to a run whose owner
+    // died with the previous process, and only an observer may address a
+    // run it does not own (P0.1). Closing it cancels nothing.
+    let session = kernel.observer_session();
+    if let Err(error) = kernel.resolve_review(&session, dispatch, verdict) {
+        eprintln!("kernel-bridge: review of {dispatch} refused: {error}");
+    } else {
+        if choice == ReviewChoice::StillRunning {
+            shared.remember_adopted(dispatch);
+        }
+        let plan_item_id = shared.plan_item_of(dispatch);
+        shared
+            .review_resolutions
+            .lock()
+            .unwrap()
+            .push(ReviewResolution {
+                dispatch: dispatch.clone(),
+                plan_item_id,
+                choice,
+            });
+    }
+    session.close();
 }
 
 fn decode_envelope(shared: &Shared, dispatch: &DispatchId, detail: &str) -> Option<AgentEvent> {

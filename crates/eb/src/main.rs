@@ -672,7 +672,36 @@ fn build_ui(application: &gtk::Application) {
 
     let store = model::store(model::App::new());
     if !selftest::requested() {
-        let mut loaded = state::load();
+        let mut loaded = match state::load_readable() {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                eprintln!("[evobuddy] {message}");
+                eprintln!(
+                    "[evobuddy] the saved tasks are unreadable; refusing to start or generate \
+                     plans from a half-written state file"
+                );
+                let dialog = gtk::MessageDialog::new(
+                    None::<&gtk::Window>,
+                    gtk::DialogFlags::MODAL,
+                    gtk::MessageType::Error,
+                    gtk::ButtonsType::Close,
+                    "EvoBuddy cannot start",
+                );
+                dialog.set_title("EvoBuddy");
+                dialog.format_secondary_text(Some(&format!(
+                    "{message}\n\nThe saved tasks are unreadable. EvoBuddy refuses to start \
+                     or generate plans from a half-written state file."
+                )));
+                dialog.show_all();
+                let unattended = dialog.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                    unattended.response(gtk::ResponseType::Close);
+                });
+                dialog.run();
+                dialog.close();
+                std::process::exit(2);
+            }
+        };
         let recovered = state::mark_interrupted(&mut loaded.tasks);
         let mut app = store.borrow_mut();
         // router.json was read when the host mounted. Keep the composer
@@ -823,6 +852,7 @@ fn build_ui(application: &gtk::Application) {
                 origin: None,
                 plan_item_id: None,
                 dispatch_queued: false,
+                adopted: false,
                 cross_workspace: false,
                 artifact: Some(model::Artifact {
                     name: "demo.py".into(),

@@ -851,7 +851,14 @@ tool 调用映射到与 CLI 相同的 `operator::execute`，身份与审计沿�
   当已完成，`should_carry` 把已批准/已开始的未完成条目（含中断）顺延到下一计划，风险标 high。
   内核侧沿用既有 `NeedsReview`：提交时 `plan_item_id` 写进 `TaskSpec.meta.eb`，审核裁决成功后
   `KernelBridge::take_review_resolutions` 返回 `ReviewResolution`，Runner 回写匹配会话
-  （`ConfirmedExited`/`Abandon` 转 Failed 并保持未完成，`StillRunning` 保留中断）。
+  （`ConfirmedExited`/`Abandon` 转 Failed 并保持未完成，`StillRunning` 保留中断且 `failure_unseen=true`）。
+  `StillRunning` 表示旧 dispatch 仍在运行：宿主置 `Task.adopted=true`（侧栏状态保留中断/Failed），
+  `TaskSnap::open()` 排除 adopted，`should_carry` 不再结转该条目（避免批准下一计划时与旧 attempt
+  并行双派发）；`mark_interrupted` 同步置 `failure_unseen` 供 UI 提示。宿主桥接层把 adopted dispatch
+  id 原子持久化到内核目录 `review-adopted.json`；重启 reconcile 遇到已采纳 dispatch 时静默重放
+  `StillRunning` 裁决并照常发出 `ReviewResolution` 自愈宿主回写，不再弹出审核请求。宿主
+  `state::save` 改为同目录临时文件原子替换（失败保留旧文件），GUI/headless 用 `load_readable()`
+  拒绝启动或从损坏/截断的 `tasks.json` 生成计划（这一轮仍未改 `crates/eb-kernel` 源码）。
 
 ### 13.14 跨入口审计核对与已知缺口
 
