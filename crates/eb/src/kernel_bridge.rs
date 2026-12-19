@@ -637,6 +637,7 @@ fn submit_turn(
                 "allowed_tools": request.context.allowed_tools,
                 "plan_item_id": request.plan_item_id,
                 "session_id": request.context.session_id,
+                "replay_transcript": request.context.replay_transcript,
             }
         }),
     };
@@ -864,6 +865,11 @@ impl AgentFactory for HostFactory {
             .pointer("/eb/session_id")
             .and_then(|value| value.as_str())
             .map(str::to_string);
+        let replay_transcript = spec
+            .meta
+            .pointer("/eb/replay_transcript")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
 
         // Registered before the first event so the pump can attribute every
         // event of this dispatch to its turn.
@@ -886,7 +892,11 @@ impl AgentFactory for HostFactory {
             prompter,
             Some(spec.workdir.clone()),
             route,
-            TurnContext { allowed_tools, session_id },
+            TurnContext {
+                allowed_tools,
+                session_id,
+                replay_transcript,
+            },
         )?;
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1751,8 +1761,13 @@ mod tests {
                     event: Box::new(AgentEvent::Session { id: "sess_replay".into() }),
                 });
                 let sid = context.session_id.unwrap_or_else(|| "missing".into());
+                let transcript = context.replay_transcript.unwrap_or_default();
+                let transcript_seen = transcript.contains("TRANSCRIPT_SHOULD_NOT_AUDIT");
                 let _ = sink.send(AgentEvent::Delta {
-                    text: format!("context={sid} LIVE_SHOULD_AUDIT"),
+                    text: format!(
+                        "context={sid} transcript_len={} transcript_seen={transcript_seen} LIVE_SHOULD_AUDIT",
+                        transcript.len()
+                    ),
                 });
                 let _ = sink.send(AgentEvent::Finished);
             });
@@ -1913,6 +1928,8 @@ mod tests {
         let bridge = bridge(&kernel_dir, Arc::new(SessionEcho));
         let mut request = request("hi", &workdir);
         request.context.session_id = Some("sess_prop".into());
+        let transcript = "User: prior question\nAssistant: prior answer TRANSCRIPT_SHOULD_NOT_AUDIT\n";
+        request.context.replay_transcript = Some(transcript.to_string());
         let token = bridge.submit(request);
         let events = wait_for(&bridge, token, "the turn to settle");
         assert!(
@@ -1920,7 +1937,7 @@ mod tests {
             "{events:?}"
         );
         assert!(
-            events.iter().any(|event| matches!(event, AgentEvent::Delta { text } if text == "context=sess_prop LIVE_SHOULD_AUDIT")),
+            events.iter().any(|event| matches!(event, AgentEvent::Delta { text } if *text == format!("context=sess_prop transcript_len={} transcript_seen=true LIVE_SHOULD_AUDIT", transcript.len()))),
             "{events:?}"
         );
         assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
@@ -1940,6 +1957,10 @@ mod tests {
         assert!(
             !log.contains("REPLAY_SHOULD_NOT_AUDIT"),
             "replay must never enter the kernel audit log: {log}"
+        );
+        assert!(
+            !log.contains("TRANSCRIPT_SHOULD_NOT_AUDIT"),
+            "rebuilt-session transcript must never enter the kernel audit log: {log}"
         );
         assert!(
             !log.contains("replay failure must not settle"),

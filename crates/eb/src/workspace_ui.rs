@@ -14,9 +14,9 @@ use crate::widgets::{class, text};
 /// 36 updates (jcode), so 10,000 events and 4 MiB of payload leave orders of
 /// magnitude of headroom while keeping a malicious history's memory and
 /// persisted task bounded (a few MiB, not an unbounded vector).
-const MAX_REPLAY_EVENTS: usize = 10_000;
-const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
-const REPLAY_TRUNCATED_MARKER: &str =
+pub(crate) const MAX_REPLAY_EVENTS: usize = 10_000;
+pub(crate) const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const REPLAY_TRUNCATED_MARKER: &str =
     "[历史回放已截断：内容超过回放上限，后续历史未载入]";
 
 /// WorkBuddy-style "+ New Workspace": ask for a name, create

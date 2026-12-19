@@ -875,6 +875,8 @@ fn build_ui(application: &gtk::Application) {
                 session_id: None,
                 acp_session_id: None,
                 workspace_id: None,
+                last_workspace_id: None,
+                session_rebuilt: false,
                 usage: None,
             });
             app.route = model::Route::Task(0);

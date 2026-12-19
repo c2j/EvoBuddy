@@ -168,6 +168,11 @@ grok 那行是登录状态下测的：未登录时同一个命令以 1 退出并
 所有槽位都还只发 text prompt——`image`/`embeddedContext` 是 agent 侧声明的能力，
 宿主这侧尚未接上（见「已知限制」）。
 
+workspace/cwd 切换或宿主重启导致 ACP session 重建时按能力分流：声明
+`loadSession` 的槽位优先 `session/load` 保留服务端历史（自动续接的 Replay 仍按
+`Discard` 处理）；未声明（如 grok）或 load 失败回退新 session 时，宿主把有界
+transcript 作为普通 prompt 上下文补发（见「已知限制」）。
+
 
 DeepSeek Harness 走标准 ACP：清单条目 `deepseek` 用 `dsh --profile acp`，会话
 状态在 `~/.dsh`（与 Verre 内置条目一致）。装 Desktop 应用时无需把 `dsh` 加进
@@ -370,7 +375,15 @@ JSON-RPC 生命周期：
   `loadSession` 的 agent（如 grok）保持原行为，不会收到这两个方法。
   任务菜单「Continue Session…」显式载入历史会话时，回放更新经 `map_update` 包装为
   `AgentEvent::Replay`，只写入转录，不触发文件/权限/审计副作用；重启或切换
-  workspace 的自动续接会丢弃回放（`Discard`），失败则回退新建 session。
+  workspace 的自动续接走 `session/load` 时丢弃回放（`Discard`，历史留在 agent
+  服务端），load 失败则回退新建 session。
+  **无 `loadSession` / 新建 session 的补发**：宿主识别 workspace/cwd 变化或恢复后
+  的 session 重建，在 `TurnContext.replay_transcript` 中携带此前可见对话的纯文本
+  （与跨 agent 迁移同一格式，限制 10,000 条事件 / 4 MiB，超出追加
+  `[历史回放已截断：内容超过回放上限，后续历史未载入]`，再按模型上下文窗口截断）。
+  ACP 插件只有在本次确实新建了 session 且未成功 load 时才把它拼到该轮 prompt 前；
+  成功 load 或复用现有 session 时忽略。补发内容是普通 prompt 上下文，不产生
+  `AgentEvent::Replay`、副作用或审计记录。
   **jcode 限制**：jcode 声明 `loadSession` 但未实现 `session/list`（返回
   `-32601`），因此 UI 不伪造列表，改为手动输入 session ID；也不解析 jcode
   私有的本地会话文件。`session/resume`/`session/delete`/`session/close` 未接；

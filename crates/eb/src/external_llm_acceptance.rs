@@ -393,7 +393,7 @@ fn turn(prompt: &str, workspace: &Path, allowed_tools: Option<Vec<String>>) -> T
         prompt: prompt.to_string(),
         workspace: Some(workspace.to_path_buf()),
         route: None,
-        context: TurnContext { allowed_tools, session_id: None },
+        context: TurnContext { allowed_tools, session_id: None, replay_transcript: None },
         legacy_plan: None,
         plan_item_id: None,
     }

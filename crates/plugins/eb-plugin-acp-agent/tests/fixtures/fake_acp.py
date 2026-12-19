@@ -373,6 +373,20 @@ def main():
             requested_session = (message.get("params") or {}).get("sessionId")
             if requested_session:
                 session_id = requested_session
+            if os.environ.get("FAKE_ACP_ECHO_PROMPT") == "1":
+                prompt_blocks = (message.get("params") or {}).get("prompt") or []
+                if isinstance(prompt_blocks, list):
+                    prompt_text = "".join(
+                        block.get("text", "")
+                        for block in prompt_blocks
+                        if isinstance(block, dict)
+                    )
+                else:
+                    prompt_text = str(prompt_blocks)
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "PROMPT[" + prompt_text + "] "},
+                })
             if (
                 mode("tail_busy")
                 or mode("backlog")

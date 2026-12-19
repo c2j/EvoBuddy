@@ -487,6 +487,24 @@ pub fn acp_agent_for_route(
     Ok((router.acp_source(entry), canonical))
 }
 
+/// Whether the live ACP session for `route` would have to be rebuilt for a
+/// turn at `workspace`/`session_id`. Returns `false` for non-ACP routes or
+/// when the router holds no live slot (the host's own restore/workspace
+/// tracking still supplies the rebuild signal).
+pub fn acp_session_will_rebuild(
+    route: &str,
+    workspace: &std::path::Path,
+    session_id: Option<&str>,
+) -> bool {
+    if !route.starts_with("acp") {
+        return false;
+    }
+    let Ok((agent, _)) = acp_agent_for_route(Some(route)) else {
+        return false;
+    };
+    agent.session_will_rebuild(workspace, session_id)
+}
+
 pub fn current() -> RouterConfig {
     router().map(|router| router.config()).unwrap_or_else(load)
 }

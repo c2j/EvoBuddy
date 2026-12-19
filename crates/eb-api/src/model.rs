@@ -120,6 +120,15 @@ pub struct Task {
     /// The Workspace this task belongs to. None means unassigned and shown
     /// under Tasks; the workspace owns the execution root.
     pub workspace_id: Option<String>,
+    /// The Workspace the last turn actually ran in. Compared with the current
+    /// `workspace_id` to sense a workspace/cwd rebuild. Persisted separately
+    /// from `workspace_id` so a workspace switch done while idle is still
+    /// visible on the next turn.
+    pub last_workspace_id: Option<String>,
+    /// Runtime-only: a restored task's external session process is gone, so
+    /// the next turn must offer its transcript when a fresh session is built.
+    /// Never persisted; cleared after the next turn is submitted.
+    pub session_rebuilt: bool,
     /// Per-conversation route override (`acp:opencode`, `acp:grok`, `dsh`,
     /// `custom`). None means the global default.
     pub agent_route: Option<String>,
@@ -475,6 +484,8 @@ impl App {
             session_id: None,
             acp_session_id: None,
             workspace_id: None,
+            last_workspace_id: None,
+            session_rebuilt: false,
             agent_route: None,
             last_route: None,
             expert: None,
@@ -535,6 +546,8 @@ impl App {
             session_id: None,
             acp_session_id: None,
             workspace_id: None,
+            last_workspace_id: None,
+            session_rebuilt: false,
             agent_route: None,
             last_route: None,
             expert: None,
@@ -592,6 +605,8 @@ impl App {
             session_id: None,
             acp_session_id: Some(session_id.to_string()),
             workspace_id,
+            last_workspace_id: None,
+            session_rebuilt: false,
             agent_route: Some(route.to_string()),
             last_route: Some(route.to_string()),
             expert: None,
@@ -1553,6 +1568,8 @@ mod tests {
             session_id: None,
             acp_session_id: None,
             workspace_id: None,
+            last_workspace_id: None,
+            session_rebuilt: false,
             agent_route: None,
             last_route: None,
             expert: None,
