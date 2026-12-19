@@ -135,7 +135,11 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
         let title = hbox(8);
         title.pack_start(
             &ellipsized(
-                &format!("{}（{}）", declarer.claim.display_name, declarer.plugin_id),
+                &format!(
+                    "{}（{}）",
+                    identity::render_display_name(&declarer.claim.display_name),
+                    declarer.plugin_id
+                ),
                 "eb-plugin-name",
             ),
             false,
@@ -155,7 +159,9 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
             &wrap(
                 &format!(
                     "provider: {} · login: {} · 指纹: {}",
-                    declarer.claim.provider, declarer.claim.login, fingerprint_prefix
+                    identity::render_text(&declarer.claim.provider),
+                    identity::render_text(&declarer.claim.login),
+                    fingerprint_prefix
                 ),
                 "eb-skill-source",
             ),

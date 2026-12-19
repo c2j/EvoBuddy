@@ -150,6 +150,50 @@ pub(crate) fn is_nfc(input: &str) -> bool {
     nfc(input) == input
 }
 
+/// Unicode general category Cf (format controls), Unicode 16.0.0 ranges.
+/// Covers bidi overrides/isolates (U+202A–U+202E, U+2066–U+2069), bidi marks
+/// (U+200E/U+200F, U+061C), zero-width characters, BOM, and tag characters.
+/// ZWNJ (U+200C) and ZWJ (U+200D) are join controls for script shaping and
+/// emoji sequences, so they are kept out of render stripping.
+fn is_format_control(cp: u32) -> bool {
+    if matches!(cp, 0x200C | 0x200D) {
+        return false;
+    }
+    matches!(
+        cp,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Remove Unicode Cf format controls. Rendering-layer only: claims and their
+/// fingerprints keep the original bytes (see #84).
+pub(crate) fn strip_format_controls(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| !is_format_control(*ch as u32))
+        .collect()
+}
+
 // Grapheme cluster break classes, matching the numeric table encoding.
 const GCR: u8 = 1;
 const GLF: u8 = 2;

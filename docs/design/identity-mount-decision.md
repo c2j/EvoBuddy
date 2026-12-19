@@ -263,7 +263,8 @@ owner 表示「同意推荐」，细项裁决委托 Coordinator 执行。裁决�
 - 只有同时处于"已登记 + 已启用"的插件才会被读取；禁用/未登记插件的声明不采样。
 - 读取上限：**4096 字节**。先用打开后的文件元数据判定上限，再以 `take(4097)` 有界读取，超限即拒绝；不整读任意大小文件。稀疏/超大文件在元数据阶段即拒，不分配等大内存。
 - Unix 上用 `openat` 逐级打开：根目录与插件目录带 `O_NOFOLLOW | O_DIRECTORY`，`identity.json` 带 `O_NOFOLLOW | O_NONBLOCK`，并检查打开后的句柄是普通文件。符号链接（根、插件目录或 `identity.json` 本身）、目录、FIFO/设备文件一律拒绝为"非普通文件/符号链接"，不跟随、不阻塞。
-- 缺失、空文件、非 UTF-8、截断/非法 JSON、非对象、字段类型错误、未知字段、重复字段、字段超限、控制字符、非 NFC 序列、超限文件、符号链接/非普通文件均按"声明不存在"处理：不 panic、不渲染、账户行为不受影响，并在宿主日志与有界审计缓冲中各留一条含 plugin id、原因与时间的记录（同 id 同结果去重，不随每次刷新刷屏）。
+- 缺失、空文件、非 UTF-8、截断/非法 JSON、非对象、字段类型错误、未知字段、重复字段、字段超限、Cc 控制字符、非 NFC 序列、超限文件、符号链接/非普通文件均按"声明不存在"处理：不 panic、不渲染、账户行为不受影响，并在宿主日志与有界审计缓冲中各留一条含 plugin id、原因与时间的记录（同 id 同结果去重，不随每次刷新刷屏）。Cf 格式控制符不在解析期拒绝，只在渲染层剥离（见 §12.5/§12.6）。
+- 字段级拒因由自定义 `Deserialize`（`DeclarationParse`）以结构化 `RejectReason` 分类，不匹配 serde 的错误文本（#84）；语法错误仍统一归为 `InvalidJson`。
 - 日志不包含登录名以外的凭据信息；当前 `login` 仅为自述显示字段，不会写入日志/审计；日志内容只含 plugin id、事件名、指纹或拒绝原因码。
 
 ### 12.2 声明 Schema
@@ -273,8 +274,8 @@ owner 表示「同意推荐」，细项裁决委托 Coordinator 执行。裁决�
 | 字段 | 约束 |
 |---|---|
 | `provider` | 1–32 字符，仅 `[A-Za-z0-9_.-]` |
-| `display_name` | 非空且非纯空白；不得含 Unicode 控制字符；必须为 NFC；≤64 个扩展字素簇 |
-| `login` | 非空；不得含 Unicode 控制字符；必须为 NFC；≤128 字符 |
+| `display_name` | 非空且非纯空白；不得含 Unicode Cc 控制字符；必须为 NFC；≤64 个扩展字素簇（Cf 格式控制符可保留在声明/指纹中，渲染层剥离） |
+| `login` | 非空；不得含 Unicode Cc 控制字符；必须为 NFC；≤128 字符（Cf 同上） |
 
 - 头像类字段（`avatar`、`avatar_url`、`avatarUrl`、`image`）被识别并**忽略**：不解析、不校验、不读取任何 URL/路径、不发起任何网络请求（A9）。其值可以是任意 JSON。
 - 其余未知字段一律拒绝，避免插件把未约定数据夹带进声明。这是本波次对"未知字段"的收紧选择（A10）。
@@ -296,7 +297,7 @@ owner 表示「同意推荐」，细项裁决委托 Coordinator 执行。裁决�
 2. 构造紧凑 UTF-8 JSON，键按字母序固定为 `display_name`、`login`、`provider`，标准 JSON 字符串转义，无多余空白。
 3. 对该字节串计算 SHA-256，输出 64 位小写十六进制。
 
-任何字段变化（含 `provider`/`login` 变化）都会改变指纹，已确认记录随即失效并记录一次 `confirmation_revoked`，需用户重新确认。`avatar*`/`image` 不参与指纹。
+任何字段变化（含 `provider`/`login` 变化）都会改变指纹，已确认记录随即失效并记录一次 `confirmation_revoked`，需用户重新确认。`avatar*`/`image` 不参与指纹。指纹对原声明字段（NFC 归一后）计算，**不剥离 Cf**；渲染层剥离不改变指纹或确认绑定（#84）。
 
 ### 12.4 宿主侧确认/采用状态
 
@@ -313,12 +314,14 @@ owner 表示「同意推荐」，细项裁决委托 Coordinator 执行。裁决�
 
 - 所有状态转移与声明读取在同一个互斥锁内完成；每次状态签名变化（含生命周期直接撤销）递增 generation。侧边栏通过 `render_current` 在同锁内取视图并渲染，不缓存跨事件身份；外部改写声明由 1 秒 generation 轮询触发重绘。
 - 账户行只用文本渲染：头像取显示名首字素（NFC + Unicode 大写），非法回退 `"E"`；不使用任何图片控件。P 态 "E" / "EvoBuddy User"；U 态 tooltip 必含 `由插件 <id> 提供，未验证`；C 态占位符 + tooltip 列出全部声明者，Settings → Identity 顶部横幅同步列出全部声明者。
+- 所有由声明字段派生的渲染文本（账户行显示名/tooltip、冲突横幅与声明者列表、Settings → Identity 行内的显示名/provider/login）都先经 `render_text`/`render_display_name`：剥离 Unicode Cf 格式控制符（bidi 覆盖/隔离、零宽字符、BOM 等；保留字形连接控制 U+200C ZWNJ / U+200D ZWJ，见 §12.6）后再 NFC 归一；剥离后无可见内容时显示名回退占位文案。声明对象、审计状态与指纹均保留原始字节（#84）。
 - V 态保留在 `IdentityState` 枚举中但本波次无生产者。
 
 ### 12.6 Unicode 说明
 
 - 本 crate 不新增依赖；NFC 与 UAX #29 扩展字素簇规则由离线脚本从 Python 3.9 `unicodedata`（Unicode 13.0.0）生成的紧凑表实现（`identity_unicode_tables.rs`），覆盖规范分解/组合、规范排序、CCC 与 Hangul 算法。
 - 字素切分中 GB11 的 `Extended_Pictographic` 采用常见 emoji/符号区间的近似（含 ZWJ 序列与国旗、肤色修饰），足以处理头像首字素与显示名长度上限，但不是完整属性文件。
+- 渲染层 Cf 剥离在 `identity_unicode.rs` 以 Unicode 16.0.0 的 Cf 区间表实现（覆盖 13.0.0 全部及 14/15 新增 U+0890–U+0891、U+13430–U+1343F）；保留 U+200C ZWNJ 与 U+200D ZWJ（文字整形/emoji 序列连接控制，避免破坏既有首字素渲染）。剥离后再做 NFC 归一，因为去掉基字符与组合符之间的 Cf 可能留下非 NFC 序列（AGENTS.md §19）。
 
 ### 12.7 本波次实现选择（相对前文的显式说明）
 
