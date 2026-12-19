@@ -245,6 +245,10 @@ pub struct State {
     /// settle dedup: `settle:{dispatch}` -> outcome already recorded.
     #[serde(default)]
     pub settled: HashMap<String, DispatchOutcome>,
+    /// Controlled per-task worktrees (§6 phase 3); records are kept after
+    /// release so the path -> task/branch/base mapping survives deletion.
+    #[serde(default)]
+    pub worktrees: Vec<crate::worktree::WorktreeRecord>,
 }
 
 // ---------- store ----------
@@ -422,6 +426,17 @@ impl Store {
     }
     pub fn legacy_grant_mut(&mut self, id: &LegacyGrantId) -> Option<&mut LegacyGrantRecord> {
         self.state.legacy_grants.iter_mut().find(|g| &g.id == id)
+    }
+    pub fn worktree(&self, id: &WorktreeId) -> Option<&crate::worktree::WorktreeRecord> {
+        self.state.worktrees.iter().find(|w| &w.id == id)
+    }
+    pub fn worktree_mut(&mut self, id: &WorktreeId) -> Option<&mut crate::worktree::WorktreeRecord> {
+        self.state.worktrees.iter_mut().find(|w| &w.id == id)
+    }
+    pub fn active_worktree_of_task(&self, task: &TaskId) -> Option<&crate::worktree::WorktreeRecord> {
+        self.state.worktrees.iter().find(|w| {
+            &w.task == task && w.status == crate::worktree::WorktreeStatus::Active
+        })
     }
     pub fn message(&self, id: &MessageId) -> Option<&MessageRecord> {
         self.state.messages.iter().find(|m| &m.id == id)

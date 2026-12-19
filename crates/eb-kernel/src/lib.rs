@@ -22,6 +22,7 @@ pub mod sessions;
 pub mod states;
 pub mod store;
 pub mod workdir;
+pub mod worktree;
 
 pub use acp::{AcpConfig, AcpFactory};
 pub use agent::*;
@@ -44,6 +45,7 @@ pub use sessions::{SessionKind, SessionState};
 pub use states::*;
 pub use store::*;
 pub use workdir::*;
+pub use worktree::*;
 
 /// On-disk/protocol schema version recorded in `owner.lock` and `state.json`.
 pub const PROTOCOL_VERSION: u32 = 1;
