@@ -105,7 +105,12 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     let state_for_rescan = state.clone();
     rescan.connect_clicked(move |_| {
         let message = match eb_plugin_ext_loader::rescan() {
-            Ok(changes) => format!("扫描：{}", changes.summary()),
+            Ok(changes) => {
+                for id in &changes.removed {
+                    crate::identity::plugin_unloaded(id);
+                }
+                format!("扫描：{}", changes.summary())
+            }
             Err(reason) => format!("扫描失败：{reason}"),
         };
         *state_for_rescan.notice.borrow_mut() = message;
@@ -226,6 +231,11 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
             } else {
                 eb_plugin_ext_loader::disable(&id)
             };
+            // Disabling revokes the display confirmation before the repaint,
+            // so re-enabling cannot quietly restore a plugin's claimed name.
+            if result.is_ok() && !want {
+                crate::identity::plugin_disabled(&id);
+            }
             *state_for_switch.notice.borrow_mut() = match result {
                 Ok(()) => format!("'{id}' 已{}", if want { "启用" } else { "禁用" }),
                 Err(reason) => format!("操作失败：{reason}"),
@@ -241,7 +251,13 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
         let unload = gtk::Button::with_label("卸载");
         unload.connect_clicked(move |_| {
             let id = id_for_unload.clone();
-            *state_for_unload.notice.borrow_mut() = match eb_plugin_ext_loader::unload(&id) {
+            let result = eb_plugin_ext_loader::unload(&id);
+            if result.is_ok() {
+                // Unload revokes the host-side confirmation record, so a
+                // rescan that re-registers the same id needs a fresh confirm.
+                crate::identity::plugin_unloaded(&id);
+            }
+            *state_for_unload.notice.borrow_mut() = match result {
                 Ok(()) => format!("'{id}' 已卸载；磁盘上的目录仍在，重新扫描会再登记"),
                 Err(reason) => format!("卸载失败：{reason}"),
             };

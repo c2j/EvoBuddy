@@ -81,6 +81,10 @@ pub struct Sidebar {
     /// enabling and disabling need no restart (spec §2.7). The index stays
     /// stable, which is what keeps the route table in step with the rows.
     pub plugin_rows: RefCell<Vec<(usize, String)>>,
+    /// Account row handles the shell repaints from the identity resolver.
+    pub avatar: gtk::Label,
+    pub user_name: gtk::Label,
+    pub user_button: gtk::Button,
 }
 
 /// One row of the task list, flattened from application state.
@@ -140,7 +144,7 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
     scroller.add(&content);
     root.pack_start(&scroller, true, true, 0);
 
-    let footer = footer(contribs, &wiring.account);
+    let (footer, avatar, user_name, user_button) = footer(contribs, &wiring.account);
     root.pack_start(&footer, false, false, 0);
 
     Sidebar {
@@ -152,6 +156,22 @@ pub fn build(wiring: &Wiring, contribs: &Contribs) -> Sidebar {
         nav_list,
         nav: RefCell::new(nav),
         plugin_rows: RefCell::new(plugin_rows(contribs)),
+        avatar,
+        user_name,
+        user_button,
+    }
+}
+
+/// Paint the account row from a resolved identity view. Called inside the
+/// resolver's lock via `identity::render_current`, so the view cannot be stale.
+pub fn apply_identity(sidebar: &Sidebar, view: &crate::identity::IdentityView) {
+    let display = crate::identity::account_display(view);
+    sidebar.avatar.set_text(&display.avatar);
+    sidebar.user_name.set_text(&display.display_name);
+    if display.tooltip.is_empty() {
+        sidebar.user_button.set_tooltip_text(None);
+    } else {
+        sidebar.user_button.set_tooltip_text(Some(&display.tooltip));
     }
 }
 
@@ -440,7 +460,10 @@ pub fn nav_row(value: &str, label: &str, badge: &str) -> gtk::Button {
 
 /// 279x56.5, padding `8px 12px 8px 8px`: the user row (223x40) plus a 32x32
 /// mini-program button.
-fn footer(contribs: &Contribs, account: &std::rc::Rc<dyn Fn(usize)>) -> gtk::Box {
+fn footer(
+    contribs: &Contribs,
+    account: &std::rc::Rc<dyn Fn(usize)>,
+) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Button) {
     let footer = hbox(0);
     class(&footer, "eb-sidebar-footer");
 
@@ -460,8 +483,10 @@ fn footer(contribs: &Contribs, account: &std::rc::Rc<dyn Fn(usize)>) -> gtk::Box
     class(&avatar, "eb-avatar");
 
     row.pack_start(&avatar, false, false, 0);
-    // The product shows the signed-in account here; this is a placeholder.
-    row.pack_start(&text("EvoBuddy User", "eb-user-name"), true, true, 0);
+    // The account row is painted by the identity resolver (placeholder until
+    // a plugin declaration is confirmed, or a future host-verified session).
+    let user_name = text("EvoBuddy User", "eb-user-name");
+    row.pack_start(&user_name, true, true, 0);
     user.add(&row);
 
     footer.pack_start(&user, true, true, 0);
@@ -470,7 +495,7 @@ fn footer(contribs: &Contribs, account: &std::rc::Rc<dyn Fn(usize)>) -> gtk::Box
     attach_notice(&mini, contribs.notice("sidebar.mini_programs"));
     footer.pack_end(&mini, false, false, 0);
 
-    footer
+    (footer, avatar, user_name, user)
 }
 
 // --------------------------------------------------------- dynamic content
