@@ -863,34 +863,6 @@ pub fn default_template() -> &'static str {
     DEFAULT_TEMPLATE
 }
 
-/// A prompt that runs every day at `minutes` past local midnight.
-pub fn add_daily(title: &str, prompt: &str, minutes: u32, scope: &str) {
-    let Some(_lock) = try_lock() else {
-        return;
-    };
-    let now = unix_now();
-    let offset = local_offset_secs(now);
-    let mut jobs = load_jobs();
-    jobs.push(Job {
-        id: fresh_id("job"),
-        kind: "daily".into(),
-        title: title.to_string(),
-        prompt: prompt.to_string(),
-        due_at: 0,
-        daily_minutes: minutes,
-        interval_hours: 0,
-        periodic: None,
-        scope: "task".into(),
-        paused: false,
-        next_run_at: next_daily_run(now, minutes, offset),
-        force: false,
-        deadline_minutes: 45,
-        template: String::new(),
-        suggest: Vec::new(),
-    });
-    save_jobs(&jobs);
-}
-
 /// A prompt that runs every `hours` hours from now.
 pub fn add_interval(title: &str, prompt: &str, hours: u32, scope: &str) {
     let Some(_lock) = try_lock() else {
@@ -907,7 +879,7 @@ pub fn add_interval(title: &str, prompt: &str, hours: u32, scope: &str) {
         daily_minutes: 0,
         interval_hours: hours.clamp(1, 24),
         periodic: None,
-        scope: "task".into(),
+        scope: scope.to_string(),
         paused: false,
         next_run_at: now + u64::from(hours.clamp(1, 24)) * 3600,
         force: false,
@@ -966,7 +938,7 @@ pub fn add_plan_full(
 }
 
 /// A recurring prompt on a weekly/biweekly/monthly/yearly grid.
-pub fn add_periodic(title: &str, prompt: &str, periodic: &Periodic) {
+pub fn add_periodic(title: &str, prompt: &str, periodic: &Periodic, scope: &str) {
     let Some(_lock) = try_lock() else {
         return;
     };
@@ -984,7 +956,7 @@ pub fn add_periodic(title: &str, prompt: &str, periodic: &Periodic) {
         due_at: 0,
         daily_minutes: 0,
         interval_hours: 0,
-        scope: "task".into(),
+        scope: scope.to_string(),
         periodic: Some(periodic.clone()),
         paused: false,
         next_run_at: next,
@@ -3055,4 +3027,82 @@ mod tests {
         );
         assert_eq!(store.state.dispatches[0].id, dispatch);
     }
+
+    #[test]
+    fn interval_and_periodic_constructors_persist_the_requested_scope() {
+        let dir = temp_dir("scope");
+        let _guard = DirGuard::push(dir.clone());
+        add_interval("Hourly cross", "hourly prompt", 2, "cross");
+        let periodic = Periodic {
+            freq: "day".into(),
+            minutes: 0,
+            byday: Vec::new(),
+            bymonthday: Vec::new(),
+            bymonth: 0,
+            anchor_week: 0,
+        };
+        add_periodic("Daily cross", "daily cross prompt", &periodic, "cross");
+        add_periodic("Daily task", "daily task prompt", &periodic, "task");
+        let jobs = load_jobs();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].kind, "interval");
+        assert_eq!(jobs[0].scope, "cross");
+        assert_eq!(jobs[1].kind, "periodic");
+        assert_eq!(jobs[1].scope, "cross");
+        assert_eq!(jobs[2].kind, "periodic");
+        assert_eq!(jobs[2].scope, "task");
+    }
+
+    #[test]
+    fn a_cross_workspace_plan_carries_approved_items_across_plans() {
+        let dir = temp_dir("cross-carry");
+        let day = 10_000 * 86_400;
+        let slot = day + 510 * 60;
+        std::fs::write(
+            dir.join("scheduled.json"),
+            serde_json::json!([{
+                "id": "job-cc",
+                "kind": "plan",
+                "title": "Daily",
+                "daily_minutes": 510,
+                "next_run_at": slot,
+                "deadline_minutes": 45,
+                "scope": "cross",
+                "suggest": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let mut a = snap("Fix repo A", slot - 60, true);
+        a.workspace_id = Some("ws-a".into());
+        a.workspace_name = "repo-a".into();
+        let mut b = snap("Fix repo B", slot - 60, true);
+        b.workspace_id = Some("ws-b".into());
+        b.workspace_name = "repo-b".into();
+        tick_at(&dir, slot, 0, &[a, b]);
+        let _guard = DirGuard::push(dir.clone());
+        let first = plans().pop().unwrap();
+        assert_eq!(first.items.len(), 2);
+        for item in &first.items {
+            assert_eq!(item.workspace_scope, "cross");
+            assert!(item.workspace_id.is_none(), "cross items bind no workspace");
+        }
+        assert_eq!(decide(&first.id, DecisionKind::All), 2);
+
+        let next = slot + 86_400;
+        let events = tick_at(&dir, next, 0, &[]);
+        assert!(
+            matches!(&events[0], Tick::PlanReady { items: 2, .. }),
+            "approved cross-workspace items must carry into the next plan: {events:?}"
+        );
+        let carried = plans().pop().unwrap();
+        assert_eq!(carried.items.len(), 2);
+        for item in &carried.items {
+            assert_eq!(item.source, "carried");
+            assert_eq!(item.workspace_scope, "cross");
+            assert!(item.workspace_id.is_none());
+            assert!(item.workspace_name.is_empty());
+        }
+    }
+
 }

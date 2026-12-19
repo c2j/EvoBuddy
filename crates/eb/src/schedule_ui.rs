@@ -1103,7 +1103,7 @@ fn open_task_dialog(refresh: &Rc<dyn Fn()>, initial: Mode, title: &str) {
                         error.set_text("That recurrence never fires; check the fields.");
                         return;
                     }
-                    schedule::add_periodic(name.trim(), content.trim(), &periodic);
+                    schedule::add_periodic(name.trim(), content.trim(), &periodic, job_scope);
                 }
             }
             Mode::Interval => {
