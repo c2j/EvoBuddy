@@ -103,6 +103,9 @@ while IFS= read -r line; do
         *'"cmd":"boom"'*)
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"boom"}}\n' "$id"
             ;;
+        *'"cmd":"unknown_cmd"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+            ;;
         *'"cmd":"exit"'*)
             exit 0
             ;;

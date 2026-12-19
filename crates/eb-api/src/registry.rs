@@ -8,8 +8,9 @@
 //!
 //! `Since` is a workspace host version lower bound derived from release tags
 //! (see `docs/design/contribution-registry-checklist.md`): `0.4.0` for the M1
-//! contribution points and `0.7.40` for workbenches and the external manifest
-//! keys.
+//! contribution points, `0.7.40` for workbenches and the baseline external
+//! manifest keys, and `0.7.42` (the unreleased tree version when D0 landed;
+//! the first release tag containing it is the real lower bound) for `engines`.
 
 /// How a plugin may deliver a contribution to a point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +221,11 @@ pub const MANIFEST_KEYS: &[ManifestKey] = &[
         layer: ManifestLayer::Backend,
         name: "activation",
         since: "0.7.40",
+    },
+    ManifestKey {
+        layer: ManifestLayer::Root,
+        name: "engines",
+        since: "0.7.42",
     },
 ];
 

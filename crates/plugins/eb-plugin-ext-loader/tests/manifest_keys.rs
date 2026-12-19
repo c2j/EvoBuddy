@@ -52,6 +52,7 @@ fn manifest_keys_match_registry() {
     let mut nav = BTreeSet::new();
     let mut workbench = BTreeSet::new();
     let mut backend = BTreeSet::new();
+    let mut engines = BTreeSet::new();
     let mut unexpected = Vec::new();
 
     for (receiver, key) in literal_calls(source, ".get(\"") {
@@ -66,6 +67,10 @@ fn manifest_keys_match_registry() {
             }
             "be" => {
                 backend.insert(key);
+            }
+            // `engines` is a root key whose own object holds the closed subkey set.
+            "engines" => {
+                engines.insert(key);
             }
             other => unexpected.push(format!("{other}.get(\"{key}\")")),
         }
@@ -93,6 +98,11 @@ fn manifest_keys_match_registry() {
         backend,
         registry_keys(ManifestLayer::Backend),
         "backend keys drifted"
+    );
+    assert_eq!(
+        engines,
+        BTreeSet::from(["evobuddy".to_string()]),
+        "engines subkeys drifted"
     );
     assert_eq!(
         MANIFEST_KEYS.len(),

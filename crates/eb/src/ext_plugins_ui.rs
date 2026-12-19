@@ -63,11 +63,26 @@ fn plugin_phase(phase: &eb_plugin_ext_loader::Phase) -> (&'static str, String) {
 
 /// What the page would draw right now, as one comparable string.
 fn plugin_signature() -> String {
-    eb_plugin_ext_loader::list()
+    let accepted = eb_plugin_ext_loader::list()
         .into_iter()
         .map(|entry| format!("{}:{}:{:?}", entry.id, entry.enabled, entry.phase))
         .collect::<Vec<_>>()
-        .join("|")
+        .join("|");
+    let rejected = eb_plugin_ext_loader::rejected()
+        .into_iter()
+        .map(|item| {
+            format!(
+                "{}:{:?}:{}:{}:{}",
+                item.root.display(),
+                item.id,
+                item.unknown_keys.join(","),
+                item.suggested_action,
+                item.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("{accepted}#{rejected}")
 }
 
 /// A plugin's phase moves on its own — it starts when a workbench opens it and
@@ -133,6 +148,7 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     }
 
     let entries = eb_plugin_ext_loader::list();
+    let rejected = eb_plugin_ext_loader::rejected();
     *state.signature.borrow_mut() = plugin_signature();
     if entries.is_empty() {
         container.pack_start(
@@ -144,9 +160,21 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
             false,
             0,
         );
-        return;
+    } else {
+        fill_table(container, entries, refresher, state);
     }
 
+    if !rejected.is_empty() {
+        fill_rejected(container, rejected);
+    }
+}
+
+fn fill_table(
+    container: &gtk::Box,
+    entries: Vec<eb_plugin_ext_loader::PluginEntry>,
+    refresher: &Refresher,
+    state: &Rc<PageState>,
+) {
     let table = vbox(8);
     let header = hbox(12);
     for (label, width) in [
@@ -273,4 +301,73 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     scroller.add(&table);
     container.pack_start(&scroller, false, false, 0);
+}
+
+fn fill_rejected(container: &gtk::Box, rejected: Vec<eb_plugin_ext_loader::RejectedManifest>) {
+    let wrap = |value: &str, class_name: &str| {
+        let label = text(value, class_name);
+        label.set_line_wrap(true);
+        label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label
+    };
+    container.pack_start(
+        &text(&format!("被拒清单（{}）", rejected.len()), "eb-skill-stats"),
+        false,
+        false,
+        0,
+    );
+    container.pack_start(
+        &text(
+            "以下清单校验未通过，未登记，不占用插件 id；修正后点“重新扫描”会重新校验。",
+            "eb-skill-source",
+        ),
+        false,
+        false,
+        0,
+    );
+    for item in rejected {
+        let row = vbox(2);
+        class(&row, "eb-plugin-rejected");
+        row.pack_start(
+            &wrap(&format!("目录：{}", item.root.display()), "eb-plugin-name"),
+            false,
+            false,
+            0,
+        );
+        if let Some(id) = &item.id {
+            row.pack_start(
+                &wrap(&format!("清单 id：{id}"), "eb-skill-source"),
+                false,
+                false,
+                0,
+            );
+        }
+        if !item.unknown_keys.is_empty() {
+            row.pack_start(
+                &wrap(
+                    &format!("未知键：{}", item.unknown_keys.join("、")),
+                    "eb-skill-source",
+                ),
+                false,
+                false,
+                0,
+            );
+        }
+        row.pack_start(
+            &wrap(
+                &format!("建议：{}", item.suggested_action),
+                "eb-plugin-note",
+            ),
+            false,
+            false,
+            0,
+        );
+        row.pack_start(
+            &wrap(&format!("详情：{}", item.reason), "eb-skill-source"),
+            false,
+            false,
+            0,
+        );
+        container.pack_start(&row, false, false, 0);
+    }
 }
