@@ -456,7 +456,7 @@ pub fn cross_digest(snaps: &[TaskSnap]) -> String {
             },
             snap.agent_route.as_deref().unwrap_or("default agent")
         );
-        let open = snap.streaming || snap.failed || snap.queued;
+        let open = snap.open();
         if let Some(group) = groups.iter_mut().find(|(name, _, _, _)| *name == key) {
             group.1 += 1;
             if open {
@@ -549,8 +549,19 @@ pub struct TaskSnap {
     pub streaming: bool,
     pub failed: bool,
     pub queued: bool,
+    /// A turn recovered mid-dispatch. It stays open until a kernel review
+    /// verdict writes the outcome back to the host task.
+    pub interrupted: bool,
     pub plan_item_id: Option<String>,
     pub excerpt: String,
+}
+
+impl TaskSnap {
+    /// A snapshot the next plan must pick up again: a turn is still running,
+    /// failed, queued, or was interrupted by a host crash.
+    fn open(&self) -> bool {
+        self.streaming || self.failed || self.queued || self.interrupted
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -602,7 +613,7 @@ pub fn snapshots(tasks: &[Task], workspaces: &[Workspace]) -> Vec<TaskSnap> {
                 .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id))
                 .map(|workspace| workspace.name.clone())
                 .unwrap_or_default();
-            let (streaming, failed, excerpt) = turn_flags(task);
+            let (streaming, failed, interrupted, excerpt) = turn_flags(task);
             TaskSnap {
                 title: task.title.clone(),
                 workspace_id: task.workspace_id.clone(),
@@ -612,6 +623,7 @@ pub fn snapshots(tasks: &[Task], workspaces: &[Workspace]) -> Vec<TaskSnap> {
                 streaming,
                 failed,
                 queued: task.dispatch_queued,
+                interrupted,
                 plan_item_id: task.plan_item_id.clone(),
                 excerpt,
             }
@@ -619,9 +631,10 @@ pub fn snapshots(tasks: &[Task], workspaces: &[Workspace]) -> Vec<TaskSnap> {
         .collect()
 }
 
-fn turn_flags(task: &Task) -> (bool, bool, String) {
+fn turn_flags(task: &Task) -> (bool, bool, bool, String) {
     let mut streaming = false;
     let mut failed = task.failure_unseen;
+    let mut interrupted = false;
     let mut excerpt = String::new();
     for turn in &task.turns {
         match turn {
@@ -629,16 +642,20 @@ fn turn_flags(task: &Task) -> (bool, bool, String) {
                 excerpt = text.chars().take(240).collect();
             }
             Turn::Agent {
-                status, streaming: live, ..
+                status,
+                streaming: live,
+                interrupted: cut,
+                ..
             } => {
                 streaming = *live;
+                interrupted = *cut;
                 if status.as_deref().is_some_and(|text| text.starts_with("Failed")) {
                     failed = true;
                 }
             }
         }
     }
-    (streaming, failed, excerpt)
+    (streaming, failed, interrupted, excerpt)
 }
 
 pub fn tick(now: u64, snaps: &[TaskSnap]) -> Vec<Tick> {
@@ -1468,7 +1485,7 @@ fn build_plan(job: &Job, now: u64, offset: i32, snaps: &[TaskSnap], manual: bool
         if at < start || at >= end {
             continue;
         }
-        if !(snap.streaming || snap.failed || snap.queued) {
+        if !snap.open() {
             continue;
         }
         if items.iter().any(|item: &PlanItem| item.title == snap.title) {
@@ -1511,7 +1528,7 @@ fn build_plan(job: &Job, now: u64, offset: i32, snaps: &[TaskSnap], manual: bool
         .collect();
     let completed = in_window
         .iter()
-        .filter(|snap| !snap.streaming && !snap.failed && !snap.queued)
+        .filter(|snap| !snap.open())
         .count();
     let unfinished = in_window.len() - completed;
     let timed_out = previous
@@ -1563,7 +1580,7 @@ fn item_from_snap(job: &Job, snap: &TaskSnap, previous: &Option<PlanRun>) -> Pla
     } else {
         snap.excerpt.clone()
     };
-    let risk = if source == "carried" || snap.failed {
+    let risk = if source == "carried" || snap.failed || snap.interrupted {
         "high"
     } else {
         "low"
@@ -1594,19 +1611,16 @@ fn should_carry(old: &PlanItem, snaps: &[TaskSnap]) -> bool {
     if old.skipped {
         return !finished_link(&old.id, snaps);
     }
-    if old.approved && !finished_link(&old.id, snaps) {
+    if (old.approved || old.started) && !finished_link(&old.id, snaps) {
         return true;
     }
     false
 }
 
 fn finished_link(item_id: &str, snaps: &[TaskSnap]) -> bool {
-    snaps.iter().any(|snap| {
-        snap.plan_item_id.as_deref() == Some(item_id)
-            && !snap.streaming
-            && !snap.failed
-            && !snap.queued
-    })
+    snaps
+        .iter()
+        .any(|snap| snap.plan_item_id.as_deref() == Some(item_id) && !snap.open())
 }
 
 fn carried_item(job: &Job, old: &PlanItem) -> PlanItem {
@@ -1892,6 +1906,7 @@ mod tests {
             streaming: false,
             failed,
             queued: false,
+            interrupted: false,
             plan_item_id: None,
             excerpt: format!("notes for {title}"),
         }
@@ -2513,5 +2528,370 @@ mod tests {
         drop(_guard);
         let claimed = tick_at(&dir, slot + 10, 0, &[]);
         assert!(matches!(&claimed[0], Tick::RunPrompt { prompt, .. } if prompt == "Say hi"));
+    }
+
+    fn plan_item_for_test(id: &str, title: &str) -> PlanItem {
+        PlanItem {
+            id: id.into(),
+            risk: "low".into(),
+            title: title.into(),
+            context: String::new(),
+            done_when: String::new(),
+            source: "unfinished".into(),
+            prompt: String::new(),
+            agent_route: None,
+            workspace_id: None,
+            workspace_name: String::new(),
+            workspace_scope: "task".into(),
+            selected: true,
+            approved: true,
+            approved_at: None,
+            skipped: false,
+            started: true,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_link_is_unfinished_and_carries_over() {
+        let old = plan_item_for_test("plan-1-0", "Fix login");
+        let mut interrupted = snap("Fix login", 100, false);
+        interrupted.plan_item_id = Some(old.id.clone());
+        interrupted.interrupted = true;
+        assert!(!finished_link(&old.id, &[interrupted.clone()]));
+        assert!(should_carry(&old, &[interrupted.clone()]));
+
+        // A streaming link was already open and stays carried; a truly
+        // settled link is still considered finished.
+        let mut streaming = interrupted.clone();
+        streaming.interrupted = false;
+        streaming.streaming = true;
+        assert!(should_carry(&old, &[streaming]));
+        let mut finished = interrupted;
+        finished.interrupted = false;
+        assert!(finished_link(&old.id, &[finished.clone()]));
+        assert!(!should_carry(&old, &[finished]));
+
+        // A skipped item whose linked session was interrupted is carried too.
+        let mut skipped = old.clone();
+        skipped.approved = false;
+        skipped.skipped = true;
+        assert!(should_carry(&skipped, &[interrupted_clone(&skipped.id)]));
+    }
+
+    fn interrupted_clone(item_id: &str) -> TaskSnap {
+        let mut snap = snap("Fix login", 100, false);
+        snap.plan_item_id = Some(item_id.to_string());
+        snap.interrupted = true;
+        snap
+    }
+
+    #[test]
+    fn interrupted_snapshots_are_open_high_risk_and_in_the_next_plan() {
+        let dir = temp_dir("interrupted-plan");
+        let day = 10_000 * 86_400;
+        let slot = day + 510 * 60;
+        std::fs::write(
+            dir.join("scheduled.json"),
+            serde_json::json!([{
+                "id": "job-1",
+                "kind": "plan",
+                "title": "Daily",
+                "daily_minutes": 510,
+                "next_run_at": slot,
+                "deadline_minutes": 45,
+                "suggest": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let mut interrupted = snap("Fix login", slot - 10, false);
+        interrupted.interrupted = true;
+        assert!(cross_digest(&[interrupted.clone()]).contains("1 open"));
+        let events = tick_at(&dir, slot, 0, &[interrupted]);
+        assert!(matches!(&events[0], Tick::PlanReady { items: 1, .. }));
+        let _guard = DirGuard::push(dir.clone());
+        let plan = plans().pop().unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].title, "Fix login");
+        assert_eq!(plan.items[0].risk, "high");
+        assert!(plan.summary.contains("Still open 1"));
+        assert!(plan.summary.contains("Completed 0"));
+    }
+
+    struct SilentSource;
+
+    impl eb_api::AnswerSource for SilentSource {
+        fn start(
+            &self,
+            _prompt: &str,
+            _sink: eb_api::AgentSink,
+        ) -> Box<dyn eb_api::AnswerHandle> {
+            Box::new(eb_api::NoopHandle)
+        }
+    }
+
+    fn seed_crashed_kernel(
+        kernel_dir: &Path,
+        work_dir: &Path,
+        plan_item_id: &str,
+    ) -> eb_kernel::DispatchId {
+        use eb_kernel::{
+            DispatchId, DispatchRecord, DispatchStatus, KernelEvent, RunId, RunRecord, RunStatus,
+            SessionId, Store, TaskId, TaskRecord, TaskSpec, TaskStatus, WorkerId, WorkerRecord,
+            WorkerStatus,
+        };
+        std::fs::create_dir_all(kernel_dir).unwrap();
+        std::fs::create_dir_all(work_dir).unwrap();
+        let run = RunId::new();
+        let task = TaskId::new();
+        let dispatch = DispatchId::new();
+        let worker = WorkerId::new();
+        let session = SessionId::new();
+        {
+            let mut store = Store::open(kernel_dir).unwrap();
+            store.state.runs.push(RunRecord {
+                id: run.clone(),
+                goal: "crashed mid-dispatch".into(),
+                control_session: session,
+                status: RunStatus::Active,
+                frozen: false,
+                created_at_ms: 1,
+            });
+            store.state.tasks.push(TaskRecord {
+                id: task.clone(),
+                run,
+                spec: TaskSpec {
+                    prompt: "repair the login bug".into(),
+                    workdir: work_dir.to_path_buf(),
+                    agent_factory: "host".into(),
+                    read_only: false,
+                    requires_approval: true,
+                    legacy_grant: None,
+                    meta: serde_json::json!({ "eb": { "plan_item_id": plan_item_id } }),
+                },
+                status: TaskStatus::InProgress,
+                block_reason: None,
+                result: None,
+                created_at_ms: 1,
+                sched: Default::default(),
+                attempts: 1,
+                enqueue_seq: 1,
+            });
+            store.state.dispatches.push(DispatchRecord {
+                id: dispatch.clone(),
+                task: task.clone(),
+                worker: worker.clone(),
+                status: DispatchStatus::Running,
+                created_at_ms: 1,
+                outcome: None,
+                settled_at_ms: None,
+            });
+            store.state.workers.push(WorkerRecord {
+                id: worker,
+                dispatch: dispatch.clone(),
+                factory: "host".into(),
+                workdir: work_dir.to_path_buf(),
+                read_only: false,
+                status: WorkerStatus::Running,
+                pid_hint: None,
+                created_at_ms: 1,
+            });
+            store.persist().unwrap();
+            store
+                .append_event(KernelEvent::DispatchIntent {
+                    dispatch: dispatch.clone(),
+                    task,
+                    worker: WorkerId::new(),
+                })
+                .unwrap();
+        }
+        let fake_owner = serde_json::json!({
+            "owner_id": "own_deadbeef",
+            "pid": 0x3fffffff_u32,
+            "started_at_ms": 1,
+            "protocol_version": 1,
+        });
+        std::fs::write(kernel_dir.join("owner.lock"), fake_owner.to_string()).unwrap();
+        dispatch
+    }
+
+    fn crash_task(
+        app: &mut crate::model::App,
+        title: &str,
+        prompt: &str,
+        plan_item_id: Option<String>,
+        updated_at: u64,
+    ) -> usize {
+        let index = app.begin_background_task(title, prompt).unwrap();
+        let task = &mut app.tasks[index];
+        task.title = title.to_string();
+        task.updated_at = Some(updated_at);
+        task.plan_item_id = plan_item_id;
+        task.origin = Some("dispatched".into());
+        // launch_turn clears dispatch_queued before streaming starts.
+        task.dispatch_queued = false;
+        if let Some(Turn::Agent {
+            streaming, status, ..
+        }) = task
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|turn| matches!(turn, Turn::Agent { .. }))
+        {
+            *streaming = true;
+            if status.as_deref() == Some("Queued") {
+                *status = None;
+            }
+        }
+        index
+    }
+
+    fn wait_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(value) = poll() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the recovery/review path"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Full crash -> recover -> kernel review -> host writeback -> carry path.
+    /// The host task is left streaming with `dispatch_queued` already cleared,
+    /// exactly as launch_turn leaves it at exit.
+    #[test]
+    fn crash_mid_dispatch_recovery_review_writes_back_and_carries() {
+        let dir = temp_dir("crash-carry");
+        let _guard = DirGuard::push(dir.clone());
+        let day = 10_000 * 86_400;
+        let slot = day + 510 * 60;
+        std::fs::write(
+            dir.join("scheduled.json"),
+            serde_json::json!([{
+                "id": "job-1",
+                "kind": "plan",
+                "title": "Daily",
+                "daily_minutes": 510,
+                "next_run_at": slot,
+                "deadline_minutes": 45,
+                "suggest": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        tick_at(&dir, slot, 0, &[snap("Fix login", slot - 10, true)]);
+        let plan_id = plans()[0].id.clone();
+        assert_eq!(decide(&plan_id, DecisionKind::All), 1);
+        let item_id = plans()[0].items[0].id.clone();
+        mark_started(&item_id);
+        assert!(
+            dispatch_queue().is_empty(),
+            "launch_turn marked the item started, so the queue will not re-dispatch it"
+        );
+
+        let mut app = crate::model::App::new();
+        let index = crash_task(
+            &mut app,
+            "Fix login",
+            "repair the login bug",
+            Some(item_id.clone()),
+            slot - 20,
+        );
+        assert!(!app.tasks[index].dispatch_queued);
+
+        // Recovery path (main.rs startup): streaming turn -> interrupted.
+        assert_eq!(crate::state::mark_interrupted(&mut app.tasks), 1);
+        assert!(matches!(
+            app.tasks[index].turns.last(),
+            Some(Turn::Agent {
+                streaming: false,
+                interrupted: true,
+                status: Some(status),
+                ..
+            }) if status == "Interrupted"
+        ));
+        assert_eq!(
+            crate::model::task_status(&app.tasks[index]),
+            crate::model::TaskStatus::Failed
+        );
+        let before = snapshots(&app.tasks, &app.workspaces);
+        assert!(before[0].interrupted);
+        assert!(before[0].open());
+
+        // Kernel recovery: the crashed dispatch moves to NeedsReview and asks
+        // the host for a verdict; the task spec meta carries the plan link.
+        let kernel_dir = dir.join("kernel");
+        let work_dir = dir.join("work");
+        let dispatch = seed_crashed_kernel(&kernel_dir, &work_dir, &item_id);
+        let bridge = crate::kernel_bridge::KernelBridge::open_in(
+            &kernel_dir,
+            std::sync::Arc::new(SilentSource),
+            std::sync::Arc::new(crate::agent::AgentRuntime::new()),
+        )
+        .expect("open the bridge on the crashed kernel");
+        let reply = wait_until(|| {
+            for request in bridge.take_host_requests() {
+                match request {
+                    crate::kernel_bridge::HostRequest::Review {
+                        dispatch: asked,
+                        reply,
+                        ..
+                    } => {
+                        assert_eq!(asked, dispatch);
+                        return Some(reply);
+                    }
+                    other => panic!("unexpected host request {}", other.label()),
+                }
+            }
+            None
+        });
+        reply
+            .send(crate::kernel_bridge::ReviewChoice::ConfirmedExited)
+            .unwrap();
+        let resolution = wait_until(|| bridge.take_review_resolutions().into_iter().next());
+        assert_eq!(resolution.dispatch, dispatch);
+        assert_eq!(resolution.plan_item_id.as_deref(), Some(item_id.as_str()));
+        assert_eq!(
+            resolution.choice,
+            crate::kernel_bridge::ReviewChoice::ConfirmedExited
+        );
+        assert_eq!(
+            bridge.kernel().get_dispatch(&dispatch).unwrap().status,
+            eb_kernel::DispatchStatus::Failed
+        );
+
+        // The verdict lands back on the host task before the next plan.
+        assert!(crate::state::apply_review_resolution(
+            &mut app.tasks,
+            &resolution
+        ));
+        assert!(matches!(
+            app.tasks[index].turns.last(),
+            Some(Turn::Agent {
+                interrupted: false,
+                status: Some(status),
+                ..
+            }) if status.starts_with("Failed")
+        ));
+        assert!(app.tasks[index].failure_unseen);
+        let after = snapshots(&app.tasks, &app.workspaces);
+        assert!(after[0].failed);
+        assert!(!after[0].interrupted);
+
+        let next = next_daily_run(slot, 510, 0);
+        let events = tick_at(&dir, next, 0, &after);
+        assert!(matches!(&events[0], Tick::PlanReady { items: 1, .. }));
+        let plan = plans().into_iter().last().unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].title, "Fix login");
+        assert_eq!(plan.items[0].source, "carried");
+        assert_eq!(plan.items[0].risk, "high");
+        assert!(plan.summary.contains("Still open 1"));
+        bridge.shutdown();
     }
 }

@@ -777,12 +777,19 @@ impl Runner {
             None
         };
 
+        let plan_item_id = self
+            .store
+            .borrow()
+            .tasks
+            .get(task)
+            .and_then(|task| task.plan_item_id.clone());
         let token = self.bridge.submit(TurnRequest {
             prompt: agent_text,
             workspace: workspace.clone(),
             route: Some(route.clone()),
             context: turn_context,
             legacy_plan,
+            plan_item_id,
         });
         if let Some(task_ref) = self.store.borrow_mut().tasks.get_mut(task) {
             task_ref.last_route = Some(route.clone());
@@ -974,6 +981,7 @@ impl Runner {
     /// Answer everything only the window can decide: a permission ask the
     /// kernel is holding, a migrated plan approval, or a dispatch under review.
     fn poll_host_requests(&self) {
+        self.apply_review_resolutions();
         for request in self.bridge.take_host_requests() {
             if std::env::var_os("EB_DEBUG").is_some() {
                 eprintln!("kernel-bridge: host request {}", request.label());
@@ -1000,6 +1008,28 @@ impl Runner {
                     reply,
                 } => self.ask_review(&dispatch.to_string(), &reason, reply),
             }
+        }
+    }
+
+    /// Write landed kernel review verdicts back to their host tasks. This is
+    /// what turns a restored interrupted turn into a failed/confirmed one (or
+    /// keeps it interrupted while the dispatch is still running) for carryover.
+    fn apply_review_resolutions(&self) {
+        let resolutions = self.bridge.take_review_resolutions();
+        if resolutions.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut app = self.store.borrow_mut();
+            let mut changed = false;
+            for resolution in &resolutions {
+                changed |= crate::state::apply_review_resolution(&mut app.tasks, resolution);
+            }
+            changed
+        };
+        if changed {
+            crate::state::save(&self.store);
+            self.refresh_now();
         }
     }
 
@@ -1800,6 +1830,7 @@ mod tests {
                     blocks: vec![crate::model::Block::Text("first answer".into())],
                     streaming: false,
                     time: None,
+                    interrupted: false,
                 },
                 crate::model::Turn::User {
                     text: "current question".into(),
@@ -1811,6 +1842,7 @@ mod tests {
                     blocks: Vec::new(),
                     streaming: true,
                     time: None,
+                    interrupted: false,
                 },
             ],
             artifact: None,
@@ -1857,6 +1889,7 @@ mod tests {
             blocks: vec![crate::model::Block::Text("x".repeat(40_000))],
             streaming: false,
             time: None,
+            interrupted: false,
         };
         let prompt = migrated_prompt(&task, "next");
         assert!(prompt.len() < 30_000);

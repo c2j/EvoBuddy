@@ -672,25 +672,15 @@ fn build_ui(application: &gtk::Application) {
 
     let store = model::store(model::App::new());
     if !selftest::requested() {
-        let loaded = state::load();
+        let mut loaded = state::load();
+        let recovered = state::mark_interrupted(&mut loaded.tasks);
         let mut app = store.borrow_mut();
         // router.json was read when the host mounted. Keep the composer
         // picker on that ◇ mode. Self-tests stay on Default so screenshots
         // do not follow a developer's own setting.
         app.permission = crate::router::permission_mode();
         app.workspaces = loaded.workspaces;
-        app.tasks = loaded
-            .tasks
-            .into_iter()
-            .map(|mut task| {
-                for turn in &mut task.turns {
-                    if let model::Turn::Agent { streaming, .. } = turn {
-                        *streaming = false;
-                    }
-                }
-                task
-            })
-            .collect();
+        app.tasks = loaded.tasks;
         if !app.tasks.is_empty() {
             app.route = model::Route::Task(0);
             app.nav = None;
@@ -724,8 +714,8 @@ fn build_ui(application: &gtk::Application) {
             removed
         };
         drop(cleaned);
-        if cleaned > 0 || !store.borrow().tasks.is_empty() {
-            // Persist the workspace migration immediately.
+        if recovered > 0 || cleaned > 0 || !store.borrow().tasks.is_empty() {
+            // Persist the workspace migration and interrupted turns immediately.
             state::save(&store);
         }
     }
@@ -815,6 +805,7 @@ fn build_ui(application: &gtk::Application) {
                         )],
                         streaming: false,
                         time: Some(eb_api::model::unix_now()),
+                        interrupted: false,
                     },
                 ],
                 agent_route: None,

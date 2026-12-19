@@ -76,6 +76,9 @@ pub struct TurnRequest {
     /// A plan item approved under the old always-allow model. It authorizes
     /// nothing by itself: it is migrated into a re-confirmation question.
     pub legacy_plan: Option<LegacyPlanRef>,
+    /// Host plan item this turn was dispatched for, persisted in the task
+    /// spec meta so a crash review can be written back to the host task.
+    pub plan_item_id: Option<String>,
 }
 
 /// The legacy `AllowPlan` record a dispatched plan item carries.
@@ -96,6 +99,15 @@ pub enum ReviewChoice {
     StillRunning,
     /// Give up on this attempt.
     Abandon,
+}
+
+/// A kernel review verdict that landed, linked back to the host plan item
+/// carried in the task spec meta. Queued only after `resolve_review` succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewResolution {
+    pub dispatch: DispatchId,
+    pub plan_item_id: Option<String>,
+    pub choice: ReviewChoice,
 }
 
 /// Something only the window can answer. Each variant carries its own reply
@@ -161,6 +173,7 @@ struct Shared {
     host_tx: Sender<HostRequest>,
     host_rx: Mutex<Receiver<HostRequest>>,
     reviewed: Mutex<HashSet<String>>,
+    review_resolutions: Mutex<Vec<ReviewResolution>>,
     next_token: AtomicU64,
     stop: AtomicBool,
 }
@@ -269,6 +282,17 @@ impl Shared {
             eprintln!("kernel-bridge: the window is gone; the request stays unanswered");
         }
     }
+
+    fn plan_item_of(&self, dispatch: &DispatchId) -> Option<String> {
+        let kernel = self.kernel();
+        let record = kernel.get_dispatch(dispatch)?;
+        let task = kernel.task(&record.task)?;
+        task.spec
+            .meta
+            .pointer("/eb/plan_item_id")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    }
 }
 
 /// The host's handle on the kernel. Cheap to clone; every clone talks to the
@@ -312,6 +336,7 @@ impl KernelBridge {
             host_tx,
             host_rx: Mutex::new(host_rx),
             reviewed: Mutex::new(HashSet::new()),
+            review_resolutions: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
@@ -477,6 +502,11 @@ impl KernelBridge {
         out
     }
 
+    /// Kernel review verdicts that landed since the last call, in order.
+    pub fn take_review_resolutions(&self) -> Vec<ReviewResolution> {
+        std::mem::take(&mut *self.shared.review_resolutions.lock().unwrap())
+    }
+
     /// Close the control session (which cancels every run it owns) and stop
     /// the kernel. Idempotent.
     pub fn shutdown(&self) {
@@ -583,6 +613,7 @@ fn submit_turn(
                 "token": token,
                 "route": request.route,
                 "allowed_tools": request.context.allowed_tools,
+                "plan_item_id": request.plan_item_id,
             }
         }),
     };
@@ -1414,6 +1445,17 @@ fn ask_review(shared: &Arc<Shared>, dispatch: &DispatchId, reason: &str) {
         let session = kernel.observer_session();
         if let Err(error) = kernel.resolve_review(&session, &dispatch, verdict) {
             eprintln!("kernel-bridge: review of {dispatch} refused: {error}");
+        } else {
+            let plan_item_id = shared.plan_item_of(&dispatch);
+            shared
+                .review_resolutions
+                .lock()
+                .unwrap()
+                .push(ReviewResolution {
+                    dispatch: dispatch.clone(),
+                    plan_item_id,
+                    choice,
+                });
         }
         session.close();
     });
@@ -1690,6 +1732,7 @@ mod tests {
             route: None,
             context: TurnContext::default(),
             legacy_plan: None,
+            plan_item_id: None,
         }
     }
 

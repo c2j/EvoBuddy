@@ -395,6 +395,7 @@ fn turn(prompt: &str, workspace: &Path, allowed_tools: Option<Vec<String>>) -> T
         route: None,
         context: TurnContext { allowed_tools },
         legacy_plan: None,
+        plan_item_id: None,
     }
 }
 

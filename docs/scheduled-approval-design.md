@@ -36,8 +36,8 @@
 > 实施状态（PR #39 + 调度迭代）：页签/角标/审批卡片/diff/倒计时 ✅；页内通知栏 ✅；
 > 桌面通知 ✅（纯文本，无动作按钮 ⚠️）；搜索/状态筛选（All/Active/Paused）/批量勾选+
 > 全选+删除 ✅；任务暂停/恢复 ✅（paused 字段，所有认领路径跳过）；计划卡 Records 直达 ✅；
-> 过期计划在审批页底部只读展示 ✅；风险标注 ✅（risk 字段：来源会话失败或 carried 顺延 = high，
-> 其余 low）；侧边栏待审批角标 ❌（nav 徽章为插件静态字段，待 nav 插件改造）
+> 过期计划在审批页底部只读展示 ✅；风险标注 ✅（risk 字段：来源会话失败、中断未决或 carried 顺延 = high，
+> 其余 low）；崩溃后中途派发的会话标中断态并结转到明日计划 ✅（#87）；侧边栏待审批角标 ❌（nav 徽章为插件静态字段，待 nav 插件改造）
 
 - 页签：`定时任务` | `待审批(N)` | `运行记录`，待审批角标显示数量 ✅
 - 待审批队列：每个"计划-审批-派发"任务的一次运行产出一张计划卡片
@@ -144,6 +144,8 @@
 ### 4.4 完成判定依据（可多选）
 
 - 会话终态（正常结束 / 中断 / 出错）——默认
+- 中断（`Turn::Agent.interrupted`，进程在 streaming 中退出）是**未完成**：不出现在完成计数，
+  进入下一计划的 carried 顺延，直到内核 `NeedsReview` 裁决回写后才按失败/完成结算
 - 有产物（artifact/文件变更）
 - 有 Git 提交
 - 用户手动确认
@@ -160,6 +162,9 @@ PlanItem          单条计划任务：title, source(昨日未完成|计划新�
 DispatchSession   派发的后台会话：session_id, plan_item_id, status, result  ← 回流数据源
 ```
 
+宿主会话侧：`Turn::Agent` 新增 `interrupted: bool`（serde 默认 false，旧 `tasks.json` 兼容）；
+内核侧不改 schema，关联 id 放在既有的 `TaskSpec.meta`（`eb.plan_item_id`），供审核裁决回写。
+
 派发的会话与普通会话同库记录（复用现有任务记录），保证次日汇总可读。
 
 ## 6. 关键行为语义
@@ -169,6 +174,8 @@ DispatchSession   派发的后台会话：session_id, plan_item_id, status, resu
 3. **部分批准**：只派发勾选项，未选项按"跳过"处理并可手动再派发。
 4. **微调记忆**：详情里点"保存为模板偏好"把 Agent/工作区/提示词微调写回任务模板。
 5. **幂等**：同一 PlanItem 不会重复派发（派发后锁定 session_id）；重复点击批准去重。
+6. **崩溃恢复不静默丢弃**：宿主重启把恢复出的 streaming turn 标为 `interrupted`（`status=Interrupted`，侧栏按 Failed 呈现，不显示完成）；计划快照把中断视为 open，`should_carry` 让未完成（已批准或已开始）条目继续顺延，不再出现「既未重派也未结转」的悬空窗口。
+7. **与内核 NeedsReview 联动**：宿主提交时把 `plan_item_id` 写进 `TaskSpec.meta.eb`；内核 reconcile 提起审核、宿主 `review` 裁决成功后产生 `ReviewResolution`，Runner 在下一轮计划前回写对应中断会话：`ConfirmedExited`/`Abandon` 清除中断并记为未完成失败（仍结转），`StillRunning` 保留中断且不标失败。
 
 ## 7. 待商榷（开放问题）
 

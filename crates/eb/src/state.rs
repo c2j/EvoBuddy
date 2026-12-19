@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::kernel_bridge::{ReviewChoice, ReviewResolution};
 use crate::model::{fold_thoughts, Store, Task, Turn, Workspace};
 
 pub struct Loaded {
@@ -214,6 +215,88 @@ fn fold_restored_thoughts(turns: &mut [Turn]) {
     }
 }
 
+/// Mark turns that were streaming when the previous host exited as
+/// interrupted. A mid-dispatch turn must stay unfinished so schedule
+/// carryover keeps its plan item until a kernel review verdict resolves it.
+pub fn mark_interrupted(tasks: &mut [Task]) -> usize {
+    let mut marked = 0;
+    for task in tasks {
+        for turn in &mut task.turns {
+            if let Turn::Agent {
+                streaming,
+                interrupted,
+                status,
+                ..
+            } = turn
+            {
+                if *streaming {
+                    *streaming = false;
+                    *interrupted = true;
+                    *status = Some("Interrupted".into());
+                    marked += 1;
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// Write a landed kernel review verdict back to the host task dispatched for
+/// that plan item. Only an interrupted turn is written: resolutions without a
+/// plan link or for an already-settled host turn are ignored.
+pub fn apply_review_resolution(tasks: &mut [Task], resolution: &ReviewResolution) -> bool {
+    let Some(item_id) = resolution.plan_item_id.as_deref() else {
+        return false;
+    };
+    let Some(task_index) = tasks
+        .iter()
+        .rposition(|task| task.plan_item_id.as_deref() == Some(item_id))
+    else {
+        return false;
+    };
+    let task = &mut tasks[task_index];
+    let failure = {
+        let Some(turn) = task
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|turn| matches!(turn, Turn::Agent { .. }))
+        else {
+            return false;
+        };
+        let Turn::Agent {
+            interrupted, status, ..
+        } = turn
+        else {
+            return false;
+        };
+        if !*interrupted {
+            return false;
+        }
+        match resolution.choice {
+            ReviewChoice::ConfirmedExited => {
+                *interrupted = false;
+                *status = Some("Failed: interrupted dispatch confirmed exited".into());
+                true
+            }
+            ReviewChoice::Abandon => {
+                *interrupted = false;
+                *status = Some("Failed: interrupted dispatch abandoned".into());
+                true
+            }
+            ReviewChoice::StillRunning => {
+                *interrupted = true;
+                *status = Some("Interrupted: dispatch still running".into());
+                false
+            }
+        }
+    };
+    if failure {
+        task.failure_unseen = true;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +311,7 @@ mod tests {
                 blocks: vec![crate::model::Block::Text("world".into())],
                 streaming: false,
                 time: Some(1_761_654_000),
+                interrupted: false,
             },
         ];
         let value = serde_json::to_value(&turns).unwrap();
@@ -247,7 +331,174 @@ mod tests {
             { "Agent": { "name": "EvoBuddy", "status": null, "blocks": [], "streaming": false } }
         ]);
         let old: Vec<Turn> = serde_json::from_value(legacy).unwrap();
-        assert!(matches!(&old[0], Turn::Agent { time: None, .. }));
+        assert!(matches!(
+            &old[0],
+            Turn::Agent {
+                time: None,
+                interrupted: false,
+                ..
+            }
+        ));
+    }
+
+    /// A `tasks.json` saved before `interrupted` existed must still load, and
+    /// recovery marks only the turn that was actually streaming at exit.
+    #[test]
+    fn legacy_snapshot_loads_and_recovery_marks_only_streaming_turns() {
+        let legacy = serde_json::json!([
+            {
+                "Agent": {
+                    "name": "EvoBuddy",
+                    "status": "Finished",
+                    "blocks": [],
+                    "streaming": false
+                }
+            },
+            {
+                "Agent": {
+                    "name": "EvoBuddy",
+                    "status": null,
+                    "blocks": [],
+                    "streaming": true
+                }
+            }
+        ]);
+        let mut turns: Vec<Turn> = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            &turns[0],
+            Turn::Agent {
+                interrupted: false,
+                streaming: false,
+                ..
+            }
+        ));
+        let mut app = crate::model::App::new();
+        let index = app.begin_task("restored").unwrap();
+        app.tasks[index].turns = turns;
+        assert_eq!(mark_interrupted(&mut app.tasks), 1);
+        assert!(matches!(
+            &app.tasks[index].turns[0],
+            Turn::Agent {
+                interrupted: false,
+                streaming: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &app.tasks[index].turns[1],
+            Turn::Agent {
+                interrupted: true,
+                streaming: false,
+                status: Some(status),
+                ..
+            } if status == "Interrupted"
+        ));
+        assert_eq!(
+            crate::model::task_status(&app.tasks[index]),
+            crate::model::TaskStatus::Failed
+        );
+        // Recovery is idempotent: a second start leaves the marked turn as is.
+        assert_eq!(mark_interrupted(&mut app.tasks), 0);
+        assert!(matches!(
+            &app.tasks[index].turns[1],
+            Turn::Agent { interrupted: true, .. }
+        ));
+    }
+
+    fn interrupted_task(plan_item_id: Option<&str>) -> crate::model::Task {
+        let mut app = crate::model::App::new();
+        let index = app.begin_background_task("Fix login", "repair").unwrap();
+        let task = &mut app.tasks[index];
+        task.plan_item_id = plan_item_id.map(str::to_string);
+        let task = &mut app.tasks[index];
+        if let Some(Turn::Agent {
+            streaming,
+            interrupted,
+            status,
+            ..
+        }) = task.turns.last_mut()
+        {
+            *streaming = false;
+            *interrupted = true;
+            *status = Some("Interrupted".into());
+        }
+        app.tasks.remove(index)
+    }
+
+    fn resolution(item: Option<&str>, choice: ReviewChoice) -> ReviewResolution {
+        ReviewResolution {
+            dispatch: eb_kernel::DispatchId::new(),
+            plan_item_id: item.map(str::to_string),
+            choice,
+        }
+    }
+
+    #[test]
+    fn review_resolution_writeback_matches_the_host_task_and_verdict() {
+        let mut confirmed = vec![interrupted_task(Some("plan-1-0"))];
+        assert!(apply_review_resolution(
+            &mut confirmed,
+            &resolution(Some("plan-1-0"), ReviewChoice::ConfirmedExited)
+        ));
+        assert!(matches!(
+            confirmed[0].turns.last(),
+            Some(Turn::Agent {
+                interrupted: false,
+                streaming: false,
+                status: Some(status),
+                ..
+            }) if status.starts_with("Failed")
+        ));
+        assert!(confirmed[0].failure_unseen);
+        assert!(!apply_review_resolution(
+            &mut confirmed,
+            &resolution(Some("plan-1-0"), ReviewChoice::Abandon)
+        ));
+
+        let mut abandoned = vec![interrupted_task(Some("plan-2-0"))];
+        assert!(apply_review_resolution(
+            &mut abandoned,
+            &resolution(Some("plan-2-0"), ReviewChoice::Abandon)
+        ));
+        assert!(matches!(
+            abandoned[0].turns.last(),
+            Some(Turn::Agent {
+                interrupted: false,
+                status: Some(status),
+                ..
+            }) if status.starts_with("Failed")
+        ));
+        assert!(abandoned[0].failure_unseen);
+
+        let mut running = vec![interrupted_task(Some("plan-3-0"))];
+        assert!(apply_review_resolution(
+            &mut running,
+            &resolution(Some("plan-3-0"), ReviewChoice::StillRunning)
+        ));
+        assert!(matches!(
+            running[0].turns.last(),
+            Some(Turn::Agent {
+                interrupted: true,
+                status: Some(status),
+                ..
+            }) if status.contains("still running")
+        ));
+        assert!(!running[0].failure_unseen);
+
+        // No plan link, unknown item, or a settled turn: no writeback.
+        let mut unrelated = vec![interrupted_task(Some("plan-4-0"))];
+        assert!(!apply_review_resolution(
+            &mut unrelated,
+            &resolution(None, ReviewChoice::ConfirmedExited)
+        ));
+        assert!(!apply_review_resolution(
+            &mut unrelated,
+            &resolution(Some("plan-9-9"), ReviewChoice::ConfirmedExited)
+        ));
+        assert!(matches!(
+            unrelated[0].turns.last(),
+            Some(Turn::Agent { interrupted: true, .. })
+        ));
     }
 
     /// Transcripts saved before `collapsed` existed, and ones saved mid-stream,
