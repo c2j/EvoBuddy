@@ -6,7 +6,9 @@
 //! same concept native: a provider list with model ids and write-only API keys,
 //! persisted under `~/.evobuddy` and applied to the dsh bridge's AIMUX_* env.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -40,6 +42,175 @@ fn credentials_path() -> PathBuf {
 
 fn dsh_credentials_path() -> PathBuf {
     home().join(".dsh/.credentials.yaml")
+}
+
+/// Reads the stored credentials map. A missing or corrupt file behaves as an
+/// empty map so read callers keep tolerating a truncated file.
+pub(crate) fn stored_credentials() -> serde_json::Value {
+    read_credentials_at(&credentials_path())
+}
+
+fn read_credentials_at(path: &Path) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(path).unwrap_or_else(|_| "{}".into()),
+    )
+    .unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// The single writer for `~/.evobuddy/credentials.json`: serialized
+/// read-modify-write into a private temporary file in the same directory,
+/// permission tightening that fails loudly, then atomic rename.
+pub(crate) fn update_credentials(
+    update: impl FnOnce(&mut serde_json::Value),
+) -> Result<(), String> {
+    update_credentials_at(&credentials_path(), update, &tighten_private)
+}
+
+fn update_credentials_at(
+    path: &Path,
+    update: impl FnOnce(&mut serde_json::Value),
+    tighten_file: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("credentials path has no parent: {}", path.display()))?;
+    create_private_dir(dir).map_err(|error| format!("prepare {}: {error}", dir.display()))?;
+
+    let mut credentials = read_credentials_at(path);
+    update(&mut credentials);
+    let encoded = serde_json::to_vec_pretty(&credentials).map_err(|error| error.to_string())?;
+
+    let (tmp, mut file) = create_private_tmp(path)
+        .map_err(|error| format!("create temporary credentials file in {}: {error}", dir.display()))?;
+    let written = {
+        use std::io::Write;
+        file.write_all(&encoded).and_then(|()| file.sync_all())
+    };
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {error}", tmp.display()));
+    }
+    if let Err(error) = tighten_file(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "set private permissions on credentials file failed: {error}"
+        ));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_private_tmp(target: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credentials.json");
+    for _ in 0..16 {
+        let candidate = target.with_file_name(format!(
+            ".{name}.{:016x}.tmp",
+            tmp_suffix()
+        ));
+        match open_private_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary credentials file",
+    ))
+}
+
+#[cfg(unix)]
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn tighten_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn tighten_private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn tmp_suffix() -> u64 {
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let entropy = random_u64().unwrap_or_else(fallback_entropy);
+    let mut x = entropy ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[cfg(unix)]
+fn random_u64() -> Option<u64> {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn random_u64() -> Option<u64> {
+    None
+}
+
+fn fallback_entropy() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let probe = 0u8;
+    let stack = std::hint::black_box(&probe) as *const u8 as u64;
+    (nanos as u64)
+        ^ ((nanos >> 64) as u64).rotate_left(29)
+        ^ stack.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn env_name(provider: &str) -> String {
@@ -219,22 +390,9 @@ pub fn save(config: &ModelConfig) -> Result<(), String> {
 }
 
 pub fn set_api_key(provider: &str, key: &str) -> Result<(), String> {
-    let mut credentials = serde_json::from_str::<serde_json::Value>(
-        &std::fs::read_to_string(credentials_path()).unwrap_or_else(|_| "{}".into()),
-    )
-    .unwrap_or_else(|_| serde_json::json!({}));
-    credentials[env_name(provider)] = serde_json::json!(key.trim());
-    std::fs::write(
-        credentials_path(),
-        serde_json::to_string_pretty(&credentials).unwrap_or_default(),
-    )
-    .map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(credentials_path(), std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    update_credentials(|credentials| {
+        credentials[env_name(provider)] = serde_json::json!(key.trim());
+    })
 }
 
 pub fn delete_provider(config: &mut ModelConfig, provider: &str) -> Result<(), String> {
@@ -250,15 +408,9 @@ pub fn delete_provider(config: &mut ModelConfig, provider: &str) -> Result<(), S
             .cloned()
             .unwrap_or_default();
     }
-    let mut credentials = serde_json::from_str::<serde_json::Value>(
-        &std::fs::read_to_string(credentials_path()).unwrap_or_else(|_| "{}".into()),
-    )
-    .unwrap_or_else(|_| serde_json::json!({}));
-    credentials[env_name(provider)] = serde_json::Value::Null;
-    let _ = std::fs::write(
-        credentials_path(),
-        serde_json::to_string_pretty(&credentials).unwrap_or_default(),
-    );
+    update_credentials(|credentials| {
+        credentials[env_name(provider)] = serde_json::Value::Null;
+    })?;
     save(config)
 }
 
@@ -300,6 +452,18 @@ pub fn config_path_display() -> String {
 mod tests {
     use super::*;
 
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "eb-credentials-{tag}-{}-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            tmp_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
     #[test]
     fn empty_provider_or_model_is_rejected() {
         let mut config = ModelConfig::default();
@@ -318,5 +482,112 @@ mod tests {
         assert_eq!(env_name("aihubmix"), "AIHUBMIX_API_KEY");
         assert_eq!(env_name("my-relay"), "MY_RELAY_API_KEY");
         assert!(env_aliases("zai-coding-cn").contains(&"ZAI_API_KEY".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_write_is_private_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("private");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+        let mode = |target: &Path| std::fs::metadata(target).unwrap().permissions().mode() & 0o777;
+
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("one");
+        }, &tighten_private)
+        .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+
+        update_credentials_at(&path, |credentials| {
+            credentials["B"] = serde_json::json!("two");
+        }, &tighten_private)
+        .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let stored = read_credentials_at(&path);
+        assert_eq!(stored["A"], "one");
+        assert_eq!(stored["B"], "two");
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["credentials.json".to_string()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_tightening_failure_returns_error_without_wide_or_partial_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("chmod-fail");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("old");
+        }, &tighten_private)
+        .unwrap();
+
+        let injected = |tmp: &Path| -> std::io::Result<()> {
+            let mode = std::fs::metadata(tmp)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "temporary credentials file must start private");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected permission tightening failure",
+            ))
+        };
+
+        let error = update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &injected)
+        .unwrap_err();
+        assert!(error.contains("injected permission tightening failure"), "{error}");
+
+        let stored = read_credentials_at(&path);
+        assert_eq!(stored["A"], "old", "failed write must not replace the target");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fresh = dir.join("fresh.json");
+        let error = update_credentials_at(&fresh, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &injected)
+        .unwrap_err();
+        assert!(error.contains("injected permission tightening failure"), "{error}");
+        assert!(!fresh.exists(), "failed write must not create the target");
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["credentials.json".to_string()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_or_truncated_credentials_read_as_empty_and_rewrite_cleanly() {
+        let root = temp_root("corrupt");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_credentials_at(&path), serde_json::json!({}));
+        std::fs::write(&path, r#"{"A":"truncated"#).unwrap();
+        assert_eq!(read_credentials_at(&path), serde_json::json!({}));
+
+        update_credentials_at(&path, |credentials| {
+            credentials["B"] = serde_json::json!("fresh");
+        }, &tighten_private)
+        .unwrap();
+        assert_eq!(read_credentials_at(&path), serde_json::json!({"B": "fresh"}));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
