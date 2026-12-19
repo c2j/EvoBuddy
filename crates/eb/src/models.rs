@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -59,11 +60,24 @@ fn read_credentials_at(path: &Path) -> serde_json::Value {
 
 /// The single writer for `~/.evobuddy/credentials.json`: serialized
 /// read-modify-write into a private temporary file in the same directory,
-/// permission tightening that fails loudly, then atomic rename.
+/// permission tightening that fails loudly, then atomic rename and directory
+/// sync. Stale temporary files left by an interrupted cleanup are swept on the
+/// next write. Cross-process writers are not serialized: this is a
+/// single-instance desktop app, and pre-existing multi-instance RMW remains a
+/// documented limitation tracked in EvoBuddy#83 item 5.
 pub(crate) fn update_credentials(
     update: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), String> {
     update_credentials_at(&credentials_path(), update, &tighten_private)
+}
+
+const STALE_TMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+struct WriteHooks<'a> {
+    tighten: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    sync_dir: &'a dyn Fn(&Path) -> std::io::Result<()>,
 }
 
 fn update_credentials_at(
@@ -71,12 +85,33 @@ fn update_credentials_at(
     update: impl FnOnce(&mut serde_json::Value),
     tighten_file: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+    let remove = |tmp: &Path| std::fs::remove_file(tmp);
+    let sync_dir = |dir: &Path| sync_credentials_dir(dir);
+    update_credentials_with_hooks(
+        path,
+        update,
+        &WriteHooks {
+            tighten: tighten_file,
+            rename: &rename,
+            remove: &remove,
+            sync_dir: &sync_dir,
+        },
+    )
+}
+
+fn update_credentials_with_hooks(
+    path: &Path,
+    update: impl FnOnce(&mut serde_json::Value),
+    hooks: &WriteHooks<'_>,
+) -> Result<(), String> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = path
         .parent()
         .ok_or_else(|| format!("credentials path has no parent: {}", path.display()))?;
     create_private_dir(dir).map_err(|error| format!("prepare {}: {error}", dir.display()))?;
+    sweep_stale_temps(path);
 
     let mut credentials = read_credentials_at(path);
     update(&mut credentials);
@@ -89,23 +124,111 @@ fn update_credentials_at(
         file.write_all(&encoded).and_then(|()| file.sync_all())
     };
     drop(file);
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {error}", tmp.display()));
+    let result = (|| {
+        if let Err(error) = written {
+            return Err(format!("write {}: {error}", tmp.display()));
+        }
+        if let Err(error) = (hooks.tighten)(&tmp) {
+            return Err(format!(
+                "set private permissions on credentials file failed: {error}"
+            ));
+        }
+        if let Err(error) = (hooks.rename)(&tmp, path) {
+            return Err(format!("replace {}: {error}", path.display()));
+        }
+        if let Err(error) = (hooks.sync_dir)(dir) {
+            return Err(format!(
+                "replaced {} but syncing directory {} failed: {error}",
+                path.display(),
+                dir.display()
+            ));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match cleanup_tmp(&tmp, hooks.remove) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(format!("{error}; {cleanup_error}")),
+        },
     }
-    if let Err(error) = tighten_file(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "set private permissions on credentials file failed: {error}"
-        ));
-    }
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("replace {}: {error}", path.display()));
-    }
-    Ok(())
 }
 
+fn cleanup_tmp(
+    tmp: &Path,
+    remove: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match remove(tmp) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cleanup of temporary credentials file {} failed: {error}",
+            tmp.display()
+        )),
+    }
+}
+
+/// Remove temporary files abandoned by a writer that could not delete them
+/// (for example after a crash or a rename failure with a failing unlink). Only
+/// regular files matching this target's private temp naming pattern and older
+/// than [`STALE_TMP_AGE`] are touched, so a concurrent writer's live temp file
+/// is left alone. Best-effort: a sweep failure never blocks a credential write.
+fn sweep_stale_temps(target: &Path) {
+    let Some(dir) = target.parent() else {
+        return;
+    };
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    let Some(cutoff) = SystemTime::now().checked_sub(STALE_TMP_AGE) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) || !file_name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sync_credentials_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Tightens `~/.evobuddy` to 0700 on every credential write, including an
+/// existing directory (EvoBuddy#83 item 3 kept this deliberately: the
+/// directory holds API keys and plugin state, so leaving it group/world
+/// accessible would weaken the 0600 file guarantee).
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -587,6 +710,242 @@ mod tests {
         }, &tighten_private)
         .unwrap();
         assert_eq!(read_credentials_at(&path), serde_json::json!({"B": "fresh"}));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_failure_removes_temp_and_preserves_existing_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("rename-fail");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("old");
+        }, &tighten_private)
+        .unwrap();
+
+        let tighten = |tmp: &Path| tighten_private(tmp);
+        let rename = |_from: &Path, _to: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected rename failure",
+            ))
+        };
+        let remove = |tmp: &Path| std::fs::remove_file(tmp);
+        let sync_dir = |dir: &Path| sync_credentials_dir(dir);
+        let hooks = WriteHooks {
+            tighten: &tighten,
+            rename: &rename,
+            remove: &remove,
+            sync_dir: &sync_dir,
+        };
+
+        let error = update_credentials_with_hooks(&path, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &hooks)
+        .unwrap_err();
+        assert!(error.contains("injected rename failure"), "{error}");
+        assert_eq!(read_credentials_at(&path)["A"], "old");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fresh = dir.join("fresh.json");
+        let error = update_credentials_with_hooks(&fresh, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &hooks)
+        .unwrap_err();
+        assert!(error.contains("injected rename failure"), "{error}");
+        assert!(!fresh.exists(), "rename failure must not create the target");
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["credentials.json".to_string()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_file_cleanup_failure_is_reported_with_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("cleanup-fail");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("old");
+        }, &tighten_private)
+        .unwrap();
+
+        let tighten = |tmp: &Path| tighten_private(tmp);
+        let rename = |_from: &Path, _to: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected rename failure",
+            ))
+        };
+        let remove = |_tmp: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected cleanup failure",
+            ))
+        };
+        let sync_dir = |dir: &Path| sync_credentials_dir(dir);
+        let hooks = WriteHooks {
+            tighten: &tighten,
+            rename: &rename,
+            remove: &remove,
+            sync_dir: &sync_dir,
+        };
+
+        let error = update_credentials_with_hooks(&path, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &hooks)
+        .unwrap_err();
+        assert!(error.contains("injected rename failure"), "{error}");
+        assert!(error.contains("injected cleanup failure"), "{error}");
+
+        let leaked: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry.file_name().and_then(|name| name.to_str()) != Some("credentials.json"))
+            .collect();
+        assert_eq!(leaked.len(), 1, "{leaked:?}");
+        assert_eq!(
+            std::fs::metadata(&leaked[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            error.contains(&leaked[0].display().to_string()),
+            "cleanup error must name the leaked temp file: {error}"
+        );
+
+        std::fs::remove_file(&leaked[0]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stale_temporary_files_are_swept_but_fresh_ones_are_kept() {
+        let root = temp_root("sweep");
+        let dir = root.join(".evobuddy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        let stale = dir.join(".credentials.json.0000000000000001.tmp");
+        let fresh = dir.join(".credentials.json.0000000000000002.tmp");
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("x");
+        }, &tighten_private)
+        .unwrap();
+
+        assert!(!stale.exists(), "stale temp file must be swept");
+        assert!(fresh.exists(), "fresh temp file may belong to a live writer");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_data_dir_is_tightened_to_private_on_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("existing-dir");
+        let dir = root.join(".evobuddy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("credentials.json");
+
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("x");
+        }, &tighten_private)
+        .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn data_dir_prepare_failure_is_propagated() {
+        let root = temp_root("prepare-fail");
+        let blocker = root.join(".evobuddy");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("credentials.json");
+
+        let error = update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("x");
+        }, &tighten_private)
+        .unwrap_err();
+        assert!(error.contains("prepare"), "{error}");
+        assert!(std::fs::metadata(&blocker).unwrap().is_file());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_failure_after_rename_is_reported() {
+        let root = temp_root("sync-fail");
+        let dir = root.join(".evobuddy");
+        let path = dir.join("credentials.json");
+        update_credentials_at(&path, |credentials| {
+            credentials["A"] = serde_json::json!("old");
+        }, &tighten_private)
+        .unwrap();
+
+        let tighten = |tmp: &Path| tighten_private(tmp);
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let remove = |tmp: &Path| std::fs::remove_file(tmp);
+        let sync_dir = |_dir: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected directory sync failure",
+            ))
+        };
+        let hooks = WriteHooks {
+            tighten: &tighten,
+            rename: &rename,
+            remove: &remove,
+            sync_dir: &sync_dir,
+        };
+
+        let error = update_credentials_with_hooks(&path, |credentials| {
+            credentials["A"] = serde_json::json!("new");
+        }, &hooks)
+        .unwrap_err();
+        assert!(error.contains("injected directory sync failure"), "{error}");
+        assert_eq!(read_credentials_at(&path)["A"], "new");
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["credentials.json".to_string()]);
 
         std::fs::remove_dir_all(&root).unwrap();
     }
