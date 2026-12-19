@@ -775,6 +775,7 @@ pub fn build(
         let window = window.clone();
         Rc::new(move |picker: Picker, index: usize| {
             let mut app = store.borrow_mut();
+            let mut permission_save_error: Option<String> = None;
             // "+ New Workspace" / "Open Local Folder" run their own dialogs
             // and select the result themselves.
             let workspace_count = app.workspaces.len();
@@ -835,13 +836,28 @@ pub fn build(
                 }
                 Picker::Permission => {
                     app.permission = index;
-                    crate::router::persist_permission_mode(index);
+                    if let Err(error) = crate::router::persist_permission_mode(index) {
+                        permission_save_error = Some(error);
+                    }
                 }
                 // The add-context menu performs an action; there is nothing to
                 // remember between openings.
                 Picker::Add => {}
             }
             drop(app);
+            if let Some(error) = permission_save_error {
+                let dialog = gtk::MessageDialog::new(
+                    Some(&window),
+                    gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+                    gtk::MessageType::Error,
+                    gtk::ButtonsType::Close,
+                    "Could not save the permission mode",
+                );
+                dialog.set_title("Save failed");
+                dialog.format_secondary_text(Some(&error));
+                dialog.show_all();
+                dialog.present();
+            }
             // Unassigning can leave an empty Temporary workspace behind.
             let removed = {
                 let mut app = store.borrow_mut();

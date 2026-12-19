@@ -518,12 +518,12 @@ fn model_section() -> gtk::Box {
         0,
     );
     let list = vbox(6);
+    let status = wrap("", "eb-settings-status");
     page.pack_start(&list, false, false, 0);
-    fill_model_rows(&page, &list);
+    fill_model_rows(&page, &list, &status);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let use_dsh = flat_button("eb-settings-apply");
     use_dsh.add(&text("Use dsh as default", "eb-settings-apply-label"));
-    let status = wrap("", "eb-settings-status");
     actions.pack_start(&use_dsh, false, false, 0);
     actions.pack_start(&status, true, true, 0);
     page.pack_start(&actions, false, false, 0);
@@ -596,7 +596,15 @@ fn route_chip(
     button
 }
 
-fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
+fn delete_provider_message(
+    config: &mut crate::models::ModelConfig,
+    id: &str,
+) -> Result<(), String> {
+    crate::models::delete_provider(config, id)
+        .map_err(|error| format!("Delete failed: {error}"))
+}
+
+fn fill_model_rows(page: &gtk::Box, list: &gtk::Box, status: &gtk::Label) {
     clear_children(list);
     let config = crate::models::load();
     for provider in &config.providers {
@@ -617,21 +625,32 @@ fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
         edit.add(&text("Edit", "eb-settings-preview-label"));
         let page_for_edit = page.clone();
         let list_for_edit = list.clone();
+        let status_for_edit = status.clone();
         let provider_for_edit = provider.clone();
         edit.connect_clicked(move |_| {
-            open_model_editor(&page_for_edit, &list_for_edit, Some(provider_for_edit.clone()));
+            open_model_editor(
+                &page_for_edit,
+                &list_for_edit,
+                &status_for_edit,
+                Some(provider_for_edit.clone()),
+            );
         });
         row.pack_end(&edit, false, false, 0);
         let delete = flat_button("eb-settings-stop");
         delete.add(&text("Delete", "eb-settings-stop-label"));
         let page_for_delete = page.clone();
         let list_for_delete = list.clone();
+        let status_for_delete = status.clone();
         let id = provider.id.clone();
         delete.connect_clicked(move |_| {
             let mut config = crate::models::load();
-            if crate::models::delete_provider(&mut config, &id).is_ok() {
-                crate::bridge::stop();
-                fill_model_rows(&page_for_delete, &list_for_delete);
+            match delete_provider_message(&mut config, &id) {
+                Ok(()) => {
+                    status_for_delete.set_text("");
+                    crate::bridge::stop();
+                    fill_model_rows(&page_for_delete, &list_for_delete, &status_for_delete);
+                }
+                Err(message) => status_for_delete.set_text(&message),
             }
         });
         row.pack_end(&delete, false, false, 0);
@@ -641,14 +660,20 @@ fn fill_model_rows(page: &gtk::Box, list: &gtk::Box) {
     add.add(&text("+ Add model provider", "eb-settings-add-provider-label"));
     let page_for_add = page.clone();
     let list_for_add = list.clone();
+    let status_for_add = status.clone();
     add.connect_clicked(move |_| {
-        open_model_editor(&page_for_add, &list_for_add, None);
+        open_model_editor(&page_for_add, &list_for_add, &status_for_add, None);
     });
     list.pack_start(&add, false, false, 0);
     list.show_all();
 }
 
-fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::models::Provider>) {
+fn open_model_editor(
+    page: &gtk::Box,
+    list: &gtk::Box,
+    status: &gtk::Label,
+    existing: Option<crate::models::Provider>,
+) {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title(if existing.is_some() { "Edit model provider" } else { "Add model provider" });
     window.set_default_size(480, 300);
@@ -698,6 +723,7 @@ fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::m
 
     let page = page.clone();
     let list = list.clone();
+    let status_for_save = status.clone();
     let window_for_save = window.clone();
     save.connect_clicked(move |_| {
         let provider_id = id.text().to_string().trim().to_string();
@@ -730,7 +756,7 @@ fn open_model_editor(page: &gtk::Box, list: &gtk::Box, existing: Option<crate::m
         match crate::models::save(&config) {
             Ok(()) => {
                 crate::bridge::stop();
-                fill_model_rows(&page, &list);
+                fill_model_rows(&page, &list, &status_for_save);
                 window_for_save.close();
             }
             Err(message) => error.set_text(&message),
@@ -1628,5 +1654,29 @@ pub fn open() {
         gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
             capture_window(&window, &path);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_failure_is_surfaced_as_a_visible_message() {
+        let mut config = crate::models::ModelConfig {
+            provider: "only".into(),
+            model: "only-model".into(),
+            providers: vec![crate::models::Provider {
+                id: "only".into(),
+                models: vec!["only-model".into()],
+                custom: true,
+            }],
+            api_key: String::new(),
+        };
+        let message = delete_provider_message(&mut config, "only").unwrap_err();
+        assert_eq!(
+            message,
+            "Delete failed: at least one provider is required"
+        );
     }
 }

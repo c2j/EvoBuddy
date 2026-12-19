@@ -426,13 +426,16 @@ pub fn mode_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Remember the composer ◇ choice across restarts. `load` only updates the
-/// in-memory mode; the picker is what writes `router.json`.
-pub fn persist_permission_mode(mode: usize) {
+/// in-memory mode; the picker is what writes `router.json`. Write or
+/// permission errors are returned to the caller instead of being swallowed
+/// (EvoBuddy#83 item 2, aligned with #80's fail-loud credentials writes).
+pub fn persist_permission_mode(mode: usize) -> Result<(), String> {
     set_permission_mode(mode);
     if let Some(router) = router() {
         let config = router.config();
-        let _ = save(&config);
+        save(&config)?;
     }
+    Ok(())
 }
 
 pub fn install(router: Arc<AgentRouter>) {
@@ -565,6 +568,46 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["CUSTOM_MODEL_API_KEY"], "k-router-secret");
 
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn router_save_propagates_credentials_write_failure() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = std::env::temp_dir().join(format!(
+            "eb-router-credential-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let evobuddy = temp.join(".evobuddy");
+        std::fs::create_dir_all(evobuddy.join("credentials.json")).unwrap();
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &temp);
+        let mut config = RouterConfig::default();
+        config.custom.api_key = "k-router-secret".into();
+        let result = save(&config);
+        let names: Vec<String> = std::fs::read_dir(&evobuddy)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        match previous_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("replace") && error.contains("credentials.json"),
+            "{error}"
+        );
+        assert!(
+            names.iter().all(|name| !name.ends_with(".tmp")),
+            "failed save leaked a temporary file: {names:?}"
+        );
+        assert!(evobuddy.join("credentials.json").is_dir());
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
