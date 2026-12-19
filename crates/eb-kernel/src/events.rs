@@ -103,6 +103,13 @@ pub enum KernelEvent {
         path: String,
         branch: String,
     },
+    /// Automatic worktree allocation failed and the task fell back to the
+    /// existing conflict handling (e.g. parking Blocked under Queue).
+    WorktreeAllocationFailed {
+        task: TaskId,
+        run: RunId,
+        reason: String,
+    },
     /// A worktree was released with the task; `reclaimed` is false when
     /// uncommitted or unmerged work forced it to be retained.
     WorktreeReleased {

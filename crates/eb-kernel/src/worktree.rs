@@ -184,6 +184,22 @@ pub fn ensure_private_root(root: &Path) -> Result<PathBuf, String> {
     Ok(normalize_dir(root))
 }
 
+/// Kernel ids are generated as `wt_<hex>`; persisted/forged ids are accepted
+/// only within a path-safe charset so they can never traverse directories.
+fn validate_id(id: &WorktreeId) -> Result<(), String> {
+    let s = id.as_str();
+    if !s.starts_with("wt_")
+        || s.len() <= 3
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("worktree id {s:?} is not a valid kernel worktree id"));
+    }
+    Ok(())
+}
+
 fn check_candidate_paths(
     root: &Path,
     candidate: &Path,
@@ -224,16 +240,28 @@ fn check_candidate_paths(
 /// root directory. The caller can run authorization/admission checks on the
 /// planned paths before calling [`create_planned`].
 pub fn plan(ctx: &GitContext, root: &Path, id: WorktreeId) -> Result<WorktreePlan, String> {
+    validate_id(&id)?;
     let root_n = ensure_private_root(root)?;
-    let path = root_n.join(id.as_str());
-    if std::fs::symlink_metadata(&path).is_ok() {
-        return Err(format!("worktree path {} already exists", path.display()));
+    let candidate = root_n.join(id.as_str());
+    if std::fs::symlink_metadata(&candidate).is_ok() {
+        return Err(format!("worktree path {} already exists", candidate.display()));
     }
-    let workdir = if ctx.rel_dir.as_os_str().is_empty() {
+    // Check and return the same normalized path: git resolves `..` itself, so
+    // an un-normalized candidate could land outside the private root.
+    let path = normalize_dir(&candidate);
+    if path != candidate || path.parent() != Some(root_n.as_path()) {
+        return Err(format!(
+            "worktree path {} is not the normalized candidate {}",
+            path.display(),
+            candidate.display()
+        ));
+    }
+    let raw_workdir = if ctx.rel_dir.as_os_str().is_empty() {
         path.clone()
     } else {
         path.join(&ctx.rel_dir)
     };
+    let workdir = normalize_dir(&raw_workdir);
     check_candidate_paths(&root_n, &path, &workdir, ctx)?;
     let branch = format!("evobuddy/{id}");
     let existed = git_output(
@@ -273,8 +301,25 @@ pub fn create_planned(
     root: &Path,
     plan: &WorktreePlan,
 ) -> Result<CreatedWorktree, String> {
+    validate_id(&plan.id)?;
+    let expected_branch = format!("evobuddy/{}", plan.id);
+    if plan.branch != expected_branch {
+        return Err(format!(
+            "branch {} is not the kernel branch for {}",
+            plan.branch, plan.id
+        ));
+    }
     let root_n = normalize_dir(root);
-    check_candidate_paths(&root_n, &plan.path, &plan.workdir, ctx)?;
+    let expected_path = root_n.join(plan.id.as_str());
+    let plan_path = normalize_dir(&plan.path);
+    if plan_path != expected_path {
+        return Err(format!(
+            "worktree plan path {} is not the normalized candidate {}",
+            plan.path.display(),
+            expected_path.display()
+        ));
+    }
+    check_candidate_paths(&root_n, &plan_path, &plan.workdir, ctx)?;
     let output = git_output(
         &ctx.repo_root,
         &[
@@ -282,24 +327,24 @@ pub fn create_planned(
             "add",
             "-b",
             &plan.branch,
-            plan.path.to_string_lossy().as_ref(),
+            plan_path.to_string_lossy().as_ref(),
         ],
     )?;
     if !output.status.success() {
-        cleanup_failed_create(&root_n, &plan.path);
+        cleanup_failed_create(&root_n, &plan_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git worktree add failed: {}", stderr.trim()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&plan.path, std::fs::Permissions::from_mode(0o700))
+        if let Err(e) = std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o700))
         {
-            cleanup_failed_create(&root_n, &plan.path);
-            return Err(format!("cannot secure worktree {}: {e}", plan.path.display()));
+            cleanup_failed_create(&root_n, &plan_path);
+            return Err(format!("cannot secure worktree {}: {e}", plan_path.display()));
         }
     }
-    let path = normalize_dir(&plan.path);
+    let path = normalize_dir(&plan_path);
     let workdir = normalize_dir(&plan.workdir);
     if !workdir.is_dir() {
         cleanup_failed_create(&root_n, &path);
@@ -323,6 +368,7 @@ pub fn create_planned(
 /// Record fields are persisted state; validate everything that decides what
 /// git/remove operations may run before using any of it.
 fn validate_record(root: &Path, record: &WorktreeRecord) -> Result<PathBuf, String> {
+    validate_id(&record.id)?;
     let expected_branch = format!("evobuddy/{}", record.id);
     if record.branch != expected_branch {
         return Err(format!(
@@ -381,6 +427,25 @@ pub fn cleanup(root: &Path, record: &WorktreeRecord) -> Result<CleanupOutcome, S
             record.branch
         )));
     }
+    // Re-check the branch ref itself before touching anything. A surviving
+    // process can commit into the worktree between the first rev-list and the
+    // removal; verifying the branch tip keeps the worktree on disk in that
+    // case, and the expected-tip ref deletion below closes the remaining race.
+    let verified_tip = match check_branch_base(&record.repo_root, &record.branch, &record.base_commit)? {
+        BranchCheck::Missing => {
+            return Ok(CleanupOutcome::Retained(format!(
+                "branch {} is missing",
+                record.branch
+            )));
+        }
+        BranchCheck::Unmerged(commits) => {
+            return Ok(CleanupOutcome::Retained(format!(
+                "{commits} unmerged commit(s) on branch {}",
+                record.branch
+            )));
+        }
+        BranchCheck::BaseOnly(tip) => tip,
+    };
     let output = git_output(
         &record.repo_root,
         &["worktree", "remove", path.to_string_lossy().as_ref()],
@@ -392,51 +457,107 @@ pub fn cleanup(root: &Path, record: &WorktreeRecord) -> Result<CleanupOutcome, S
             stderr.trim()
         )));
     }
-    delete_branch(record)?;
-    Ok(CleanupOutcome::Reclaimed)
+    match delete_branch_at_tip(&record.repo_root, &record.branch, &verified_tip)? {
+        BranchDelete::Deleted => Ok(CleanupOutcome::Reclaimed),
+        BranchDelete::Retained(reason) => Ok(CleanupOutcome::Retained(reason)),
+    }
 }
 
-fn cleanup_orphan_branch(record: &WorktreeRecord) -> Result<CleanupOutcome, String> {
-    let branch_ref = format!("refs/heads/{}", record.branch);
-    let exists = git_output(
-        &record.repo_root,
-        &["show-ref", "--verify", "--quiet", &branch_ref],
+#[derive(Debug)]
+enum BranchCheck {
+    Missing,
+    BaseOnly(String),
+    Unmerged(u64),
+}
+
+#[derive(Debug)]
+enum BranchDelete {
+    Deleted,
+    Retained(String),
+}
+
+fn branch_tip(repo_root: &Path, branch: &str) -> Result<Option<String>, String> {
+    let ref_name = format!("refs/heads/{branch}");
+    let output = git_output(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", &format!("{ref_name}^{{commit}}")],
     )?;
-    if !exists.status.success() {
-        return Ok(CleanupOutcome::Reclaimed);
+    if !output.status.success() {
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git rev-parse {ref_name} failed: {}", stderr.trim()));
     }
-    let range = format!("{}..{}", record.base_commit, branch_ref);
-    let count = git_stdout(&record.repo_root, &["rev-list", "--count", &range])?;
+    let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if tip.is_empty() || tip.len() > 64 || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("branch {branch} resolved to invalid commit {tip:?}"));
+    }
+    Ok(Some(tip))
+}
+
+/// Verify the branch tip against `base_commit`. Returns the verified tip so
+/// the caller can delete exactly that ref value atomically with update-ref.
+fn check_branch_base(
+    repo_root: &Path,
+    branch: &str,
+    base_commit: &str,
+) -> Result<BranchCheck, String> {
+    let Some(tip) = branch_tip(repo_root, branch)? else {
+        return Ok(BranchCheck::Missing);
+    };
+    let range = format!("{base_commit}..{tip}");
+    let count = git_stdout(repo_root, &["rev-list", "--count", &range])?;
     let commits: u64 = count
         .trim()
         .parse()
-        .map_err(|_| "cannot parse rev-list count".to_string())?;
+        .map_err(|_| format!("cannot parse rev-list count {:?}", count.trim()))?;
     if commits > 0 {
-        return Ok(CleanupOutcome::Retained(format!(
-            "{commits} unmerged commit(s) on branch {}",
-            record.branch
-        )));
+        Ok(BranchCheck::Unmerged(commits))
+    } else {
+        Ok(BranchCheck::BaseOnly(tip))
     }
-    delete_branch(record)?;
-    Ok(CleanupOutcome::Reclaimed)
 }
 
-fn delete_branch(record: &WorktreeRecord) -> Result<(), String> {
-    // `-D` is safe only after the caller proved the branch has no commits
-    // beyond `base_commit` and the branch name is kernel-owned (validated).
-    let output = git_output(
-        &record.repo_root,
-        &["branch", "-D", &record.branch],
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "branch {} could not be removed: {}",
-            record.branch,
-            stderr.trim()
-        ));
+fn cleanup_orphan_branch(record: &WorktreeRecord) -> Result<CleanupOutcome, String> {
+    match check_branch_base(&record.repo_root, &record.branch, &record.base_commit)? {
+        BranchCheck::Missing => Ok(CleanupOutcome::Reclaimed),
+        BranchCheck::Unmerged(commits) => Ok(CleanupOutcome::Retained(format!(
+            "{commits} unmerged commit(s) on branch {}",
+            record.branch
+        ))),
+        BranchCheck::BaseOnly(tip) => {
+            match delete_branch_at_tip(&record.repo_root, &record.branch, &tip)? {
+                BranchDelete::Deleted => Ok(CleanupOutcome::Reclaimed),
+                BranchDelete::Retained(reason) => Ok(CleanupOutcome::Retained(reason)),
+            }
+        }
     }
-    Ok(())
+}
+
+/// Delete the kernel branch only if the ref still points at the exact tip that
+/// was verified to carry no commits beyond the base. `update-ref -d <ref>
+/// <old>` is a compare-and-swap: if a commit landed after the check, or the
+/// branch moved to another tip, git refuses the delete and the branch (with
+/// its commits) is retained.
+fn delete_branch_at_tip(
+    repo_root: &Path,
+    branch: &str,
+    expected_tip: &str,
+) -> Result<BranchDelete, String> {
+    let ref_name = format!("refs/heads/{branch}");
+    let output = git_output(repo_root, &["update-ref", "-d", &ref_name, expected_tip])?;
+    if output.status.success() {
+        return Ok(BranchDelete::Deleted);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if branch_tip(repo_root, branch)?.is_none() {
+        return Ok(BranchDelete::Deleted);
+    }
+    Ok(BranchDelete::Retained(format!(
+        "branch {branch} changed after verification; kept (expected {expected_tip}): {}",
+        stderr.trim()
+    )))
 }
 
 #[cfg(test)]

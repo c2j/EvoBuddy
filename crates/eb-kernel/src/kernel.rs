@@ -959,7 +959,16 @@ impl Kernel {
                         Err(AdmissionError::Conflict { holders }) => Some(holders),
                     };
                 }
-                Err(_) => {}
+                Err(error) => {
+                    self.emit(KernelEvent::WorktreeAllocationFailed {
+                        task: task_id.clone(),
+                        run: run_id.clone(),
+                        reason: error.to_string(),
+                    })
+                    .ok();
+                    let failed: Result<WorktreeRecord, KernelError> = Err(error);
+                    self.audit(session, "allocate_worktree", task_id.to_string(), &failed);
+                }
             }
         }
         if let Some(holders) = conflict {

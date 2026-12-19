@@ -5,10 +5,15 @@
 //! actual safety checks (status, unmerged commits, branch removal).
 
 use eb_kernel::*;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Tests that prepend a git shim to PATH serialize on this lock; other tests
+/// only ever see the shim delegate to the real git binary.
+static SHIM_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn tmpdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -57,6 +62,80 @@ fn git_repo(tag: &str) -> PathBuf {
     git_ok(&repo, &["add", "README.md"]);
     git_ok(&repo, &["commit", "-m", "init"]);
     repo
+}
+
+fn real_git() -> String {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("git");
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if candidate
+                        .metadata()
+                        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                    {
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+                #[cfg(not(unix))]
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "/usr/bin/git".into()
+}
+
+fn write_shim(dir: &Path, body: &str) -> PathBuf {
+    let script = dir.join("git");
+    std::fs::write(&script, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    script
+}
+
+struct ShimEnv {
+    old_path: Option<OsString>,
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl ShimEnv {
+    fn apply(shim_dir: &Path, vars: &[(&'static str, String)]) -> Self {
+        let old_path = std::env::var_os("PATH");
+        let mut saved = Vec::new();
+        for (key, value) in vars {
+            saved.push((*key, std::env::var_os(key)));
+            std::env::set_var(key, value);
+        }
+        let base = old_path.clone().unwrap_or_default();
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", shim_dir.display(), base.to_string_lossy()),
+        );
+        Self { old_path, saved }
+    }
+}
+
+impl Drop for ShimEnv {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        match &self.old_path {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+    }
 }
 
 fn caps() -> AgentCapabilities {
@@ -599,6 +678,23 @@ fn reject_policy_refuses_and_queue_without_a_git_repo_parks_blocked() {
         .is_some_and(|r| r.starts_with(eb_kernel::kernel::DIR_REASON_PREFIX)));
     assert!(k.worktrees().is_empty());
     assert!(!has_event(&k, |e| matches!(e, KernelEvent::WorktreeAllocated { .. })));
+    assert!(has_event(&k, |e| matches!(
+        e,
+        KernelEvent::WorktreeAllocationFailed { task: t, run: r, reason }
+            if *t == b && *r == run && !reason.is_empty()
+    )));
+    let auto_refusal = k.events_since(EventCursor(0)).into_iter().find_map(|e| match e.event {
+        KernelEvent::EntryAudited { op, target, allowed: false, reason, .. }
+            if op == "allocate_worktree" && target == b.to_string() =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    });
+    assert!(
+        auto_refusal.is_some_and(|r| r.is_some()),
+        "failed auto allocation must be audited with a reason"
+    );
     k.cancel_dispatch(&ctl, &da).unwrap();
     assert!(wait_for(
         || k.get_dispatch(&da).map(|d| d.status.is_terminal()).unwrap_or(false)
@@ -636,4 +732,234 @@ fn a_worktree_root_inside_the_source_repo_is_refused() {
     assert!(!has_event(&k, |e| matches!(e, KernelEvent::WorktreeAllocated { .. })));
     drop(k);
     std::fs::remove_dir_all(&repo).ok();
+}
+
+#[test]
+fn plan_rejects_forged_ids_and_returns_normalized_paths() {
+    let repo = git_repo("plan-id-repo");
+    let root = tmpdir("plan-id-root");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let ctx = worktree::inspect_source(&repo).unwrap();
+
+    for forged in [
+        "wt_../../escape",
+        "wt_sub/dir",
+        "wt_a.b",
+        "wt_",
+        "",
+        "not_prefixed",
+        "wt_ok\n",
+    ] {
+        let err = worktree::plan(&ctx, &root, WorktreeId(forged.into())).unwrap_err();
+        assert!(
+            err.contains("not a valid kernel worktree id"),
+            "forged id {forged:?} must be refused: {err}"
+        );
+    }
+    assert!(!root.join("sub").exists());
+    assert!(!root.parent().unwrap().join("escape").exists());
+
+    // A still-valid id planned through an un-normalized root returns the
+    // canonical path the checks were made against.
+    let id = WorktreeId("wt_Normalized-123".into());
+    let unnormalized_root = nested.join("..");
+    let plan = worktree::plan(&ctx, &unnormalized_root, id.clone()).unwrap();
+    assert_eq!(plan.path, canon(&root).join(id.as_str()));
+    assert_eq!(plan.workdir, plan.path);
+    assert!(plan
+        .path
+        .components()
+        .all(|c| !matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir)));
+    assert!(plan.path.starts_with(canon(&root)));
+    assert!(!plan.path.exists(), "planning must not create the worktree");
+
+    // A persisted record with a traversal id is refused before any git call.
+    let bad = WorktreeRecord {
+        id: WorktreeId("wt_../../escape".into()),
+        task: TaskId::new(),
+        run: RunId::new(),
+        repo_root: repo.clone(),
+        source_workdir: repo.clone(),
+        path: canon(&root).join("escape"),
+        workdir: canon(&root).join("escape"),
+        branch: "evobuddy/wt_../../escape".into(),
+        base_commit: "a".repeat(40),
+        status: WorktreeStatus::Active,
+        retained_reason: None,
+        created_at_ms: 0,
+        released_at_ms: None,
+    };
+    let err = worktree::cleanup(&root, &bad).unwrap_err();
+    assert!(err.contains("not a valid kernel worktree id"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+fn shim_repo(tag: &str) -> (Kernel, SessionHandle, TaskId, WorktreeRecord, PathBuf, PathBuf) {
+    let data = tmpdir(&format!("{tag}-data"));
+    let repo = git_repo(&format!("{tag}-repo"));
+    let f = Arc::new(FakeFactory::new(caps()));
+    let k = Kernel::open(&data, vec![f], config(DirPolicy::Reject)).unwrap();
+    let ctl = k.control_session();
+    let run = k
+        .create_run(&ctl, "goal", IdempotencyKey::new(format!("run-{tag}")))
+        .unwrap();
+    let task = k
+        .add_task(&ctl, &run, task_spec(&repo), IdempotencyKey::new(format!("t-{tag}")))
+        .unwrap();
+    let rec = k.allocate_worktree(&ctl, &task).unwrap();
+    (k, ctl, task, rec, data, repo)
+}
+
+/// Reviewer P3 probe semantics: the shim answers the worktree's first
+/// `rev-list` with "0", then commits inside the worktree before returning.
+/// The cleanup re-check must see the commit and retain the worktree and branch.
+#[test]
+fn a_commit_landing_in_the_revlist_cleanup_window_is_retained() {
+    let _guard = SHIM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (k, ctl, _task, rec, data, repo) = shim_repo("toctou-a");
+    let shim_dir = tmpdir("toctou-a-shim");
+    let marker = shim_dir.join("injected.sha");
+    let real = real_git().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/bash\n\
+REAL='{real}'\n\
+if [ -n \"$EB_TOC_DIR\" ] && [ \"$2\" = \"$EB_TOC_DIR\" ] && [ \"$3\" = \"rev-list\" ]; then\n\
+  OUT=$(\"$REAL\" \"$@\") || exit $?\n\
+  cd \"$EB_TOC_DIR\" || exit 1\n\
+  echo injected > injected.txt\n\
+  \"$REAL\" add injected.txt >/dev/null 2>&1\n\
+  \"$REAL\" -c user.email=probe@invalid -c user.name=Probe commit -m injected-commit >/dev/null 2>&1\n\
+  \"$REAL\" rev-parse HEAD > '{marker}' 2>/dev/null\n\
+  printf '%s' \"$OUT\"\n\
+  exit 0\n\
+fi\n\
+exec \"$REAL\" \"$@\"\n",
+        marker = marker.display()
+    );
+    write_shim(&shim_dir, &script);
+    let env = ShimEnv::apply(
+        &shim_dir,
+        &[("EB_TOC_DIR", rec.path.to_string_lossy().into_owned())],
+    );
+    let outcome = k.reclaim_worktree(&ctl, &rec.id).unwrap();
+    drop(env);
+
+    let injected = std::fs::read_to_string(&marker)
+        .expect("the shim must have injected a commit during the first rev-list")
+        .trim()
+        .to_string();
+    assert_eq!(
+        outcome.status,
+        WorktreeStatus::Retained,
+        "a commit landing in the check window must retain: {:?}",
+        outcome.retained_reason
+    );
+    assert!(
+        outcome
+            .retained_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("unmerged commit")),
+        "{:?}",
+        outcome.retained_reason
+    );
+    assert!(rec.path.is_dir(), "retained worktree must stay on disk");
+    assert_eq!(
+        std::fs::read_to_string(rec.path.join("injected.txt")).unwrap().trim(),
+        "injected"
+    );
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    assert!(
+        git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .status
+            .success(),
+        "branch with the injected commit must survive"
+    );
+    assert!(
+        git(&repo, &["merge-base", "--is-ancestor", &injected, &branch_ref])
+            .status
+            .success(),
+        "injected commit {injected} must stay reachable from {branch_ref}"
+    );
+    assert!(has_event(&k, |e| matches!(
+        e,
+        KernelEvent::WorktreeReleased { worktree, reclaimed: false, .. } if *worktree == rec.id
+    )));
+    k.shutdown();
+    drop(k);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// The shim injects a commit during `worktree remove`, after the rev-list
+/// re-check. Deleting by expected-tip CAS must refuse; a plain `branch -D`
+/// would destroy the new commit.
+#[test]
+fn a_commit_landing_during_worktree_removal_is_not_destroyed() {
+    let _guard = SHIM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (k, ctl, _task, rec, data, repo) = shim_repo("toctou-b");
+    let shim_dir = tmpdir("toctou-b-shim");
+    let marker = shim_dir.join("injected.sha");
+    let real = real_git().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/bash\n\
+REAL='{real}'\n\
+if [ -n \"$EB_TOC_REPO\" ] && [ \"$2\" = \"$EB_TOC_REPO\" ] && [ \"$3\" = \"worktree\" ] && [ \"$4\" = \"remove\" ]; then\n\
+  cd \"$EB_TOC_DIR\" || exit 1\n\
+  echo injected > injected.txt\n\
+  \"$REAL\" add injected.txt >/dev/null 2>&1\n\
+  \"$REAL\" -c user.email=probe@invalid -c user.name=Probe commit -m injected-during-remove >/dev/null 2>&1\n\
+  \"$REAL\" rev-parse HEAD > '{marker}' 2>/dev/null\n\
+fi\n\
+exec \"$REAL\" \"$@\"\n",
+        marker = marker.display()
+    );
+    write_shim(&shim_dir, &script);
+    let env = ShimEnv::apply(
+        &shim_dir,
+        &[
+            ("EB_TOC_DIR", rec.path.to_string_lossy().into_owned()),
+            ("EB_TOC_REPO", rec.repo_root.to_string_lossy().into_owned()),
+        ],
+    );
+    let outcome = k.reclaim_worktree(&ctl, &rec.id).unwrap();
+    drop(env);
+
+    let injected = std::fs::read_to_string(&marker)
+        .expect("the shim must have injected a commit during worktree remove")
+        .trim()
+        .to_string();
+    assert_eq!(
+        outcome.status,
+        WorktreeStatus::Retained,
+        "a branch that moved after verification must be kept: {:?}",
+        outcome.retained_reason
+    );
+    assert!(
+        outcome
+            .retained_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("changed after verification")),
+        "{:?}",
+        outcome.retained_reason
+    );
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    assert!(
+        git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .status
+            .success(),
+        "branch with the injected commit must survive"
+    );
+    assert!(
+        git(&repo, &["merge-base", "--is-ancestor", &injected, &branch_ref])
+            .status
+            .success(),
+        "injected commit {injected} must stay reachable from {branch_ref}"
+    );
+    k.shutdown();
+    drop(k);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&repo);
 }
