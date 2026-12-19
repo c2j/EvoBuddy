@@ -26,7 +26,7 @@ use eb_api::process::ProcessSupervisor;
 use eb_api::{CordisError, EbPlugin, Ui};
 use serde_json::{json, Value};
 
-pub use manifest::Discovered;
+pub use manifest::{Discovered, RejectedManifest};
 pub use runtime::{Phase, PluginRuntime, RpcFailure, MAX_FRAME};
 
 /// Host-wide registry: the live plugin set plus where the switches are stored.
@@ -97,6 +97,9 @@ struct Table {
     /// a plugin can take its whole grace period, so the lock holder drains this
     /// after releasing the registry lock instead of shutting down in place.
     pending_shutdown: Vec<Arc<PluginRuntime>>,
+    /// Manifests refused by the last discovery pass. Kept for the Plugins
+    /// page only: no id, token, route, runtime, or state-file entry is created.
+    rejected: Vec<RejectedManifest>,
 }
 
 impl Table {
@@ -107,6 +110,7 @@ impl Table {
             order: Vec::new(),
             disabled,
             pending_shutdown: Vec::new(),
+            rejected: Vec::new(),
         }
     }
 
@@ -174,6 +178,18 @@ impl Table {
             list.sort();
         }
         changes
+    }
+
+    /// Apply one discovery pass: refresh the rejected-list snapshot and sync the
+    /// accepted manifests. A rescan always revalidates every manifest because
+    /// nothing is cached as rejected.
+    fn sync_scan(
+        &mut self,
+        scan: manifest::Discovery,
+        build: &dyn Fn(Discovered) -> Arc<PluginRuntime>,
+    ) -> Changes {
+        self.rejected = scan.rejected;
+        self.sync(scan.accepted, build)
     }
 
     /// Drop one plugin from the table, reaping its process.
@@ -381,12 +397,12 @@ impl EbPlugin for ExtLoaderPlugin {
     }
 
     fn mount(&self, ui: &Ui) -> Result<(), CordisError> {
-        let discovered = manifest::discover();
+        let scan = manifest::discover_all();
         let (runtimes, stopping) = {
             let mut registry = registry().lock().unwrap();
             registry.supervisor = Some(self.supervisor.clone());
             let supervisor = self.supervisor.clone();
-            registry.table.sync(discovered, &move |found| {
+            registry.table.sync_scan(scan, &move |found| {
                 PluginRuntime::new(found, supervisor.clone())
             });
             settle_state(&mut registry);
@@ -499,6 +515,12 @@ pub fn list() -> Vec<PluginEntry> {
     registry().lock().unwrap().table.entries()
 }
 
+/// Manifests refused by the most recent discovery pass, for the Plugins
+/// page's rejected-list section. These never entered the runtime registry.
+pub fn rejected() -> Vec<RejectedManifest> {
+    registry().lock().unwrap().table.rejected.clone()
+}
+
 /// Whether the management surface can reach this plugin. An id that was never
 /// discovered is not enabled: there is nothing to reach.
 pub fn is_enabled(id: &str) -> bool {
@@ -521,7 +543,7 @@ pub fn workbench_specs() -> Vec<WorkbenchSpec> {
 /// Re-scan the plugin directories: pick up installed plugins, replace the ones
 /// whose version moved, unload the ones that disappeared.
 pub fn rescan() -> Result<Changes, String> {
-    let discovered = manifest::discover();
+    let scan = manifest::discover_all();
     let (changes, stopping) = {
         let mut registry = registry().lock().unwrap();
         let supervisor = registry
@@ -530,7 +552,7 @@ pub fn rescan() -> Result<Changes, String> {
             .ok_or("loader 尚未挂载，无法派生子进程")?;
         let changes = registry
             .table
-            .sync(discovered, &move |found| PluginRuntime::new(found, supervisor.clone()));
+            .sync_scan(scan, &move |found| PluginRuntime::new(found, supervisor.clone()));
         settle_state(&mut registry);
         (changes, registry.table.take_pending_shutdown())
     };
@@ -922,5 +944,158 @@ mod tests {
         assert!(!table.disabled.contains("gone-plugin"), "卸载后不留残开关");
         assert!(table.disabled.contains("table-plugin"), "在场插件的禁用要留住");
         assert!(!table.entries()[0].enabled);
+    }
+
+    fn write_plugin(base: &std::path::Path, dir: &str, manifest: &str) -> PathBuf {
+        let root = base.join(dir);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("web").join("index.html"), "ok").unwrap();
+        std::fs::write(root.join("backend").join("plugin.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("plugin.json"), manifest).unwrap();
+        root
+    }
+
+    #[test]
+    fn rejected_manifest_has_no_side_effects_and_is_listed() {
+        let scratch = Scratch::new("zero-side-effects");
+        let root = write_plugin(
+            &scratch.base,
+            "plugins/rejected-probe",
+            r#"{
+                "schema_version": 1,
+                "id": "rejected-probe",
+                "version": "1.0.0",
+                "nav": {"glyph": "R", "label": "Rejected"},
+                "workbench": {"web_dir": "web", "entry_html": "index.html"},
+                "backend": {"command": "backend/plugin.sh"},
+                "future_key": true
+            }"#,
+        );
+        let discovery = manifest::scan_roots(&[root.clone()]);
+        assert!(discovery.accepted.is_empty());
+        assert_eq!(discovery.rejected.len(), 1);
+
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let state_path = scratch.base.join("state").join("plugin-state.json");
+        let mut registry = Registry {
+            supervisor: None,
+            table: Table::new(BTreeSet::new()),
+            state_path: state_path.clone(),
+            written: BTreeSet::new(),
+            state_error: None,
+        };
+        let changes = registry
+            .table
+            .sync_scan(discovery, &|_| panic!("rejected manifest created a runtime"));
+        settle_state(&mut registry);
+
+        assert!(changes.is_empty(), "{}", changes.summary());
+        assert_eq!(registry.table.rejected.len(), 1);
+        let item = &registry.table.rejected[0];
+        assert_eq!(item.root, root);
+        assert_eq!(item.id.as_deref(), Some("rejected-probe"));
+        assert_eq!(item.unknown_keys, vec!["$.future_key".to_string()]);
+        assert!(!item.suggested_action.is_empty());
+        // No registration, route/token surface, runtime, child, or state write.
+        assert!(registry.table.runtimes.is_empty());
+        assert!(registry.table.web_roots.is_empty());
+        assert!(registry.table.order.is_empty());
+        assert!(registry.table.nav_specs().is_empty());
+        assert!(registry.table.workbench_specs().is_empty());
+        assert!(registry.table.entries().is_empty());
+        assert!(registry.table.enabled().is_empty());
+        assert!(registry.table.runtimes.get("rejected-probe").is_none());
+        assert!(registry.table.pending_shutdown.is_empty());
+        assert!(registry.table.disabled.is_empty());
+        assert_eq!(supervisor.spawned.load(Ordering::SeqCst), 0);
+        assert!(supervisor.alive_pids().is_empty());
+        assert!(registry.supervisor.is_none());
+        assert!(registry.state_error.is_none());
+        assert!(
+            !state_path.exists(),
+            "rejected manifest must not write plugin-state.json"
+        );
+    }
+
+    #[test]
+    fn a_rejected_manifest_does_not_block_the_same_id_valid_plugin() {
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let scratch = Scratch::new("same-id");
+        let bad = write_plugin(
+            &scratch.base,
+            "plugins/bad",
+            r#"{
+                "schema_version": 1,
+                "id": "contested",
+                "version": "1.0.0",
+                "workbench": {"web_dir": "web"},
+                "backend": {"command": "backend/plugin.sh"},
+                "future_key": true
+            }"#,
+        );
+        let good = write_plugin(
+            &scratch.base,
+            "plugins/good",
+            r#"{
+                "schema_version": 1,
+                "id": "contested",
+                "version": "1.0.0",
+                "workbench": {"web_dir": "web"},
+                "backend": {"command": "backend/plugin.sh"}
+            }"#,
+        );
+        let scan = manifest::scan_roots(&[bad.clone(), good.clone()]);
+        let mut table = Table::new(BTreeSet::new());
+        let changes = table.sync_scan(scan, &scratch.build(&supervisor));
+        assert_eq!(changes.added, vec!["contested".to_string()]);
+        assert_eq!(table.entries().len(), 1);
+        assert_eq!(table.entries()[0].root, good);
+        assert_eq!(table.rejected.len(), 1);
+        assert_eq!(table.rejected[0].root, bad);
+        assert_eq!(table.rejected[0].unknown_keys, vec!["$.future_key".to_string()]);
+        assert_eq!(supervisor.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rescan_revalidates_a_manifest_and_clears_the_rejected_list() {
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let scratch = Scratch::new("rescan-revalidate");
+        let root = write_plugin(
+            &scratch.base,
+            "plugins/revalidated",
+            r#"{
+                "schema_version": 1,
+                "id": "revalidated-plugin",
+                "version": "1.0.0",
+                "workbench": {"web_dir": "web"},
+                "backend": {"command": "backend/plugin.sh"},
+                "future_key": true
+            }"#,
+        );
+        let mut table = Table::new(BTreeSet::new());
+        let first = table.sync_scan(manifest::scan_roots(&[root.clone()]), &scratch.build(&supervisor));
+        assert!(first.is_empty(), "{}", first.summary());
+        assert_eq!(table.rejected.len(), 1);
+        assert!(table.entries().is_empty());
+        assert!(table.runtimes.is_empty());
+
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "revalidated-plugin",
+                "version": "1.0.0",
+                "workbench": {"web_dir": "web"},
+                "backend": {"command": "backend/plugin.sh"}
+            }"#,
+        )
+        .unwrap();
+        let second =
+            table.sync_scan(manifest::scan_roots(&[root.clone()]), &scratch.build(&supervisor));
+        assert_eq!(second.added, vec!["revalidated-plugin".to_string()]);
+        assert_eq!(table.entries().len(), 1);
+        assert!(table.rejected.is_empty());
+        assert_eq!(supervisor.spawned.load(Ordering::SeqCst), 0);
     }
 }

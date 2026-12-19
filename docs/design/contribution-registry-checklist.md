@@ -3,6 +3,8 @@
 状态：实现已完成（待复审） · 日期：2026-12-19
 关联：c2j/EvoBuddy#76 · 上游：EvoPlugin-Spec#2/#3、EvoBuddy#77 的地基
 基线：`origin/main = e2b1014`（`git fetch origin` 后确认未推进）；分支 `c2j/w1-76-registry`
+D0 更新：Spec#7 宿主波次（2026-12-19）补登记 `engines` 并同步 Spec main `052e196` schema 镜像；
+未知键拒绝与 `engines` 读取实现在 `crates/plugins/eb-plugin-ext-loader/src/manifest.rs`。
 实现位置：`crates/eb-api/src/registry.rs`（`eb-api/src/lib.rs` 导出 `pub mod registry`）
 
 ## 0. 依据与可读性披露
@@ -12,9 +14,12 @@
   **可读**；本次仅以绝对路径只读访问该文件与同仓文件，未写入、未执行 git 操作。§5-B（Issue B）
   与 §1.4 G2/G3 是本次登记范围的直接来源。
 - D0 裁决记录 `proposals/2026-12-19-d0-unknown-keys-versioning.md` **可读**；附录 F 确认
-  #76 登记表是字段级 `Since` 归属的唯一权威，`engines` 属 D0 落地波次（Spec#7），本任务不登记。
+  #76 登记表是字段级 `Since` 归属的唯一权威。原 #76 任务未登记 `engines`；D0 落地波次
+  （Spec#7 宿主波次）已按裁决在 `MANIFEST_KEYS` 补登记（见 §3），其 `Since` 为未发版树版本
+  `0.7.42`，首个包含该实现的发行 tag 才是真实下界。
 - `spec/plugin.schema.json` **可读**；本文 §3 记录了人工核对时的键集合快照。
-- 本文与代码只做登记：**渲染保持显式**（宿主不读取本表驱动 widget），不含未知键拒绝逻辑。
+- `registry.rs` 本身只做登记：**渲染保持显式**（宿主不读取本表驱动 widget），不承载拒绝逻辑；
+  未知键拒绝由 `eb-plugin-ext-loader` 的 `manifest.rs` 消费本表并执行。
 
 ## 1. 为什么放在 `crates/eb-api/src/registry.rs`
 
@@ -51,21 +56,29 @@
 
 ## 3. 清单键登记区（v1 四层现存键）
 
-`MANIFEST_KEYS` 登记 root / `nav` / `workbench` / `backend` 四层现存键，纯数据，不含拒绝逻辑。
+`MANIFEST_KEYS` 登记 root / `nav` / `workbench` / `backend` 四层现存键与 root 的 `engines`
+键，纯数据，不含拒绝逻辑。`engines` 对象自身的封闭子键集 `{evobuddy}` 由加载器解析与对账
+测试约束（见 §5）。
 
 | 层 | 键 | Since |
 | :-- | :-- | :-- |
 | root | `schema_version`、`id`、`version`、`nav`、`workbench`、`backend` | `0.7.40` |
+| root | `engines` | `0.7.42`（未发版树版本；首个含该实现的发行 tag 为真实下界） |
 | `nav` | `glyph`、`label`、`badge` | `0.7.40` |
 | `workbench` | `web_dir`、`entry_html`、`layout_mode`、`allow_chat_drawer` | `0.7.40` |
 | `backend` | `command`、`args`、`activation` | `0.7.40` |
 
-schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` 的 `properties` 为 root
-`schema_version`/`id`/`version`/`nav`/`workbench`/`backend`，`nav.properties` 为
-`glyph`/`label`/`badge`，`workbench.properties` 为 `web_dir`/`entry_html`/`layout_mode`/
-`allow_chat_drawer`，`backend.properties` 为 `command`/`args`/`activation`——与上表完全一致。
-跨仓 schema 文件在 CI 中不保证存在，因此可执行对账以 `manifest.rs` 为准；schema 镜像与三方
-一致断言（schema 允许键集 == 登记表键集 == 宿主已知键集）按 D0 附录 F 归 Spec#7 conformance 波次。
+schema 镜像核对（人工，读取时快照）：上游 EvoPlugin-Spec `main = 052e196` 的
+`spec/plugin.schema.json` 的 root `properties` 为 `schema_version`/`id`/`version`/`nav`/
+`workbench`/`backend`/`engines`/`capabilities`/`execution`，root 与 `nav`/`workbench`/`backend`/
+`engines` 均 `additionalProperties: false`；`nav.properties` 为 `glyph`/`label`/`badge`，
+`workbench.properties` 为 `web_dir`/`entry_html`/`layout_mode`/`allow_chat_drawer`，
+`backend.properties` 为 `command`/`args`/`activation`，`engines.properties` 仅 `evobuddy`。
+宿主当前只认识上表列出的键（含 `engines.evobuddy`）：`capabilities`/`execution` 属 Spec#2
+键，宿主波次尚未到期，当前作为未知键被加载器拒绝——如实记录，不把它们写成已支持；登记表
+也不提前登记它们。跨仓 schema 文件在 CI 中不保证存在，因此可执行对账以 `manifest.rs` 为准；
+schema 镜像与三方一致断言（schema 允许键集 == 登记表键集 == 宿主已知键集）按 D0 附录 F 归
+Spec#7 conformance 波次。
 
 ## 4. `Since` 基线推导方法与结论
 
@@ -78,6 +91,7 @@ schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` �
 | `nav` / `notices` / `menus` / `composer_copy` / `chips` | `7d5f760`（M1 插件骨架） | 2026-10-18 | `0.4.0` | `v0.4.0`（2026-10-18） | `0.4.0` |
 | `workbenches` | `46e77ae`（M1.1 workbench 契约） | 2026-12-11 | `0.7.39` | `v0.7.40`（2026-12-14） | `0.7.40` |
 | 清单四层 16 键 | `633fc15`（M1.2 外部插件加载器） | 2026-12-11 | `0.7.39` | `v0.7.40`（2026-12-14） | `0.7.40` |
+| `engines` | 本 D0 宿主波次（Spec#7） | 2026-12-19 | `0.7.42` | 尚无（未发版） | `0.7.42` 暂记未发版树版本；首个包含该实现的 tag 为真实下界 |
 
 验证手段：
 
@@ -89,7 +103,9 @@ schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` �
   改名的 `.get("…")` / `nav_str("…")` 键；`git diff 7d5f760..HEAD -- crates/eb-api/src/contrib.rs`
   只新增 `workbenches` 字段，其余 5 点自 M1 起存在。
 
-结论：所有条目均推出精确基线版本，因此未使用“基线（D0 前现存键）”占位标注，也没有编造版本号。
+结论：除 `engines` 外均推出精确发行基线；`engines` 尚未发版，按 D0 Appendix F 记当前
+`Cargo.toml` 树版本 `0.7.42`，并在发版时以首个包含该实现的 tag 回填为真实下界——不猜测更旧版本，
+也没有编造发行号。
 
 ## 5. 可执行对账断言
 
@@ -101,8 +117,9 @@ schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` �
    - `manifest_keys_cover_all_four_layers_and_are_complete`：四层均非空、键名层内唯一、`Since` 合法。
 2. `crates/plugins/eb-plugin-ext-loader/tests/manifest_keys.rs`：
    - `manifest_keys_match_registry`：读取 `src/manifest.rs` 的解析源码（剔除 `#[cfg(test)]` 之后），
-     抽取 `value.get("…")` / `wb.get("…")` / `be.get("…")` 与 `nav_str("…")` 字面量键，按层与
-     `MANIFEST_KEYS` 做集合相等断言；未分类 receiver 直接判失败。
+     抽取 `value.get("…")` / `wb.get("…")` / `be.get("…")` / `engines.get("…")` 与
+     `nav_str("…")` 字面量键，按层与 `MANIFEST_KEYS` 做集合相等断言，并断言 `engines`
+     子键集合恰为 `{evobuddy}`；未分类 receiver 直接判失败。
 3. 变异验证（临时删条目 → 跑测试 → 恢复）实际输出：
    - 删除贡献点 `chips` 条目后：
      ```
@@ -132,9 +149,11 @@ schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` �
 4. **更新封闭集对账测试**：在 `registry.rs` 的 `contribution_points_match_contribs_closed_set`
    的穷举解构与 `fields` 列表中加入新字段名（破坏编译即提醒漏登记）。
 5. **若对外部机制开放**：在 `MANIFEST_KEYS` 登记新增清单键（带 `Since`），并同步更新加载器
-   `manifest.rs` 解析、宿主验证/渲染路径、`docs/plugin-protocol.md` 与 EvoPlugin-Spec 的
-   `spec/plugin-protocol.md` + `spec/plugin.schema.json`（跨仓变更按各自流程）；未知键拒绝与
-   `engines` 下界语义留给 D0 落地的 Spec#7 波次，不在本表承载。
+   `manifest.rs` 解析（封闭键集会自动接受新登记键；若为带子键的对象如 `engines`，还需同步
+   子键解析与对账测试）、宿主验证/渲染路径、`docs/plugin-protocol.md` 与 EvoPlugin-Spec 的
+   `spec/plugin-protocol.md` + `spec/plugin.schema.json`（跨仓变更按各自流程）。未知键拒绝与
+   `engines` 下界语义已由 Spec#7 D0 宿主波次在加载器落地；`capabilities`/`execution` 等待各自
+   宿主波次，当前保持为未登记（会被拒绝）。
 6. **渲染仍保持显式**：在宿主中手工接入 widget/渲染与必要的 `validate()` 断言；不得让
    `registry.rs` 驱动渲染或做输入拒绝。
 7. **人工核对三处一致**：登记表条目 ↔ 协议文档字段/区块表 ↔ schema 属性（名称、必填、类型/
@@ -146,10 +165,12 @@ schema 镜像核对（人工，读取时快照）：`spec/plugin.schema.json` �
 
 ## 7. 明确未做（边界）
 
-- 不改宿主 widget/渲染路径，不新增自动文档生成，不新增依赖；
+- `registry.rs` 仍为纯登记表：不新增自动文档生成、不新增依赖、渲染保持显式；未知键拒绝与
+  `engines` 解析在 `eb-plugin-ext-loader/src/manifest.rs`，不在登记表内做输入拒绝；
 - 不做类型演进（`&'static str` → owned 属 Spec#3/#4）；
-- 不做未知键拒绝逻辑（Spec#7），不登记 `engines`（D0 落地波次）；
+- 不解析/不登记 `capabilities`/`execution`（Spec#2 键，等待对应宿主波次；当前会被拒绝）；
+  不做 schema 三方一致断言（按 D0 附录 F 归 Spec#7 conformance 波次）；
 - 不登记身份挂载点（`identity.json` 尚未实施，随其实现波次补登记）；
-- 不触碰 `crates/eb/src/schedule.rs`、`crates/eb/src/host.rs`、
-  `crates/plugins/eb-plugin-ext-loader/src/manifest.rs`、`docs/plugin-protocol.md` 与任何
-  EvoPlugin-Spec 文件。
+- 原 #76 登记表任务未触碰 `crates/eb/src/schedule.rs`、`crates/eb/src/host.rs`、任何
+  EvoPlugin-Spec 文件；D0 宿主波次按任务边界只改动 `eb-plugin-ext-loader/src/manifest.rs`、
+  `src/lib.rs`、`crates/eb/src/ext_plugins_ui.rs`、`tests/manifest_keys.rs`、登记表与本文。

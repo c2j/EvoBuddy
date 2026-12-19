@@ -1272,6 +1272,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_command_still_returns_method_not_found() {
+        let _serial = SERIAL.lock().unwrap();
+        let (runtime, _sup) = fixture_runtime();
+        let failure = invoke(&runtime, "unknown_cmd").unwrap_err();
+        assert_eq!(failure.code, -32601);
+        assert!(!failure.message.is_empty());
+        runtime.shutdown();
+    }
+
+    #[test]
     fn event_emit_reaches_sink() {
         let _serial = SERIAL.lock().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
