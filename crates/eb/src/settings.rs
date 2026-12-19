@@ -1473,6 +1473,36 @@ fn external_plugins_page(alive: Rc<Cell<bool>>) -> gtk::Box {
     page
 }
 
+/// Settings → Identity: declared plugin profiles and the explicit
+/// confirm/adopt/revoke controls.
+fn identity_page(alive: Rc<Cell<bool>>) -> gtk::Box {
+    let page = vbox(8);
+    let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    let body = vbox(8);
+    class(&body, "eb-settings-groups");
+    scroller.add(&body);
+    page.pack_start(&scroller, true, true, 0);
+    let state = crate::identity_ui::PageState::new();
+    let refresher = Refresher::new();
+    let body_for_repaint = body.clone();
+    let refresher_for_repaint = refresher.clone();
+    let alive_for_repaint = alive.clone();
+    let state_for_repaint = state.clone();
+    refresher.install(Rc::new(move || {
+        crate::ext_plugins_ui::notify_shell();
+        if !alive_for_repaint.get() {
+            return;
+        }
+        crate::identity_ui::fill(&body_for_repaint, &refresher_for_repaint, &state_for_repaint);
+        body_for_repaint.show_all();
+    }));
+    crate::identity_ui::fill(&body, &refresher, &state);
+    crate::identity_ui::watch(body.clone(), refresher, alive, state);
+    page
+}
+
 /// Open the Settings window. The window owns the controller; closing it stops
 /// the sidecar so the experiment leaves no process behind.
 pub fn open() {
@@ -1518,6 +1548,7 @@ pub fn open() {
     stack.add_named(&models_page(route_chips.clone()), "models");
     stack.add_named(&plugins_page(controller.clone()), "plugins");
     stack.add_named(&external_plugins_page(alive.clone()), "external-plugins");
+    stack.add_named(&identity_page(alive.clone()), "identity");
     stack.add_named(&presets_page(route_chips.clone()), "presets");
     stack.add_named(
         &simple_page("About", concat!("EvoBuddy ", env!("CARGO_PKG_VERSION"), " — WorkBuddy-style GTK client.")),
@@ -1532,6 +1563,7 @@ pub fn open() {
         ("models", "Models", "Models", "dsh providers and custom models"),
         ("plugins", "Built-in plugins", "Built-in plugins", "Runtime dsh host plugins"),
         ("external-plugins", "Plugins", "Plugins", "External plugins in ~/.evobuddy/plugins"),
+        ("identity", "Identity", "Identity", "Plugin-device identity declarations"),
         ("presets", "Agent presets", "Agent presets", "ACP agents, experts and skills"),
         ("about", "About", "About", "Application information"),
     ];

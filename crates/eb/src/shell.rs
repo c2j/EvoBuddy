@@ -2132,6 +2132,23 @@ pub fn finish(views: &Rc<Views>, store: &Store) {
     };
     views.refresher.install(refresh);
     crate::ext_plugins_ui::follow_shell(views.refresher.clone());
+    // A plugin can rewrite or remove identity.json without a host event.
+    // Poll the resolver's generation (not a cached display name) and repaint
+    // when it moved; the repaint itself re-resolves under the lock.
+    {
+        let weak = Rc::downgrade(views);
+        let last = Rc::new(Cell::new(crate::identity::resolve_identity().generation));
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(1000), move || {
+            let Some(views) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            let view = crate::identity::resolve_identity();
+            if last.replace(view.generation) != view.generation {
+                views.refresher.request();
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
     let immediate: Rc<dyn Fn()> = {
         let weak = Rc::downgrade(views);
         let store = store.clone();
@@ -2459,6 +2476,12 @@ impl Views {
     /// control on the Settings → Plugins page repaints through the same path a
     /// click does.
     fn reconcile_plugins(self: &Rc<Self>) {
+        // Identity is resolved and painted in the same critical section: a
+        // disable/unload/declaration change that happened since the last
+        // repaint lands on the account row in this repaint (spec §4).
+        crate::identity::render_current(|view| {
+            sidebar::apply_identity(&self.sidebar, view);
+        });
         let live: Vec<WorkbenchSpec> = eb_plugin_ext_loader::workbench_specs()
             .into_iter()
             .filter(|spec| eb_plugin_ext_loader::is_enabled(&spec.id))

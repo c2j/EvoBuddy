@@ -249,3 +249,80 @@ owner 表示「同意推荐」，细项裁决委托 Coordinator 执行。裁决�
 7. Contribs 第 7 点（`identity`）：**延后至 V 层波次**；U 层第一版仅走 `data_dir/identity.json` 通道，**不新增公开 API 面**（不触发 AGENTS.md §6 披露；V 层立项时再按公开面流程处理）。
 
 排序结论：实现波次 = U+P 先行（本文四项决策 + 五问 + A3-A15 中 U 层可测项）；V 层待「登录 UI issue 立项 + #78 存储层落地」。
+
+---
+
+## 12. 附录：`identity.json` 声明格式与实现约定（U+P 波次）
+
+本节记录 U+P 实现波次落地的声明格式、上限与指纹算法，供插件作者与复审对照。实现文件：`crates/eb/src/identity.rs`、`crates/eb/src/identity_unicode.rs`、`crates/eb/src/identity_unicode_tables.rs`、`crates/eb/src/identity_ui.rs`。
+
+### 12.1 文件位置与读取
+
+- 路径：`~/.evobuddy/plugin-data/<plugin_id>/identity.json`（即外部插件 loader 分配的 `data_dir` 根）。
+- `<plugin_id>` 必须是合法清单 id：非空、≤64 字节、仅 `[A-Za-z0-9_-]`、首字符为 ASCII 字母或数字。非法 id 不打开任何路径，按"被忽略声明"记录审计。
+- 只有同时处于"已登记 + 已启用"的插件才会被读取；禁用/未登记插件的声明不采样。
+- 读取上限：**4096 字节**。先用打开后的文件元数据判定上限，再以 `take(4097)` 有界读取，超限即拒绝；不整读任意大小文件。稀疏/超大文件在元数据阶段即拒，不分配等大内存。
+- Unix 上用 `openat` 逐级打开：根目录与插件目录带 `O_NOFOLLOW | O_DIRECTORY`，`identity.json` 带 `O_NOFOLLOW | O_NONBLOCK`，并检查打开后的句柄是普通文件。符号链接（根、插件目录或 `identity.json` 本身）、目录、FIFO/设备文件一律拒绝为"非普通文件/符号链接"，不跟随、不阻塞。
+- 缺失、空文件、非 UTF-8、截断/非法 JSON、非对象、字段类型错误、未知字段、重复字段、字段超限、控制字符、非 NFC 序列、超限文件、符号链接/非普通文件均按"声明不存在"处理：不 panic、不渲染、账户行为不受影响，并在宿主日志与有界审计缓冲中各留一条含 plugin id、原因与时间的记录（同 id 同结果去重，不随每次刷新刷屏）。
+- 日志不包含登录名以外的凭据信息；当前 `login` 仅为自述显示字段，不会写入日志/审计；日志内容只含 plugin id、事件名、指纹或拒绝原因码。
+
+### 12.2 声明 Schema
+
+`identity.json` 是一个 UTF-8 JSON 对象，**三个必填字符串字段**：
+
+| 字段 | 约束 |
+|---|---|
+| `provider` | 1–32 字符，仅 `[A-Za-z0-9_.-]` |
+| `display_name` | 非空且非纯空白；不得含 Unicode 控制字符；必须为 NFC；≤64 个扩展字素簇 |
+| `login` | 非空；不得含 Unicode 控制字符；必须为 NFC；≤128 字符 |
+
+- 头像类字段（`avatar`、`avatar_url`、`avatarUrl`、`image`）被识别并**忽略**：不解析、不校验、不读取任何 URL/路径、不发起任何网络请求（A9）。其值可以是任意 JSON。
+- 其余未知字段一律拒绝，避免插件把未约定数据夹带进声明。这是本波次对"未知字段"的收紧选择（A10）。
+- 示例：
+
+```json
+{
+  "provider": "acme",
+  "display_name": "张三",
+  "login": "zhangsan@example.test"
+}
+```
+
+### 12.3 声明指纹
+
+指纹用于把用户确认绑定到**确切声明内容**：
+
+1. 对 `provider`、`display_name`、`login` 分别做 NFC 归一（声明本身已要求 NFC，归一保证未来兼容）。
+2. 构造紧凑 UTF-8 JSON，键按字母序固定为 `display_name`、`login`、`provider`，标准 JSON 字符串转义，无多余空白。
+3. 对该字节串计算 SHA-256，输出 64 位小写十六进制。
+
+任何字段变化（含 `provider`/`login` 变化）都会改变指纹，已确认记录随即失效并记录一次 `confirmation_revoked`，需用户重新确认。`avatar*`/`image` 不参与指纹。
+
+### 12.4 宿主侧确认/采用状态
+
+- 文件：`~/.evobuddy/identity-state.json`，schema 版本 1：
+  - `confirmations`: `{ "<plugin_id>": "<fingerprint>" }`
+  - `adopted`: `{ "plugin_id": "...", "fingerprint": "...", "claimants": ["..."] } | null`
+- 写入走私有随机目录（0700）+ 新建文件（0600）+ `sync_all` + 原子 rename，用后删除临时目录，不产生可预测临时路径。
+- 状态文件缺失、非法 JSON 或 schema 版本不匹配时视为空状态，不信任其中任何记录。
+- 确认只表示"允许在侧边栏显示这段自述文字"，不构成授权、登录、验证或凭据语义。
+- 冲突（≥2 个已启用插件有有效声明，按 plugin id 区分，即使内容完全相同）时无自动胜者；`adopted` 绑定被采用者指纹与当时全部声明者集合，任一变化即清除采用并退出冲突。
+- 撤销触发：用户在 Settings → Identity 撤销；声明被禁用或卸载；声明内容变化/失效。禁用/卸载会删除并持久化确认记录（含收敛式成员检查，覆盖崩溃遗留的陈旧记录），重新启用或重装同一 id 必须重新确认，不复活旧显示。
+
+### 12.5 渲染与撤销语义
+
+- 所有状态转移与声明读取在同一个互斥锁内完成；每次状态签名变化（含生命周期直接撤销）递增 generation。侧边栏通过 `render_current` 在同锁内取视图并渲染，不缓存跨事件身份；外部改写声明由 1 秒 generation 轮询触发重绘。
+- 账户行只用文本渲染：头像取显示名首字素（NFC + Unicode 大写），非法回退 `"E"`；不使用任何图片控件。P 态 "E" / "EvoBuddy User"；U 态 tooltip 必含 `由插件 <id> 提供，未验证`；C 态占位符 + tooltip 列出全部声明者，Settings → Identity 顶部横幅同步列出全部声明者。
+- V 态保留在 `IdentityState` 枚举中但本波次无生产者。
+
+### 12.6 Unicode 说明
+
+- 本 crate 不新增依赖；NFC 与 UAX #29 扩展字素簇规则由离线脚本从 Python 3.9 `unicodedata`（Unicode 13.0.0）生成的紧凑表实现（`identity_unicode_tables.rs`），覆盖规范分解/组合、规范排序、CCC 与 Hangul 算法。
+- 字素切分中 GB11 的 `Extended_Pictographic` 采用常见 emoji/符号区间的近似（含 ZWJ 序列与国旗、肤色修饰），足以处理头像首字素与显示名长度上限，但不是完整属性文件。
+
+### 12.7 本波次实现选择（相对前文的显式说明）
+
+- `login` 为必填字段并设 128 字符上限：设计前文只规定 provider/display_name 上限；为了让声明包含来源区分所需的登录标识并保持可审阅，本波次将其列为必填。若后续要允许缺省，需要同步调整 schema 与指纹。
+- 头像类字段采用**白名单忽略**（仅 `avatar`/`avatar_url`/`avatarUrl`/`image`），其余未知字段拒绝；对应 A9 与 A10 的交叉点。
+- 外部插件在 Settings 之外改写声明时，账户行最多延迟 1 秒的轮询周期更新；用户操作与 loader 生命周期事件走同步钩子，在同一次 repaint 生效。
+- Settings → Identity 中 U 态使用"确认并显示"，冲突态使用"采用"，已确认记录可"撤销显示"；文案不含"信任/已登录/验证通过"等字样。
