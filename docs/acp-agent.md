@@ -314,6 +314,38 @@ JSON-RPC 生命周期：
   `ps` 里），用本地 export。
 - stdout 必须只有 JSON-RPC；agent 的日志应走 stderr（`EVOBUDDY_ACP_DEBUG=1` 可看）。
 
+### 权限模式能力协商（#94）
+
+- composer ◇ 权限模式（`0` Default Permissions、`1` Auto-approve、`2`
+  Read-only）放在 `eb_api::permission_mode()` 进程全局里，`router.rs` 负责
+  持久化到 `router.json` 并委托读写。
+- ACP agent 若在 `initialize` 的
+  `agentCapabilities._meta.evobuddy.permissionMode = true` 声明支持，则每次
+  `session/request_permission` 按当前模式处理：Auto-approve 直接选择
+  `allow_*` 选项；Read-only 直接选择 `reject_*` 选项（没有 reject 选项时回
+  `cancelled`）；Default 回落到原有流程（`EVOBUDDY_ACP_AUTO_APPROVE` 或宿主
+  `PermissionPrompter` 弹层）。模式在每次请求时读取，同一会话内切换立即生效。
+- 未声明该能力的 agent 行为完全不变：仍由 `auto_approve` 配置或宿主
+  `PermissionPrompter` 决定，不受全局模式影响。能力经 typed
+  `AgentCapabilities` 的 `_meta` 扩展通道透传，不改 ACP wire schema，也不改
+  `eb-kernel` 协议。
+- UI 提示：◇ 权限菜单底部与 tooltip 明示作用范围；ⓘ This turn 面板显示当前
+  权限模式和范围；Settings → Agent presets 与 Experts 面板说明 expert tier 只
+  收窄 Custom Model 内置工具，ACP/dsh 自带工具不受限制。
+
+### KernelPrompter 层评估结论（#94）
+
+**不接** composer 权限模式或 expert allowlist 到 `KernelPrompter`：
+
+1. `KernelPrompter` 是宿主中介审批桥（每次 ask 落 kernel approval 记录）。
+   把全局模式塞进去会静默改变未声明能力 ACP/dsh agent 的行为，违反 #42/#99
+   能力门控与「无能力 agent 行为不变」边界。
+2. expert allowlist 是 Custom Model 内置工具名，无法可靠映射到外部 ACP/dsh
+   的工具标识；在桥上猜测映射会错误放行/拒绝。
+3. 策略归属清晰：外部 agent 由路由 + 能力协商决定（ACP 插件在
+   `session/request_permission` 读模式），Custom Model 由 `tools/mod.rs` gate
+   决定；内核审批/审计契约保持纯中介，不绕过也不伪造 grant。
+
 ## 已验证
 
 - `cargo test -p eb-plugin-acp-agent`：fake ACP server 覆盖

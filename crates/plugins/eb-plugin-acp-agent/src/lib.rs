@@ -32,8 +32,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
 use eb_api::model::{Block, DiffLine, PlanEntry};
 use eb_api::{
-    AgentEvent, AgentSink, AnswerHandle, AnswerSource, DenyAll, EbPlugin, PermissionDecision,
-    PermissionOption, PermissionPrompter, PermissionRequest, Ui,
+    AgentEvent, AgentSink, AnswerHandle, AnswerSource, DenyAll, EbPlugin, PERMISSION_MODE_AUTO_APPROVE,
+    PERMISSION_MODE_READ_ONLY, PermissionDecision, PermissionOption, PermissionPrompter,
+    PermissionRequest, Ui,
 };
 use serde_json::{json, Value};
 
@@ -243,6 +244,11 @@ pub struct AcpCapabilities {
     pub delete_sessions: bool,
     pub resume_session: bool,
     pub close_session: bool,
+    /// The agent opts into the host's composer permission mode via the ACP
+    /// extension `agentCapabilities._meta.evobuddy.permissionMode = true`.
+    /// Only then does `session/request_permission` follow the host mode;
+    /// agents that do not advertise it keep their existing prompting flow.
+    pub permission_mode: bool,
 }
 
 impl AcpCapabilities {
@@ -262,6 +268,10 @@ impl AcpCapabilities {
             delete_sessions: sessions.is_some_and(|value| flag(value.get("delete"))),
             resume_session: sessions.is_some_and(|value| flag(value.get("resume"))),
             close_session: sessions.is_some_and(|value| flag(value.get("close"))),
+            permission_mode: capabilities
+                .pointer("/_meta/evobuddy/permissionMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 }
@@ -1736,7 +1746,8 @@ impl AcpSession {
     fn respond_request(&mut self, message: &Value) -> Result<(), String> {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-        if method == "session/request_permission" {            let raw_options = message
+        if method == "session/request_permission" {
+            let raw_options = message
                 .pointer("/params/options")
                 .and_then(Value::as_array)
                 .cloned()
@@ -1773,7 +1784,9 @@ impl AcpSession {
                     self.auto_approve
                 );
             }
-            let selected = if self.auto_approve {
+            let selected = if let Some(mode) = negotiated_permission_mode(self.caps.permission_mode) {
+                pick_permission(&raw_options, mode == PERMISSION_MODE_AUTO_APPROVE)
+            } else if self.auto_approve {
                 pick_permission(&raw_options, true)
             } else {
                 match self.permissions.ask_scoped(
@@ -2370,6 +2383,21 @@ fn permission_scope(message: &Value) -> eb_api::PermissionScope {
         .or_else(|| tool.pointer("/rawInput/path").and_then(Value::as_str))
         .map(PathBuf::from);
     eb_api::PermissionScope { tool_class: Some(tool_class.to_string()), path }
+}
+
+/// The host permission mode that a capability-advertised agent should apply
+/// to a permission request. `None` keeps the legacy flow: configured
+/// `auto_approve`, otherwise prompt the host. Mode is read on every request so
+/// a mid-session picker change takes effect on the next ask.
+fn negotiated_permission_mode(capable: bool) -> Option<usize> {
+    if !capable {
+        return None;
+    }
+    match eb_api::permission_mode() {
+        PERMISSION_MODE_AUTO_APPROVE => Some(PERMISSION_MODE_AUTO_APPROVE),
+        PERMISSION_MODE_READ_ONLY => Some(PERMISSION_MODE_READ_ONLY),
+        _ => None,
+    }
 }
 
 fn pick_permission(options: &[Value], auto_approve: bool) -> Option<String> {
@@ -2979,6 +3007,154 @@ mod integration_tests {
                 .map(|option| PermissionDecision::Selected(option.id.clone()))
                 .unwrap_or(PermissionDecision::Cancelled)
         }
+    }
+
+    /// Counts how often the host UI was consulted; always allows when asked.
+    struct CountingPrompter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PermissionPrompter for CountingPrompter {
+        fn ask(&self, request: PermissionRequest) -> PermissionDecision {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            AllowOnce.ask(request)
+        }
+    }
+
+    /// Serializes tests that mutate the process-global permission mode and
+    /// restores the default even when an assertion panics.
+    struct ModeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ModeGuard {
+        fn new(mode: usize) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            eb_api::set_permission_mode(mode);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            eb_api::set_permission_mode(eb_api::PERMISSION_MODE_DEFAULT);
+        }
+    }
+
+    #[test]
+    fn permission_mode_capability_is_parsed_from_initialize_extension() {
+        let declared = AcpCapabilities::parse(&json!({
+            "loadSession": true,
+            "_meta": {"evobuddy": {"permissionMode": true}},
+        }));
+        assert!(declared.permission_mode);
+        assert!(declared.load_session);
+        assert!(!AcpCapabilities::parse(&json!({})).permission_mode);
+        assert!(
+            !AcpCapabilities::parse(&json!({
+                "_meta": {"evobuddy": {"permissionMode": "yes"}}
+            }))
+            .permission_mode
+        );
+        assert!(
+            !AcpCapabilities::parse(&json!({
+                "permissionMode": true
+            }))
+            .permission_mode,
+            "only the namespaced _meta declaration opts in"
+        );
+
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("permission-caps");
+        let probe = AcpAgent::new(fixture_scenario(&fixture_config(), "permission_mode"))
+            .probe(&dir)
+            .expect("probe");
+        assert_eq!(
+            probe.capabilities.pointer("/_meta/evobuddy/permissionMode"),
+            Some(&Value::Bool(true)),
+            "typed initialize must preserve the _meta extension: {}",
+            probe.capabilities
+        );
+        assert!(probe.acp_capabilities().permission_mode);
+        let plain = AcpAgent::new(fixture_config()).probe(&dir).expect("probe");
+        assert!(!plain.acp_capabilities().permission_mode);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent that advertises `evobuddy.permissionMode` follows the current
+    /// composer mode at `session/request_permission`: Auto-approve allows,
+    /// Read-only rejects, and Default asks the host. Mode is re-read per request,
+    /// so changing it between turns takes effect on the next ask.
+    #[test]
+    fn capability_agent_honors_permission_mode() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let guard = ModeGuard::new(eb_api::PERMISSION_MODE_AUTO_APPROVE);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = Arc::new(CountingPrompter { calls: calls.clone() });
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "permission_mode"));
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("first", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "auto-approve must not prompt: {text:?}");
+        assert!(text.contains("PERMISSION_OUTCOME=selected:allow"), "auto-approve outcome: {text:?}");
+
+        eb_api::set_permission_mode(eb_api::PERMISSION_MODE_READ_ONLY);
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("second", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "read-only must not prompt: {text:?}");
+        assert!(text.contains("PERMISSION_OUTCOME=selected:reject"), "read-only outcome: {text:?}");
+
+        eb_api::set_permission_mode(eb_api::PERMISSION_MODE_DEFAULT);
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("third", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "default mode must ask the host: {text:?}");
+        assert!(text.contains("PERMISSION_OUTCOME=selected:allow"), "prompted outcome: {text:?}");
+        drop(guard);
+    }
+
+    /// An agent that does not advertise the capability keeps the pre-existing
+    /// flow: the host prompter answers (or configured auto_approve applies),
+    /// even while a global permission mode is set.
+    #[test]
+    fn agent_without_permission_mode_capability_keeps_existing_behavior() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let guard = ModeGuard::new(eb_api::PERMISSION_MODE_AUTO_APPROVE);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = Arc::new(CountingPrompter { calls: calls.clone() });
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "permission_mode_nocap"));
+        assert!(
+            !agent
+                .capabilities(&std::env::temp_dir())
+                .expect("initialize")
+                .permission_mode
+        );
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("first", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no-cap agent must still prompt: {text:?}");
+        assert!(text.contains("PERMISSION_OUTCOME=selected:allow"), "prompted outcome: {text:?}");
+
+        eb_api::set_permission_mode(eb_api::PERMISSION_MODE_READ_ONLY);
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("second", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no-cap agent must ignore global mode: {text:?}");
+        assert!(text.contains("PERMISSION_OUTCOME=selected:allow"), "prompted outcome: {text:?}");
+        drop(guard);
     }
 
     fn python_available() -> bool {
@@ -3835,6 +4011,7 @@ mod integration_tests {
                 delete_sessions: true,
                 resume_session: true,
                 close_session: true,
+                permission_mode: false,
             }
         );
         assert_eq!(

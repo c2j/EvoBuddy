@@ -40,8 +40,26 @@ pub(crate) mod xml;
 pub use rutis::CordisError;
 use rutis::Ctx;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+/// Composer permission policies. Process-global and shared with plugins so a
+/// capable backend can honor the user's pick at `session/request_permission`
+/// time; the host persists the value in `router.json`.
+pub const PERMISSION_MODE_DEFAULT: usize = 0;
+pub const PERMISSION_MODE_AUTO_APPROVE: usize = 1;
+pub const PERMISSION_MODE_READ_ONLY: usize = 2;
+
+static PERMISSION_MODE: AtomicUsize = AtomicUsize::new(PERMISSION_MODE_DEFAULT);
+
+pub fn permission_mode() -> usize {
+    PERMISSION_MODE.load(Ordering::SeqCst)
+}
+
+pub fn set_permission_mode(mode: usize) {
+    PERMISSION_MODE.store(mode.min(PERMISSION_MODE_READ_ONLY), Ordering::SeqCst);
+}
 
 /// Everything a plugin needs at mount time.
 pub struct Ui<'a> {

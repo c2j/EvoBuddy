@@ -345,6 +345,18 @@ pub fn attach_menu(
     position: gtk::PositionType,
     on_pick: Rc<dyn Fn(usize)>,
 ) -> gtk::Popover {
+    attach_menu_with_note(button, items, selection, position, on_pick, None)
+}
+
+/// [`attach_menu`] with a non-interactive footer explaining the menu's scope.
+pub fn attach_menu_with_note(
+    button: &gtk::Button,
+    items: &[&'static str],
+    selection: Rc<std::cell::Cell<usize>>,
+    position: gtk::PositionType,
+    on_pick: Rc<dyn Fn(usize)>,
+    note: Option<&str>,
+) -> gtk::Popover {
     let popover = gtk::Popover::new(Some(button));
     popover.set_position(position);
     class(&popover, "eb-menu");
@@ -366,6 +378,13 @@ pub fn attach_menu(
         });
         column.pack_start(&row, false, false, 0);
         rows.push(row);
+    }
+    if let Some(note) = note {
+        let note = text(note, "eb-menu-note");
+        note.set_line_wrap(true);
+        note.set_max_width_chars(34);
+        note.set_xalign(0.0);
+        column.pack_start(&note, false, false, 0);
     }
     popover.add(&column);
 
