@@ -1921,6 +1921,8 @@ mod tests {
         assert_eq!(lines[0].op, "cancel_run");
         assert_eq!(lines[0].kind, "observer");
         assert!(lines[0].allowed);
+        // No task or dispatch exists on this run, so cancel_run settles
+        // Created -> Cancelled synchronously before it returns.
         assert_eq!(kernel.run(&run).unwrap().status, eb_kernel::RunStatus::Cancelled);
 
         // refused by the kernel: an unknown run is audited by cancel_run.
@@ -2417,6 +2419,13 @@ mod tests {
             .dispatch(&ctl, &task, IdempotencyKey::new("mcp-cancel-dispatch"))
             .unwrap();
 
+        // Cancellation is recorded synchronously as CancelRequested, but the
+        // worker exit that settles it arrives asynchronously on the driver
+        // thread. Subscribe before issuing it and wait for the durable
+        // transition event instead of reading the status at an arbitrary
+        // instant.
+        let reader = kernel.subscribe();
+        let cursor_before = kernel.latest_cursor().0;
         let mut outcome = None;
         let lines = lines_of_one_call(&kernel, || {
             outcome = Some(call(
@@ -2432,9 +2441,63 @@ mod tests {
         assert_eq!(lines[0].op, "cancel_dispatch");
         assert_eq!(lines[0].kind, "observer");
         assert!(lines[0].allowed);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settled = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for dispatch {dispatch} to converge to Cancelled; events: {:?}",
+                kernel
+                    .events_since(EventCursor(cursor_before))
+                    .into_iter()
+                    .map(|persisted| persisted.event)
+                    .collect::<Vec<_>>()
+            );
+            match reader.recv_timeout(remaining) {
+                Ok(eb_kernel::LiveItem::Event(persisted)) => {
+                    if let KernelEvent::DispatchTransition {
+                        dispatch: settled_dispatch,
+                        to: eb_kernel::DispatchStatus::Cancelled,
+                        ..
+                    } = &persisted.event
+                    {
+                        if settled_dispatch == &dispatch {
+                            break persisted;
+                        }
+                    }
+                }
+                Ok(eb_kernel::LiveItem::Gap { dropped }) => {
+                    // A lagging subscriber skips nothing durable: check the
+                    // log from the cursor and keep waiting for the live event
+                    // if the transition has not landed yet.
+                    if let Some(settled) = kernel
+                        .events_since(EventCursor(cursor_before))
+                        .into_iter()
+                        .find(|persisted| {
+                            matches!(
+                                &persisted.event,
+                                KernelEvent::DispatchTransition {
+                                    dispatch: settled_dispatch,
+                                    to: eb_kernel::DispatchStatus::Cancelled,
+                                    ..
+                                } if settled_dispatch == &dispatch
+                            )
+                        })
+                    {
+                        break settled;
+                    }
+                    let _ = dropped;
+                }
+                Err(err) => panic!(
+                    "waiting for dispatch {dispatch} Cancelled failed: {err}; output: {payload}"
+                ),
+            }
+        };
+        assert!(settled.next_cursor().0 > cursor_before);
         assert_eq!(
             kernel.get_dispatch(&dispatch).unwrap().status,
-            eb_kernel::DispatchStatus::CancelRequested
+            eb_kernel::DispatchStatus::Cancelled
         );
         assert_ne!(
             kernel.run(&run).unwrap().status,
