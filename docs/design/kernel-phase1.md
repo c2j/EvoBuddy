@@ -154,8 +154,8 @@ impl Drop for SessionHandle { /* 视同 close，但只做 best-effort */ }
 ```rust
 macro_rules! id_type { /* RunId/TaskId/DispatchId/WorkerId/SessionId/ApprovalId */ }
 // 形如 "run_01J…"：{kind}_{unix_ms_base36}_{counter}_{rand16}
-// rand16 来自 std 无依赖的 SplitMix64（seed=pid^time^counter），足够防碰撞；
-// 持久化后即稳定身份，不依赖可重生成。
+// rand16 来自 std 无依赖的 SplitMix64（seed=系统 CSPRNG；不可读时用时间+栈地址+counter，
+// 不混入 pid），足够防碰撞；持久化后即稳定身份，不依赖可重生成。
 
 pub struct IdempotencyKey(pub String);   // 调用方提供；缺省由请求内容哈希推导
 ```

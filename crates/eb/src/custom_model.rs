@@ -1017,7 +1017,6 @@ mod tests {
     use super::*;
     use crate::tools::exec::JobTable;
     use crate::tools::{ToolCall, ToolConsent};
-    use std::io::BufRead;
 
     /// Legacy-signature shim over the tools-module dispatcher, so the test
     /// call sites below stay focused on behavior, not plumbing.
@@ -1075,19 +1074,8 @@ mod tests {
             eprintln!("skipping: python3 not available");
             return;
         }
-        use std::io::BufRead as _;
-        let mut server = std::process::Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "plain")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start mock server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = BufReader::new(stdout).lines();
-            lines.next().expect("mock server prints its address").unwrap()
-        };
+        let server = crate::test_support::MockServer::start("plain");
+        let address = server.address.clone();
 
         let model = CustomModel::new(CustomConfig {
             name: "mock".into(),
@@ -1125,7 +1113,6 @@ mod tests {
             }
         };
         handle.cancel();
-        let _ = server.kill();
         assert!(finished, "the turn never finished");
         assert_eq!(text, "mock says: what is 2 + 2");
         assert!(deltas >= 2, "the answer should arrive as streamed deltas, got {deltas}");
@@ -1145,7 +1132,6 @@ mod tests {
             eprintln!("skipping: python3 not available");
             return;
         }
-        use std::io::BufRead as _;
         let workspace = std::env::temp_dir().join(format!(
             "eb-custom-tools-{}",
             std::process::id()
@@ -1153,18 +1139,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
         std::fs::create_dir_all(&workspace).unwrap();
 
-        let mut server = std::process::Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "tools")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start mock server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = BufReader::new(stdout).lines();
-            lines.next().expect("mock server prints its address").unwrap()
-        };
+        let server = crate::test_support::MockServer::start("tools");
+        let address = server.address.clone();
 
         let model = CustomModel::new(CustomConfig {
             name: "mock".into(),
@@ -1205,7 +1181,6 @@ mod tests {
             }
         };
         handle.cancel();
-        let _ = server.kill();
         assert!(finished, "the tool round never finished");
         assert_eq!(text, "tool result seen");
         let written =
@@ -1235,18 +1210,8 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("todo.txt"), "REPLACE_MARKER original\n").unwrap();
 
-        let mut server = std::process::Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "multi")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start mock server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = BufReader::new(stdout).lines();
-            lines.next().expect("mock server prints its address").unwrap()
-        };
+        let server = crate::test_support::MockServer::start("multi");
+        let address = server.address.clone();
 
         let model = CustomModel::new(CustomConfig {
             name: "mock".into(),
@@ -1298,7 +1263,6 @@ mod tests {
             }
         };
         handle.cancel();
-        let _ = server.kill();
         assert!(finished, "the multi-tool turn never finished");
         assert!(saw_search, "no Search tool row on the transcript");
         assert!(saw_edit, "no Edit tool row on the transcript");
@@ -1568,19 +1532,8 @@ hi");
             eprintln!("skipping: python3 not available");
             return;
         }
-        use std::io::BufRead as _;
-        let mut server = std::process::Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "limit")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start mock server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = BufReader::new(stdout).lines();
-            lines.next().expect("mock server prints its address").unwrap()
-        };
+        let server = crate::test_support::MockServer::start("limit");
+        let address = server.address.clone();
 
         // No explicit window: the /models probe on the mock must find it.
         let model = CustomModel::new(CustomConfig {
@@ -1609,7 +1562,6 @@ hi");
             }
         };
         handle.cancel();
-        let _ = server.kill();
         assert!(finished, "the turn never finished after the overflow retry");
         assert_eq!(text, "recovered after compaction");
     }
@@ -1697,18 +1649,8 @@ hi");
             eprintln!("skipping: python3 not available");
             return;
         }
-        let mut server = Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "plain")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start mock server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = BufReader::new(stdout).lines();
-            lines.next().expect("mock server prints its address").unwrap()
-        };
+        let server = crate::test_support::MockServer::start("plain");
+        let address = server.address.clone();
         let base = format!("http://{address}/v1");
         let config = CustomConfig {
             name: "mock".into(),
@@ -1736,6 +1678,5 @@ hi");
         invalid.base_url = "ftp://example.test/v1".into();
         assert!(test_connection(&invalid, "test-key").is_err());
 
-        let _ = server.kill();
     }
 }

@@ -3241,7 +3241,7 @@ fn chat_drawer_width(pane_width: i32) -> i32 {
 /// 640px pane shows 560px of messages rather than 500px stranded in the middle
 /// of it.
 pub fn adaptive_message_width(pane_width: i32, panel_open: bool) -> i32 {
-    if panel_open {
+    let width = if panel_open {
         (pane_width - 2 * spec::MESSAGE_GUTTER)
             .max(spec::MESSAGE_WIDTH.min(pane_width))
             .min(spec::MESSAGE_WIDTH_CLOSED)
@@ -3249,7 +3249,11 @@ pub fn adaptive_message_width(pane_width: i32, panel_open: bool) -> i32 {
         ((pane_width * 2) / 3).clamp(spec::MESSAGE_WIDTH_CLOSED, 1600)
     } else {
         spec::MESSAGE_WIDTH_CLOSED.min(pane_width)
-    }
+    };
+    // A maximised panel leaves the conversation pane 0 wide. The scroller's
+    // min_content_width is 1, and GtkScrolledWindow rejects a max below it
+    // with a Gtk-CRITICAL; 1 is the narrowest honest column here.
+    width.max(1)
 }
 
 /// The dialog column's guaranteed width while the artifact panel is open.
@@ -4929,6 +4933,10 @@ mod tests {
         assert_eq!(adaptive_message_width(579, true), 500);
         // A pane narrower than that shrinks with it.
         assert_eq!(adaptive_message_width(300, true), 300);
+        // A maximised artifact panel leaves the conversation pane 0 wide;
+        // the column must still satisfy the scroller's min_content_width of 1.
+        assert_eq!(adaptive_message_width(0, true), 1);
+        assert_eq!(adaptive_message_width(0, false), 1);
     }
 
     /// The drawer is a guest in a plugin's pane: it takes the width the compacted

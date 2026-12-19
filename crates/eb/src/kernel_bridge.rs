@@ -2255,8 +2255,6 @@ mod tests {
                 return;
             }
         }
-        use std::io::BufRead as _;
-
         let dir = temp_dir("dual-real");
         let kernel_dir = dir.join("kernel");
         let first_dir = dir.join("worker-a");
@@ -2264,21 +2262,8 @@ mod tests {
         std::fs::create_dir_all(&first_dir).unwrap();
         std::fs::create_dir_all(&second_dir).unwrap();
 
-        let mut server = std::process::Command::new("python3")
-            .args(["tests/fixtures/openai_mock.py"])
-            .env("MOCK_MODE", "plain")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start the mock model server");
-        let address = {
-            let stdout = server.stdout.take().expect("mock server stdout");
-            let mut lines = std::io::BufReader::new(stdout).lines();
-            lines
-                .next()
-                .expect("the mock server prints its address")
-                .unwrap()
-        };
+        let server = crate::test_support::MockServer::start("plain");
+        let address = server.address.clone();
 
         let source: Arc<dyn AnswerSource> = Arc::new(crate::custom_model::CustomModel::new(
             crate::custom_model::CustomConfig {
@@ -2353,7 +2338,49 @@ mod tests {
         assert_eq!(dispatches.len(), 2, "each turn must own its dispatch: {log}");
 
         bridge.shutdown();
-        let _ = server.kill();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed assertion unwinds past any explicit cleanup; the mock guard
+    /// must reap its python child while unwinding so the port and process are
+    /// not leaked into the rest of the run.
+    #[test]
+    fn a_panicking_test_still_reaps_the_mock_server() {
+        let available = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !available {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let seen = Arc::new(Mutex::new(None::<(u32, String)>));
+        let sink = seen.clone();
+        let outcome = std::thread::spawn(move || {
+            let server = crate::test_support::MockServer::start("plain");
+            *sink.lock().unwrap() = Some((server.pid(), server.address.clone()));
+            panic!("simulated assertion failure");
+        })
+        .join();
+        assert!(outcome.is_err(), "the spawned test must have panicked");
+        let (pid, address) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the mock server started before panicking");
+
+        #[cfg(unix)]
+        {
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            assert!(!alive, "mock server pid {pid} is still alive after unwind");
+        }
+        let connect = std::net::TcpStream::connect_timeout(
+            &address.parse().expect("a socket address"),
+            Duration::from_millis(500),
+        );
+        assert!(connect.is_err(), "mock server still serving on {address}");
     }
 }
