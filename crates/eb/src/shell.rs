@@ -177,6 +177,18 @@ pub struct Views {
     sash_pin: Cell<Option<i32>>,
     /// Guards the layout's own `set_position` and the drag listener.
     positioning: Cell<bool>,
+    /// Always-mapped window-level anchor for permission popovers when the
+    /// conversation (and the composer anchor inside it) is hidden.
+    pub permission_anchor: gtk::EventBox,
+    /// Window-level overlay that hosts the always-mapped anchor and, while
+    /// the panel is maximised, a visible copy of the pending permission card.
+    permission_overlay: gtk::Overlay,
+    /// The overlay card currently mounted, keyed by title like the in-transcript
+    /// card so a repaint does not rebuild it and drop button press state.
+    permission_overlay_card: RefCell<Option<(String, gtk::Box)>>,
+    /// Delivers an inline permission decision to the waiting worker and
+    /// schedules a repaint. Shared by the transcript card and its overlay copy.
+    resolve_permission: Rc<dyn Fn(eb_api::PermissionDecision)>,
 }
 
 /// A pane for a nav row whose screen has not been built.
@@ -1426,6 +1438,22 @@ pub fn build(
             }
         })
     };
+    // The inline tool-permission card hands the user's decision back to the
+    // waiting worker and repaints so the card becomes the tool's outcome
+    // block. The maximised-panel overlay card reuses the same delivery path.
+    let resolve_permission: Rc<dyn Fn(eb_api::PermissionDecision)> = {
+        let store = store.clone();
+        let refresher = refresher.clone();
+        Rc::new(move |decision| {
+            let route = store.borrow().route.clone();
+            if let Route::Task(index) = route {
+                if let Some(pending) = store.borrow_mut().take_pending_permission(index) {
+                    let _ = pending.responder.respond(decision.clone());
+                }
+            }
+            refresher.request();
+        })
+    };
     let conversation = conversation::build(
         &conversation::Wiring {
             reveal: reveal.clone(),
@@ -1445,22 +1473,7 @@ pub fn build(
                 let refresher = refresher.clone();
                 Rc::new(move || refresher.request())
             },
-            // The inline tool-permission card hands the user's decision back
-            // to the waiting worker and repaints so the card becomes the
-            // tool's outcome block.
-            resolve_permission: {
-                let store = store.clone();
-                let refresher = refresher.clone();
-                Rc::new(move |decision| {
-                    let route = store.borrow().route.clone();
-                    if let Route::Task(index) = route {
-                        if let Some(pending) = store.borrow_mut().take_pending_permission(index) {
-                            let _ = pending.responder.respond(decision.clone());
-                        }
-                    }
-                    refresher.request();
-                })
-            },
+            resolve_permission: resolve_permission.clone(),
             // A `Read` tool row was clicked: load the file it acted on and
             // show it as the artifact panel's preview tab.
             open_tool_file: {
@@ -1969,7 +1982,25 @@ pub fn build(
     outer.pack1(&inner, false, false);
     outer.pack2(&detail.root, true, true);
 
-    window.add(&outer);
+    // A permission popover anchored to the chat composer breaks when the
+    // maximised panel hides the conversation stack: the anchor is unmapped and
+    // GTK falls back to a tiny (0,0) popup. Keep a mapped, pass-through anchor
+    // at the window's bottom centre and put the pending inline permission card
+    // in the same overlay while the transcript is covered, so approvals stay
+    // visible and answerable in both paths.
+    let permission_anchor = gtk::EventBox::new();
+    permission_anchor.set_size_request(1, 1);
+    permission_anchor.set_halign(gtk::Align::Center);
+    permission_anchor.set_valign(gtk::Align::End);
+    permission_anchor.set_margin_bottom(24);
+    crate::widgets::class(&permission_anchor, "eb-permission-anchor");
+    agent.set_permission_fallback_anchor(permission_anchor.clone().upcast());
+
+    let permission_overlay = gtk::Overlay::new();
+    permission_overlay.add(&outer);
+    permission_overlay.add_overlay(&permission_anchor);
+    permission_overlay.set_overlay_pass_through(&permission_anchor, true);
+    window.add(&permission_overlay);
 
     // Collected before the view structs are moved into `Views`.
     let mut reveals = vec![
@@ -2020,6 +2051,10 @@ pub fn build(
         laid_out: Cell::new(None),
         sash_pin: Cell::new(None),
         positioning: Cell::new(false),
+        permission_anchor,
+        permission_overlay,
+        permission_overlay_card: RefCell::new(None),
+        resolve_permission,
     };
 
     (views, probes)
@@ -2561,6 +2596,57 @@ impl Views {
         }
     }
 
+
+    /// Keep the maximised-panel permission card in sync with the pending
+    /// request of the displayed task. Hidden once the panel is restored, when
+    /// the in-transcript card takes over again.
+    fn sync_permission_overlay(
+        &self,
+        covers: bool,
+        pending: Option<&crate::model::PendingPermission>,
+    ) {
+        if !covers {
+            if let Some((_, card)) = self.permission_overlay_card.take() {
+                self.permission_overlay.remove(&card);
+            }
+            return;
+        }
+        let Some(pending) = pending else {
+            if let Some((_, card)) = self.permission_overlay_card.take() {
+                self.permission_overlay.remove(&card);
+            }
+            return;
+        };
+        let existing = self
+            .permission_overlay_card
+            .borrow()
+            .as_ref()
+            .map(|(title, _)| title.clone());
+        match existing {
+            Some(title) if title == pending.title => return,
+            Some(_) => {
+                if let Some((_, card)) = self.permission_overlay_card.take() {
+                    self.permission_overlay.remove(&card);
+                }
+            }
+            None => {}
+        }
+        let card = conversation::permission_card(
+            pending,
+            Some(self.resolve_permission.clone()),
+        );
+        crate::widgets::class(&card, "eb-permission-overlay-card");
+        card.set_halign(gtk::Align::Center);
+        card.set_valign(gtk::Align::End);
+        card.set_margin_bottom(24);
+        card.set_margin_start(24);
+        card.set_margin_end(24);
+        self.permission_overlay.add_overlay(&card);
+        self.permission_overlay.set_overlay_pass_through(&card, false);
+        card.show_all();
+        *self.permission_overlay_card.borrow_mut() =
+            Some((pending.title.clone(), card));
+    }
 
     ///
     /// Regions are rebuilt rather than diffed. That is cheap at this scale and
@@ -3178,6 +3264,10 @@ impl Views {
         let covers = open && app.detail_maximised;
         self.stack.set_visible(!covers);
         self.sash_pin.set(covers.then_some(sidebar));
+        let pending = current_task
+            .and_then(|index| app.tasks.get(index))
+            .and_then(|task| task.pending_permission.as_ref());
+        self.sync_permission_overlay(covers, pending);
 
         let panel_floor = if open {
             self.detail.root.preferred_width().0

@@ -71,6 +71,7 @@ pub fn requested() -> bool {
         "EB_PLUGIN_MOUNT",
         "EB_PANEL_RESTORE",
         "EB_ARTIFACT_MAX",
+        "EB_PERMISSION_MAX",
         "EB_MAX_SHOT",
     ]
     .iter()
@@ -82,7 +83,12 @@ pub fn requested() -> bool {
 pub const PANEL_RESTORE_NAME: &str = "restore-notes.txt";
 pub const PANEL_RESTORE_BODY: &str = "collapse restore probe";
 
-pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application) {
+pub fn attach(
+    views: &Rc<Views>,
+    probes: &Probes,
+    application: &gtk::Application,
+    store: &crate::model::Store,
+) {
     let window = views.window.clone();
     let probes: Vec<(String, gtk::Widget)> = probes
         .iter()
@@ -95,10 +101,12 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
 
     // ---- the geometry report, once the first frame has been allocated ----
     let reported = Rc::new(Cell::new(false));
+    let probe_store = store.clone();
     {
         let views = views.clone();
         let probes = probes.clone();
         let application = application.clone();
+        let store = probe_store;
         window.connect_size_allocate(move |window, _| {
             // Fires again on every resize; only the first allocation matters.
             if reported.replace(true) {
@@ -112,6 +120,7 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
             let views = views.clone();
             let probes = probes.clone();
             let application = application.clone();
+            let store = store.clone();
             gtk::glib::idle_add_local_once(move || {
                 report(&window, &views, &probes);
                 if enter_requested() {
@@ -174,6 +183,10 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
                         &application,
                         std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
                     );
+                    return;
+                }
+                if std::env::var_os("EB_PERMISSION_MAX").is_some() {
+                    start_permission_max(&views, &store, &application);
                     return;
                 }
                 if std::env::var_os("EB_ARTIFACT_MAX").is_some() {
@@ -1532,6 +1545,546 @@ fn drive_artifact_max(
     gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
         drive_artifact_max(views, application, step, failures);
     });
+}
+
+/// `EB_PERMISSION_MAX=1` (with `EB_FAKE_AGENT=1` and
+/// `EB_FAKE_PERMISSION_ASK=1`; the flag seeds its own artifact task): an
+/// approval arriving while the panel is maximised and the conversation stack
+/// is hidden must still render in a well-formed, clickable surface for both
+/// permission paths — the inline card and the host popover. The probe clicks
+/// Allow once in each, waits for the fake agent to finish, then restores the
+/// layout.
+struct PermissionMaxState {
+    phase: u8,
+    tick: u32,
+    inline_rx: Option<std::sync::mpsc::Receiver<eb_api::PermissionDecision>>,
+}
+
+fn permission_max_fail(application: &gtk::Application, message: &str) -> ! {
+    eprintln!("permission-max: ASSERT FAILED: {message}");
+    application.quit();
+    std::process::exit(1);
+}
+
+fn permission_max_set(state: &Rc<RefCell<PermissionMaxState>>, phase: u8) {
+    let mut state = state.borrow_mut();
+    state.phase = phase;
+    state.tick = 0;
+}
+
+fn permission_max_maximised_ok(views: &Views) -> (bool, String) {
+    let sidebar = spec::SIDEBAR_WIDTH;
+    const HANDLE: i32 = 1;
+    let window_w = views.window.size().0;
+    let window_h = views.window.size().1;
+    let outer_pos = views.outer.position();
+    let detail_w = views.detail.root.allocation().width();
+    let detail_h = views.detail.root.allocation().height();
+    let full = window_w - sidebar - HANDLE;
+    let detail_visible = views.detail.root.is_visible();
+    let stack_visible = views.stack.is_visible();
+    let conv_visible = views.conversation.root.is_visible();
+    let ok = detail_visible && !stack_visible && outer_pos == sidebar && detail_w == full;
+    (
+        ok,
+        format!(
+            "window={window_w}x{window_h} outer-pos={outer_pos} detail={detail_w}x{detail_h} stack-visible={stack_visible} conv-visible={conv_visible}"
+        ),
+    )
+}
+
+fn button_with_label_under(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    let mut found = None;
+    walk_widgets(root, &mut |widget: &gtk::Widget| {
+        if found.is_some() {
+            return;
+        }
+        if let Ok(button) = widget.clone().downcast::<gtk::Button>() {
+            if button.label().map(|text| text.to_string() == label).unwrap_or(false) {
+                found = Some(button);
+            }
+        }
+    });
+    found
+}
+
+fn labels_under(root: &gtk::Widget) -> Vec<String> {
+    let mut labels = Vec::new();
+    walk_widgets(root, &mut |widget: &gtk::Widget| {
+        if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
+            labels.push(label.text().to_string());
+        }
+    });
+    labels
+}
+
+fn start_permission_max(
+    views: &Rc<Views>,
+    store: &crate::model::Store,
+    application: &gtk::Application,
+) {
+    if std::env::var_os("EB_FAKE_AGENT").is_none()
+        || std::env::var_os("EB_FAKE_PERMISSION_ASK").is_none()
+    {
+        permission_max_fail(
+            application,
+            "requires EB_FAKE_AGENT=1 and EB_FAKE_PERMISSION_ASK=1 (plus EB_PERMISSION_MAX=1 or EB_ARTIFACT=1)",
+        );
+    }
+    views.window.present();
+    let views = views.clone();
+    let store = store.clone();
+    let application = application.clone();
+    let state = Rc::new(RefCell::new(PermissionMaxState {
+        phase: 0,
+        tick: 0,
+        inline_rx: None,
+    }));
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+        drive_permission_max(views, store, application, state);
+    });
+}
+
+fn drive_permission_max(
+    views: Rc<Views>,
+    store: crate::model::Store,
+    application: gtk::Application,
+    state: Rc<RefCell<PermissionMaxState>>,
+) {
+    let (phase, tick) = {
+        let mut state = state.borrow_mut();
+        state.tick += 1;
+        (state.phase, state.tick)
+    };
+    let sidebar = spec::SIDEBAR_WIDTH;
+    const HANDLE: i32 = 1;
+    'tick: {
+    match phase {
+        0 => {
+            let before_ok = views.detail.root.is_visible()
+                && views.stack.is_visible()
+                && views.conversation.root.is_visible();
+            println!(
+                "permission-max: before window={}x{} outer-pos={} detail-visible={} stack-visible={} conv-visible={}",
+                views.window.size().0,
+                views.window.size().1,
+                views.outer.position(),
+                views.detail.root.is_visible(),
+                views.stack.is_visible(),
+                views.conversation.root.is_visible(),
+            );
+            if !before_ok {
+                permission_max_fail(&application, "expected an open panel beside a visible conversation");
+            }
+            let Some(button) = by_tooltip(&views, "Give the panel the whole window") else {
+                permission_max_fail(&application, "maximize button missing");
+            };
+            click(&button, &views.window);
+            permission_max_set(&state, 1);
+        }
+        1 => {
+            let (ok, line) = permission_max_maximised_ok(&views);
+            if !ok {
+                if tick <= 10 {
+                    break 'tick;
+                }
+                permission_max_fail(
+                    &application,
+                    &format!("maximised geometry wrong before approval: {line}"),
+                );
+            }
+            let anchor_mapped = views.permission_anchor.is_mapped();
+            println!(
+                "permission-max: maximised {line} anchor-mapped={anchor_mapped}"
+            );
+            if !anchor_mapped {
+                permission_max_fail(&application, "fallback permission anchor is not mapped while maximised");
+            }
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let responder = eb_api::PermissionResponder::new(tx);
+            let applied = {
+                let mut app = store.borrow_mut();
+                app.apply_agent_event(
+                    0,
+                    eb_api::AgentEvent::PermissionRequested {
+                        request: eb_api::PermissionRequest {
+                            title: "Inline permission while maximised".to_string(),
+                            options: vec![
+                                eb_api::PermissionOption {
+                                    id: "inline-allow".to_string(),
+                                    label: "Allow once".to_string(),
+                                    kind: "allow_once".to_string(),
+                                },
+                                eb_api::PermissionOption {
+                                    id: "inline-reject".to_string(),
+                                    label: "Reject".to_string(),
+                                    kind: "reject_once".to_string(),
+                                },
+                            ],
+                        },
+                        responder,
+                        scope: eb_api::PermissionScope {
+                            tool_class: Some("fs.write".to_string()),
+                            path: None,
+                        },
+                    },
+                )
+            };
+            if !applied {
+                permission_max_fail(&application, "could not apply synthetic PermissionRequested event");
+            }
+            state.borrow_mut().inline_rx = Some(rx);
+            views.refresh(&store);
+            println!("permission-max: inline permission requested while maximised");
+            permission_max_set(&state, 2);
+        }
+        2 => {
+            views.window.size_allocate(&views.window.allocation());
+            let Some(card) = by_class(&views, "eb-permission-overlay-card") else {
+                if tick <= 15 {
+                    break 'tick;
+                }
+                permission_max_fail(
+                    &application,
+                    "inline permission card not mounted in the window overlay while maximised",
+                );
+            };
+            let alloc = card.allocation();
+            let (x, y) = card
+                .translate_coordinates(&views.window, 0, 0)
+                .unwrap_or((-9999, -9999));
+            let labels = labels_under(&card.clone().upcast::<gtk::Widget>());
+            let title_ok = labels.iter().any(|label| label == "Inline permission while maximised");
+            let allow = button_with_label_under(&card.clone().upcast::<gtk::Widget>(), "Allow once");
+            let button_ok = allow
+                .as_ref()
+                .is_some_and(|button| button.is_visible() && button.is_mapped() && button.is_sensitive());
+            println!(
+                "permission-max: inline-card visible={} mapped={} alloc={}x{} at {x},{y} title={title_ok} allow-button={button_ok}",
+                card.is_visible(),
+                card.is_mapped(),
+                alloc.width(),
+                alloc.height(),
+            );
+            if !card.is_visible() || !card.is_mapped() {
+                if tick <= 15 {
+                    break 'tick;
+                }
+                permission_max_fail(&application, "inline permission card is not visible/mapped while maximised");
+            }
+            let window_w = views.window.size().0;
+            let window_h = views.window.size().1;
+            if alloc.width() < 150 || alloc.height() < 40 {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "inline permission card is malformed: alloc {}x{}",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if x < 0
+                || y < 0
+                || x + alloc.width() > window_w
+                || y + alloc.height() > window_h
+            {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "inline permission card is outside the window: at {x},{y} alloc {}x{} window {window_w}x{window_h}",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if !title_ok {
+                permission_max_fail(&application, "inline permission card is missing its title");
+            }
+            let Some(allow) = allow else {
+                permission_max_fail(&application, "inline permission card is missing the Allow once button");
+            };
+            if !button_ok {
+                permission_max_fail(&application, "inline permission Allow once button is not visible/mapped/sensitive");
+            }
+            click(allow.upcast_ref::<gtk::Widget>(), &views.window);
+            println!("permission-max: inline click Allow once");
+            permission_max_set(&state, 3);
+        }
+        3 => {
+            let received = {
+                let mut state = state.borrow_mut();
+                state.inline_rx.as_mut().map(|rx| rx.try_recv())
+            };
+            match received {
+                Some(Ok(decision)) => {
+                    if decision != eb_api::PermissionDecision::Selected("inline-allow".to_string()) {
+                        permission_max_fail(
+                            &application,
+                            &format!("inline Allow once delivered wrong decision: {decision:?}"),
+                        );
+                    }
+                    state.borrow_mut().inline_rx = None;
+                    println!("permission-max: inline decision={decision:?}");
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) if tick <= 10 => return,
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    permission_max_fail(&application, "inline Allow once click did not deliver a decision");
+                }
+                Some(Err(error)) => {
+                    permission_max_fail(&application, &format!("inline decision channel failed: {error:?}"));
+                }
+                None => {}
+            }
+            let overlay_present = by_class(&views, "eb-permission-overlay-card").is_some();
+            let pending_cleared = store
+                .borrow()
+                .tasks
+                .get(0)
+                .is_some_and(|task| task.pending_permission.is_none());
+            if overlay_present || !pending_cleared {
+                if tick <= 15 {
+                    break 'tick;
+                }
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "inline permission did not settle after answer: overlay={overlay_present} pending-cleared={pending_cleared}"
+                    ),
+                );
+            }
+            println!("permission-max: inline overlay cleared pending-cleared={pending_cleared}");
+            views.agent.submit("permission request while maximised".to_string());
+            println!("permission-max: fake-agent submitted");
+            permission_max_set(&state, 4);
+        }
+        4 => {
+            let popover = gtk::grab_get_current()
+                .and_then(|widget| widget.clone().downcast::<gtk::Popover>().ok());
+            let Some(popover) = popover else {
+                if tick > 120 {
+                    permission_max_fail(
+                        &application,
+                        &format!(
+                            "permission popover did not open while maximised (agent-busy={})",
+                            views.agent.is_busy()
+                        ),
+                    );
+                }
+                break 'tick;
+            };
+            // A popover is allocated during the window's layout pass; force one
+            // just like the click audit does so a stalled frame clock cannot
+            // make a healthy popover look 0x0.
+            views.window.size_allocate(&views.window.allocation());
+            let alloc = popover.allocation();
+            if (!popover.is_mapped() || alloc.width() <= 1 || alloc.height() <= 1) && tick <= 20 {
+                break 'tick;
+            }
+            let (x, y) = popover
+                .translate_coordinates(&views.window, 0, 0)
+                .unwrap_or((-9999, -9999));
+            let (window_w, window_h) = views.window.size();
+            let (anchor_x, anchor_y) = views
+                .permission_anchor
+                .translate_coordinates(&views.window, 0, 0)
+                .unwrap_or((-9999, -9999));
+            let anchor_w = views.permission_anchor.allocation().width();
+            let anchor_center = f64::from(anchor_x) + f64::from(anchor_w) / 2.0;
+            let popover_center = f64::from(x) + f64::from(alloc.width()) / 2.0;
+            let popover_bottom = y + alloc.height();
+            let anchored_ok = anchor_x > 0
+                && anchor_y > 0
+                && (popover_center - anchor_center).abs() <= 8.0
+                && (anchor_y - popover_bottom).abs() <= 48;
+            let labels = labels_under(&popover.clone().upcast::<gtk::Widget>());
+            let title_ok = labels.iter().any(|label| label == "Fake agent wants to write notes.txt");
+            let scope_ok = labels
+                .iter()
+                .any(|label| label.contains("Tool class: fs.write"));
+            let allow = button_with_label_under(&popover.clone().upcast::<gtk::Widget>(), "Allow once");
+            let button_ok = allow
+                .as_ref()
+                .is_some_and(|button| button.is_visible() && button.is_mapped() && button.is_sensitive());
+            let mut inside = Vec::new();
+            walk(&popover.clone().upcast::<gtk::Widget>(), &mut inside);
+            let buttons = inside.iter().filter(|widget| widget.is::<gtk::Button>()).count();
+            println!(
+                "permission-max: popover visible={} mapped={} alloc={}x{} at {x},{y} window={window_w}x{window_h} anchor={anchor_x},{anchor_y} anchored={anchored_ok} buttons={buttons} title={title_ok} scope={scope_ok} allow-button={button_ok}",
+                popover.is_visible(),
+                popover.is_mapped(),
+                alloc.width(),
+                alloc.height(),
+            );
+            if !popover.is_visible() || !popover.is_mapped() {
+                permission_max_fail(&application, "permission popover is not visible/mapped while maximised");
+            }
+            if alloc.width() < 160 || alloc.height() < 60 {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "permission popover is malformed: alloc {}x{} (expected at least 160x60)",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if x <= 0 || y <= 0 {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "permission popover fell back to the malformed corner position: at {x},{y} alloc {}x{}",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if x < 0
+                || y < 0
+                || x + alloc.width() > window_w
+                || y + alloc.height() > window_h
+            {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "permission popover is outside the window: at {x},{y} alloc {}x{} window {window_w}x{window_h}",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if !anchored_ok {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "permission popover is not anchored to the mapped fallback anchor: popover at {x},{y} alloc {}x{} bottom {popover_bottom}, anchor at {anchor_x},{anchor_y} center {anchor_center}",
+                        alloc.width(),
+                        alloc.height()
+                    ),
+                );
+            }
+            if !title_ok || !scope_ok {
+                permission_max_fail(
+                    &application,
+                    &format!("permission popover content missing: title={title_ok} scope={scope_ok} labels={labels:?}"),
+                );
+            }
+            let Some(allow) = allow else {
+                permission_max_fail(&application, "permission popover is missing the Allow once button");
+            };
+            if !button_ok {
+                permission_max_fail(&application, "permission popover Allow once button is not visible/mapped/sensitive");
+            }
+            click(allow.upcast_ref::<gtk::Widget>(), &views.window);
+            println!("permission-max: popover click Allow once");
+            permission_max_set(&state, 5);
+        }
+        5 => {
+            if views.agent.is_busy() {
+                if tick <= 120 {
+                    break 'tick;
+                }
+                permission_max_fail(&application, "fake agent did not finish after the maximised popover answer");
+            }
+            if gtk::grab_get_current().is_some() {
+                permission_max_fail(&application, "popover grab remained after the maximised popover answer");
+            }
+            let agent = {
+                let app = store.borrow();
+                app.tasks.get(0).and_then(|task| {
+                    task.turns.iter().rev().find_map(|turn| match turn {
+                        crate::model::Turn::Agent {
+                            blocks,
+                            streaming,
+                            status,
+                            ..
+                        } => {
+                            let text = blocks
+                                .iter()
+                                .filter_map(|block| match block {
+                                    crate::model::Block::Text(text) => Some(text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            Some((text, *streaming, status.clone()))
+                        }
+                        crate::model::Turn::User { .. } => None,
+                    })
+                })
+            };
+            let Some((text, streaming, status)) = agent else {
+                permission_max_fail(&application, "fake-agent turn missing after finished");
+            };
+            if streaming || !text.contains("Fake stream finished.") || status.is_some() {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "fake agent did not finish cleanly after approval: streaming={streaming} status={status:?} text={text:?}"
+                    ),
+                );
+            }
+            let (ok, line) = permission_max_maximised_ok(&views);
+            println!("permission-max: fake-agent finished still-maximised={ok} {line}");
+            if !ok {
+                permission_max_fail(
+                    &application,
+                    &format!("maximised layout drifted while approval was open: {line}"),
+                );
+            }
+            let Some(button) = by_tooltip(&views, "Give the panel the whole window") else {
+                permission_max_fail(&application, "restore button missing after approval");
+            };
+            click(&button, &views.window);
+            println!("permission-max: click restore");
+            permission_max_set(&state, 6);
+        }
+        _ => {
+            views.window.size_allocate(&views.window.allocation());
+            let window_w = views.window.size().0;
+            let window_h = views.window.size().1;
+            let outer_pos = views.outer.position();
+            let detail_w = views.detail.root.allocation().width();
+            let messages_w = views.conversation.messages.allocation().width();
+            let detail_visible = views.detail.root.is_visible();
+            let stack_visible = views.stack.is_visible();
+            let conv_visible = views.conversation.root.is_visible();
+            let overlay_present = by_class(&views, "eb-permission-overlay-card").is_some();
+            let ok = detail_visible
+                && stack_visible
+                && conv_visible
+                && outer_pos > sidebar
+                && detail_w == window_w - outer_pos - HANDLE
+                && messages_w > 1
+                && !overlay_present;
+            if !ok && tick <= 20 {
+                break 'tick;
+            }
+            println!(
+                "permission-max: restored window={window_w}x{window_h} outer-pos={outer_pos} detail={detail_w}x{} messages={messages_w} stack-visible={stack_visible} conv-visible={conv_visible} overlay={overlay_present}",
+                views.detail.root.allocation().height(),
+            );
+            if !ok {
+                permission_max_fail(
+                    &application,
+                    &format!(
+                        "layout did not restore cleanly after approval: outer-pos={outer_pos} detail={detail_w} messages={messages_w} stack-visible={stack_visible} conv-visible={conv_visible} overlay={overlay_present}"
+                    ),
+                );
+            }
+            println!("permission-max: OK");
+            permission_max_set(&state, 255);
+            application.quit();
+            break 'tick;
+        }
+    }
+    }
+    if state.borrow().phase != 255 {
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+            drive_permission_max(views, store, application, state);
+        });
+    }
 }
 
 fn start_click_audit(views: &Rc<Views>, application: &gtk::Application) {

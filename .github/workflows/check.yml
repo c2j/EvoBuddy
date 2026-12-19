@@ -104,6 +104,23 @@ jobs:
           grep -q 'selftest: window' "$log"
           grep -q 'selftest: assertions passed' "$log"
 
+      # An approval arriving while the maximised panel hides the conversation
+      # stack must still render a well-formed, clickable popover and inline
+      # card. The fake agent asks for one permission per turn; the probe clicks
+      # Allow once in both surfaces and waits for the stream to finish.
+      - name: "Smoke: permission surfaces while the panel is maximised"
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/evobuddy-permission-max.log"
+          state="$(mktemp -d)"
+          timeout 180 xvfb-run -a --server-args="-screen 0 1920x1080x24" \
+            dbus-run-session -- env EB_PERMISSION_MAX=1 \
+            EB_FAKE_AGENT=1 EB_FAKE_PERMISSION_ASK=1 \
+            EB_FAKE_AGENT_DELAY_MS=10 EB_FAKE_AGENT_CHUNKS=2 \
+            EB_STATE="$state/tasks.json" EVOBUDDY_KERNEL_DIR="$state/kernel" \
+            ./target/debug/evobuddy 2>&1 | tee "$log"
+          grep -q 'permission-max: OK' "$log"
+
       - name: Upload the selftest log
         if: always()
         uses: actions/upload-artifact@v4
