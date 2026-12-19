@@ -172,6 +172,23 @@ pub struct Views {
     /// window_width, artifact_min_width)` tuple that positioned the panes.
     /// Tracking it keeps a repaint from undoing a sash the user dragged.
     laid_out: Cell<Option<(bool, bool, bool, i32, i32)>>,
+    /// The sash position the layout pins while the panel is maximised. GTK
+    /// would otherwise let a drag reopen a gap over the hidden conversation.
+    sash_pin: Cell<Option<i32>>,
+    /// Guards the layout's own `set_position` and the drag listener.
+    positioning: Cell<bool>,
+    /// Always-mapped window-level anchor for permission popovers when the
+    /// conversation (and the composer anchor inside it) is hidden.
+    pub permission_anchor: gtk::EventBox,
+    /// Window-level overlay that hosts the always-mapped anchor and, while
+    /// the panel is maximised, a visible copy of the pending permission card.
+    permission_overlay: gtk::Overlay,
+    /// The overlay card currently mounted, keyed by title like the in-transcript
+    /// card so a repaint does not rebuild it and drop button press state.
+    permission_overlay_card: RefCell<Option<(String, gtk::Box)>>,
+    /// Delivers an inline permission decision to the waiting worker and
+    /// schedules a repaint. Shared by the transcript card and its overlay copy.
+    resolve_permission: Rc<dyn Fn(eb_api::PermissionDecision)>,
 }
 
 /// A pane for a nav row whose screen has not been built.
@@ -1421,6 +1438,22 @@ pub fn build(
             }
         })
     };
+    // The inline tool-permission card hands the user's decision back to the
+    // waiting worker and repaints so the card becomes the tool's outcome
+    // block. The maximised-panel overlay card reuses the same delivery path.
+    let resolve_permission: Rc<dyn Fn(eb_api::PermissionDecision)> = {
+        let store = store.clone();
+        let refresher = refresher.clone();
+        Rc::new(move |decision| {
+            let route = store.borrow().route.clone();
+            if let Route::Task(index) = route {
+                if let Some(pending) = store.borrow_mut().take_pending_permission(index) {
+                    let _ = pending.responder.respond(decision.clone());
+                }
+            }
+            refresher.request();
+        })
+    };
     let conversation = conversation::build(
         &conversation::Wiring {
             reveal: reveal.clone(),
@@ -1440,22 +1473,7 @@ pub fn build(
                 let refresher = refresher.clone();
                 Rc::new(move || refresher.request())
             },
-            // The inline tool-permission card hands the user's decision back
-            // to the waiting worker and repaints so the card becomes the
-            // tool's outcome block.
-            resolve_permission: {
-                let store = store.clone();
-                let refresher = refresher.clone();
-                Rc::new(move |decision| {
-                    let route = store.borrow().route.clone();
-                    if let Route::Task(index) = route {
-                        if let Some(pending) = store.borrow_mut().take_pending_permission(index) {
-                            let _ = pending.responder.respond(decision.clone());
-                        }
-                    }
-                    refresher.request();
-                })
-            },
+            resolve_permission: resolve_permission.clone(),
             // A `Read` tool row was clicked: load the file it acted on and
             // show it as the artifact panel's preview tab.
             open_tool_file: {
@@ -1964,7 +1982,25 @@ pub fn build(
     outer.pack1(&inner, false, false);
     outer.pack2(&detail.root, true, true);
 
-    window.add(&outer);
+    // A permission popover anchored to the chat composer breaks when the
+    // maximised panel hides the conversation stack: the anchor is unmapped and
+    // GTK falls back to a tiny (0,0) popup. Keep a mapped, pass-through anchor
+    // at the window's bottom centre and put the pending inline permission card
+    // in the same overlay while the transcript is covered, so approvals stay
+    // visible and answerable in both paths.
+    let permission_anchor = gtk::EventBox::new();
+    permission_anchor.set_size_request(1, 1);
+    permission_anchor.set_halign(gtk::Align::Center);
+    permission_anchor.set_valign(gtk::Align::End);
+    permission_anchor.set_margin_bottom(24);
+    crate::widgets::class(&permission_anchor, "eb-permission-anchor");
+    agent.set_permission_fallback_anchor(permission_anchor.clone().upcast());
+
+    let permission_overlay = gtk::Overlay::new();
+    permission_overlay.add(&outer);
+    permission_overlay.add_overlay(&permission_anchor);
+    permission_overlay.set_overlay_pass_through(&permission_anchor, true);
+    window.add(&permission_overlay);
 
     // Collected before the view structs are moved into `Views`.
     let mut reveals = vec![
@@ -2013,6 +2049,12 @@ pub fn build(
         new_workspace,
         task_action,
         laid_out: Cell::new(None),
+        sash_pin: Cell::new(None),
+        positioning: Cell::new(false),
+        permission_anchor,
+        permission_overlay,
+        permission_overlay_card: RefCell::new(None),
+        resolve_permission,
     };
 
     (views, probes)
@@ -2205,6 +2247,31 @@ pub fn finish(views: &Rc<Views>, store: &Store) {
             }
             crate::preview_host::reposition();
             false
+        }
+    });
+    // A user drag moves the outer sash without changing the layout key. Let
+    // the message column and composer follow the pane allocation, and while
+    // the panel is maximised hold the sash at the sidebar edge: the
+    // conversation beneath is hidden, so dragging it right would only open a
+    // blank gap.
+    views.outer.connect_position_notify({
+        let weak = Rc::downgrade(views);
+        move |outer| {
+            let Some(views) = weak.upgrade() else {
+                return;
+            };
+            if views.positioning.get() {
+                return;
+            }
+            if let Some(pin) = views.sash_pin.get() {
+                if outer.position() != pin {
+                    views.positioning.set(true);
+                    outer.set_position(pin);
+                    views.positioning.set(false);
+                }
+                return;
+            }
+            views.refresher.request();
         }
     });
     // The preview is a subview of this window. `follow` installs the filter
@@ -2529,6 +2596,57 @@ impl Views {
         }
     }
 
+
+    /// Keep the maximised-panel permission card in sync with the pending
+    /// request of the displayed task. Hidden once the panel is restored, when
+    /// the in-transcript card takes over again.
+    fn sync_permission_overlay(
+        &self,
+        covers: bool,
+        pending: Option<&crate::model::PendingPermission>,
+    ) {
+        if !covers {
+            if let Some((_, card)) = self.permission_overlay_card.take() {
+                self.permission_overlay.remove(&card);
+            }
+            return;
+        }
+        let Some(pending) = pending else {
+            if let Some((_, card)) = self.permission_overlay_card.take() {
+                self.permission_overlay.remove(&card);
+            }
+            return;
+        };
+        let existing = self
+            .permission_overlay_card
+            .borrow()
+            .as_ref()
+            .map(|(title, _)| title.clone());
+        match existing {
+            Some(title) if title == pending.title => return,
+            Some(_) => {
+                if let Some((_, card)) = self.permission_overlay_card.take() {
+                    self.permission_overlay.remove(&card);
+                }
+            }
+            None => {}
+        }
+        let card = conversation::permission_card(
+            pending,
+            Some(self.resolve_permission.clone()),
+        );
+        crate::widgets::class(&card, "eb-permission-overlay-card");
+        card.set_halign(gtk::Align::Center);
+        card.set_valign(gtk::Align::End);
+        card.set_margin_bottom(24);
+        card.set_margin_start(24);
+        card.set_margin_end(24);
+        self.permission_overlay.add_overlay(&card);
+        self.permission_overlay.set_overlay_pass_through(&card, false);
+        card.show_all();
+        *self.permission_overlay_card.borrow_mut() =
+            Some((pending.title.clone(), card));
+    }
 
     ///
     /// Regions are rebuilt rather than diffed. That is cheap at this scale and
@@ -3137,13 +3255,27 @@ impl Views {
         // sash and the message margins agree: at a 1082px window the sash really
         // lands on 750, and centring the messages for 804 let the bubbles spill
         // past the divider into the panel.
+        // A maximised panel owns everything right of the sidebar. Hiding the
+        // stack takes the conversation's intrinsic minimum (the chat editor's
+        // text view plus the composer's padding) out of the inner paned, so
+        // the outer sash can reach the sidebar edge instead of being clamped
+        // ~600px in. Without this the panel only gains the panel's own minimum
+        // and the conversation stays a narrow, clipped column.
+        let covers = open && app.detail_maximised;
+        self.stack.set_visible(!covers);
+        self.sash_pin.set(covers.then_some(sidebar));
+        let pending = current_task
+            .and_then(|index| app.tasks.get(index))
+            .and_then(|task| task.pending_permission.as_ref());
+        self.sync_permission_overlay(covers, pending);
+
         let panel_floor = if open {
             self.detail.root.preferred_width().0
         } else {
             0
         };
         detail_ms = Some(detail_started.elapsed().as_secs_f64() * 1000.0);
-        let sash = outer_sash(width, sidebar, open, app.detail_maximised, panel_floor);
+        let target_sash = outer_sash(width, sidebar, open, app.detail_maximised, panel_floor);
 
         // Reposition when the *settled* layout changed: a sash the user
         // dragged survives the next repaint. A refresh that runs before the
@@ -3159,9 +3291,12 @@ impl Views {
             width,
             panel_floor,
         );
-        if settled && self.laid_out.get() != Some(layout) || !settled {
+        let reposition = !settled || self.laid_out.get() != Some(layout);
+        if reposition {
+            self.positioning.set(true);
             self.inner.set_position(sidebar);
-            self.outer.set_position(sash);
+            self.outer.set_position(target_sash);
+            self.positioning.set(false);
             if settled {
                 self.laid_out.set(Some(layout));
             }
@@ -3169,15 +3304,20 @@ impl Views {
                 let (min_w, nat_w) = self.detail.root.preferred_width();
                 let (cmin, cnat) = self.conversation.root.preferred_width();
                 eprintln!(
-                    "layout: width={width} open={open} maximised={} pos={} detail_min={min_w} detail_nat={nat_w} conv_min={cmin} conv_nat={cnat} inner={} side={} stack={}",
+                    "layout: width={width} open={open} maximised={} covers={covers} target={target_sash} pos={} detail_min={min_w} detail_nat={nat_w} conv_min={cmin} conv_nat={cnat} inner_min={} side={} stack={}",
                     app.detail_maximised,
                     self.outer.position(),
-                    self.inner.position(),
+                    self.inner.preferred_width().0,
                     self.sidebar.root.allocation().width(),
                     self.stack.allocation().width(),
                 );
             }
         }
+        let mut sash = if reposition {
+            target_sash
+        } else {
+            self.outer.position()
+        };
 
         // The message column and the composer card centre themselves in the
         // pane the sash actually leaves: 500 wide with the panel open, 752
@@ -3193,54 +3333,80 @@ impl Views {
         // natural up to the design width. It costs nothing in shrinkability:
         // the scroller scrolls horizontally, so it advertises its own minimum
         // (`min_content_width`, 1) and never the child's.
-        let pane_width = sash - sidebar;
-        // Inside a workbench drawer the conversation is a side column, not the
-        // page. Left on the page math it still asks for its 752 column and 832
-        // input band plus centring margins, and a `size_request` on the slot is
-        // only a floor — GTK3 has no max-width to refuse the child. The plugin is
-        // what shrinks, which is the one failure mode a screenshot of the pane
-        // cannot show.
-        let drawer_width = conv_in_drawer.then(|| chat_drawer_width(pane_width));
-        if let (Some(width), Some(owner)) = (drawer_width, self.drawer_owner.borrow().as_deref()) {
-            if let Some(pane) = self.pane(owner) {
-                pane.drawer.set_size_request(width, -1);
+        let apply_widths = |pane_width: i32| {
+            // Inside a workbench drawer the conversation is a side column, not
+            // the page. Left on the page math it still asks for its 752 column
+            // and 832 input band plus centring margins, and a `size_request` on
+            // the slot is only a floor — GTK3 has no max-width to refuse the
+            // child. The plugin is what shrinks, which is the one failure mode a
+            // screenshot of the pane cannot show.
+            let drawer_width = conv_in_drawer.then(|| chat_drawer_width(pane_width));
+            if let (Some(width), Some(owner)) =
+                (drawer_width, self.drawer_owner.borrow().as_deref())
+            {
+                if let Some(pane) = self.pane(owner) {
+                    pane.drawer.set_size_request(width, -1);
+                }
             }
-        }
-        let column_width = drawer_width.unwrap_or(pane_width);
-        let message_width = adaptive_message_width(column_width, open);
-        self.conversation
-            .scroll
-            .set_max_content_width(message_width);
-        self.conversation
-            .messages
-            .set_size_request(message_width, -1);
-        // The composer tracks the message column so a wide layout does not
-        // leave the input card stranded at its own fixed width. The 80 is
-        // the closed card's own padding band (832 area vs 752 column). In a
-        // drawer the card fills the slot instead: centring it would only ask
-        // the drawer for more width than it has.
-        // The input band is the message column plus the measured 80px the
-        // closed capture shows (832 vs 752), and never wider than the pane it
-        // sits in — a wider request would push the pane's own minimum up and
-        // take the sash away from the user.
-        let input_width = match drawer_width {
-            Some(width) => width,
-            None => (message_width
-                + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED))
-            .min(column_width),
+            let column_width = drawer_width.unwrap_or(pane_width);
+            let message_width = adaptive_message_width(column_width, open);
+            self.conversation
+                .scroll
+                .set_max_content_width(message_width);
+            self.conversation
+                .messages
+                .set_size_request(message_width, -1);
+            // The composer tracks the message column so a wide layout does not
+            // leave the input card stranded at its own fixed width. The 80 is
+            // the closed card's own padding band (832 area vs 752 column). In a
+            // drawer the card fills the slot instead: centring it would only
+            // ask the drawer for more width than it has.
+            // The input band is the message column plus the measured 80px the
+            // closed capture shows (832 vs 752), and never wider than the pane
+            // it sits in — a wider request would push the pane's own minimum up
+            // and take the sash away from the user.
+            let input_width = match drawer_width {
+                Some(width) => width,
+                None => (message_width
+                    + (spec::CHAT_INPUT_AREA_WIDTH_CLOSED - spec::MESSAGE_WIDTH_CLOSED))
+                    .min(column_width),
+            };
+            let input_margin = ((column_width - input_width) / 2).max(0);
+            self.chat_composer.root.set_margin_start(input_margin);
+            self.chat_composer.root.set_margin_end(input_margin);
+            if drawer_width.is_some() && std::env::var_os("EB_DEBUG").is_some() {
+                // The number the drawer's request cannot enforce: GTK allocates
+                // a non-expanding box its natural width, so this is what the
+                // plugin is left competing with.
+                eprintln!(
+                    "drawer: slot={:?} conv={:?} margin={input_margin}",
+                    drawer_width,
+                    self.conversation.root.preferred_width(),
+                );
+            }
         };
-        let input_margin = ((column_width - input_width) / 2).max(0);
-        self.chat_composer.root.set_margin_start(input_margin);
-        self.chat_composer.root.set_margin_end(input_margin);
-        if drawer_width.is_some() && std::env::var_os("EB_DEBUG").is_some() {
-            // The number the drawer's request cannot enforce: GTK allocates a
-            // non-expanding box its natural width, so this is what the plugin is
-            // left competing with.
-            eprintln!(
-                "drawer: slot={:?} conv={:?} margin={input_margin}",
-                drawer_width,
-                self.conversation.root.preferred_width(),
-            );
+        apply_widths(sash - sidebar);
+        if settled && open && !covers {
+            // GtkPaned clamps the sash to the left child's minimum width,
+            // while a drag right can push the panel past its own minimum and
+            // off the window. Lay out (and, on the right, clamp) from the
+            // allocation the paned can really honour.
+            let max_sash = (width - 1 - panel_floor).max(sidebar);
+            let candidate = sash.min(max_sash);
+            if candidate != sash {
+                apply_widths(candidate - sidebar);
+            }
+            let inner_min = self.inner.preferred_width().0;
+            let effective = effective_outer_sash(candidate, inner_min, sidebar, width, panel_floor);
+            if effective != candidate {
+                apply_widths(effective - sidebar);
+            }
+            sash = effective;
+            if self.outer.position() != sash {
+                self.positioning.set(true);
+                self.outer.set_position(sash);
+                self.positioning.set(false);
+            }
         }
         if debug {
             eprintln!(
@@ -3289,9 +3455,10 @@ pub fn adaptive_message_width(pane_width: i32, panel_open: bool) -> i32 {
     } else {
         spec::MESSAGE_WIDTH_CLOSED.min(pane_width)
     };
-    // A maximised panel leaves the conversation pane 0 wide. The scroller's
-    // min_content_width is 1, and GtkScrolledWindow rejects a max below it
-    // with a Gtk-CRITICAL; 1 is the narrowest honest column here.
+    // A maximised panel hides the conversation pane (it is 0 wide for the
+    // layout). The scroller's min_content_width is 1, and GtkScrolledWindow
+    // rejects a max below it with a Gtk-CRITICAL; 1 is the narrowest honest
+    // column here.
     width.max(1)
 }
 
@@ -3343,6 +3510,25 @@ fn outer_sash(width: i32, sidebar: i32, open: bool, maximised: bool, panel_floor
         (width - open_panel_width(width, sidebar, panel_floor))
             .max(sidebar + spec::CONVERSATION_MIN_WIDTH)
     }
+}
+
+/// The sash GtkPaned can actually allocate for a requested position.
+///
+/// GtkPaned clamps to the left child's minimum width and to the space the
+/// right child's minimum leaves; the outer paned's left child is the sidebar
+/// plus the visible main stack. A target the paned cannot honour must not
+/// drive the message column either: otherwise the conversation is laid out as
+/// if it had zero width while GTK still allocates its intrinsic minimum.
+fn effective_outer_sash(
+    requested: i32,
+    inner_min: i32,
+    sidebar: i32,
+    width: i32,
+    panel_floor: i32,
+) -> i32 {
+    let min_sash = inner_min.max(sidebar);
+    let max_sash = (width - 1 - panel_floor).max(min_sash);
+    requested.clamp(min_sash, max_sash)
 }
 
 /// Paint "this one is selected" onto a row of buttons. `None` clears every row,
@@ -5277,6 +5463,42 @@ mod tests {
                 "width {width} put the sash at {sash}"
             );
         }
+    }
+
+    /// GtkPaned owns the final sash: a drag past the conversation's minimum
+    /// or the panel's minimum is clamped, and the layout has to follow that
+    /// allocation rather than the requested target.
+    #[test]
+    fn the_effective_sash_respects_the_children_gtk_measures() {
+        let sidebar = spec::SIDEBAR_WIDTH;
+        let width = spec::WINDOW_WIDTH;
+        let panel_floor = 422;
+        // Conversation minimum = sidebar 280 + chat minimum 616 + 1px handle.
+        let inner_min = 897;
+        assert_eq!(
+            effective_outer_sash(920, inner_min, sidebar, width, panel_floor),
+            920
+        );
+        assert_eq!(
+            effective_outer_sash(700, inner_min, sidebar, width, panel_floor),
+            897,
+            "dragging left stops at the conversation's real minimum"
+        );
+        assert_eq!(
+            effective_outer_sash(1100, inner_min, sidebar, width, panel_floor),
+            1017,
+            "dragging right stops at the panel's minimum"
+        );
+        assert_eq!(
+            effective_outer_sash(sidebar, sidebar, sidebar, width, panel_floor),
+            sidebar,
+            "a hidden stack leaves only the sidebar as the left minimum"
+        );
+        assert_eq!(
+            effective_outer_sash(100, 900, sidebar, 1082, 422),
+            900,
+            "when both floors do not fit, the left child wins as GTK does"
+        );
     }
 
     /// The panel's default while open is the smallest of three caps: its

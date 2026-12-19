@@ -1,0 +1,15 @@
+mutB RC=0
+permission-max: before window=1440x868 outer-pos=920 detail-visible=true stack-visible=true conv-visible=true
+permission-max: maximised window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false anchor-mapped=true
+permission-max: inline permission requested while maximised
+permission-max: inline-card visible=true mapped=true alloc=265x94 at 588,750 title=true allow-button=true
+permission-max: inline click Allow once
+permission-max: inline decision=Selected("inline-allow")
+permission-max: inline overlay cleared pending-cleared=true
+permission-max: fake-agent submitted
+permission-max: popover visible=true mapped=true alloc=532x161 at 334,553 window=1440x868 buttons=2 title=true scope=true allow-button=true
+permission-max: popover click Allow once
+permission-max: fake-agent finished still-maximised=true window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false
+permission-max: click restore
+permission-max: restored window=1440x868 outer-pos=920 detail=519x868 messages=560 stack-visible=true conv-visible=true overlay=false
+permission-max: OK

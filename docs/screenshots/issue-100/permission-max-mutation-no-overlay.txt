@@ -1,0 +1,5 @@
+mutA RC=1
+permission-max: before window=1440x868 outer-pos=920 detail-visible=true stack-visible=true conv-visible=true
+permission-max: maximised window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false anchor-mapped=true
+permission-max: inline permission requested while maximised
+permission-max: ASSERT FAILED: inline permission card not mounted in the window overlay while maximised

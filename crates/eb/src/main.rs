@@ -800,7 +800,7 @@ fn build_ui(application: &gtk::Application) {
     // Attach before the first `show_all`, so the harness still sees the very
     // first allocation.
     if selftest::requested() {
-        selftest::attach(&views, &probes, application);
+        selftest::attach(&views, &probes, application, &store);
     }
 
     shell::finish(&views, &store);
@@ -815,7 +815,9 @@ fn build_ui(application: &gtk::Application) {
         retry_resume(&views, &store, &session_id, 8);
     }
 
-    if std::env::var_os("EB_ARTIFACT").is_some() {
+    if std::env::var_os("EB_ARTIFACT").is_some()
+        || std::env::var_os("EB_PERMISSION_MAX").is_some()
+    {
         {
             let mut app = store.borrow_mut();
             app.tasks.push(model::Task {

@@ -1,0 +1,63 @@
+[evobuddy] desktop entry: not an AppImage run (APPIMAGE unset), skipped
+
+(com.evobuddy.app:27109): dbind-WARNING **: 16:00:15.996: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+kernel: owning /tmp/tmp.ljQRqdKykd/kernel as factory 'host' (resume_session=false, workspace_constraint=false, permission_approval=true, cancel_confirm=true, exit_probe=true)
+kernel: capability limit — the task directory is the backend's working directory, not a sandbox: a backend can still write outside it
+kernel: capability limit — no backend resumes a kernel-persisted session; every turn starts a fresh backend session
+kernel: capability limit — the durable kernel log keeps audit summaries only; full blocks, artifacts and file reports stay in memory for the running turn
+[evobuddy] kernel data directory: /tmp/tmp.ljQRqdKykd/kernel
+selftest: window 1440x868 (want 1440x868)
+selftest: sash sidebar x=280 (want 280)
+selftest: sash artifact x=920
+selftest: @bg_secondary = (0.969, 0.969, 0.969, 1.000)
+selftest: @bg_tertiary = (0.922, 0.922, 0.922, 1.000)
+selftest: @bg_hover_light = (0.949, 0.949, 0.949, 1.000)
+selftest: @bg_card = (1.000, 1.000, 1.000, 1.000)
+selftest: @border_strong = (0.902, 0.902, 0.902, 1.000)
+selftest: @color_bg_card_hover = (0.902, 0.902, 0.902, 1.000)
+selftest: @eb_text_primary = (0.000, 0.000, 0.000, 0.900)
+selftest: @eb_text_secondary = (0.000, 0.000, 0.000, 0.700)
+selftest: @eb_text_tertiary = (0.000, 0.000, 0.000, 0.500)
+selftest: --- layout, absolute x,y and size ---
+selftest: eb-sidebar                 0,   0  280x868
+selftest: eb-sidebar-topbar          0,   0  280x64
+selftest: eb-sidebar-header          0,  64  280x154
+selftest: eb-sidebar-content         0, 218  280x592
+selftest: eb-sidebar-footer          0, 810  280x58
+selftest: eb-content-topbar      <hidden>
+selftest: eb-hero                <hidden>
+selftest: eb-segmented           <hidden>
+selftest: eb-chips               <hidden>
+selftest: eb-composer-card       <hidden>
+selftest: eb-composer-toolbar    <hidden>
+selftest: eb-composer-footer     <hidden>
+selftest: eb-notice              <hidden>
+selftest: eb-chat-topbar           281,   0  639x64
+selftest: eb-chat-actions          800,  16  104x32
+selftest: eb-messages              320,  64  560x636
+selftest: eb-input-area            281, 700  639x168
+selftest: eb-chat-card             305, 700  591x134
+selftest: eb-detail                921,   0  519x868
+selftest: eb-detail-header         921,   0  519x64
+permission-max: before window=1440x868 outer-pos=920 detail-visible=true stack-visible=true conv-visible=true
+permission-max: maximised window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false anchor-mapped=true
+permission-max: inline permission requested while maximised
+permission-max: inline-card visible=true mapped=true alloc=265x94 at 588,750 title=true allow-button=true
+permission-max: inline click Allow once
+permission-max: inline decision=Selected("inline-allow")
+permission-max: inline overlay cleared pending-cleared=true
+bridge: cannot start: No such file or directory (os error 2)
+phase1: create_session failed: Connection refused (os error 111)
+permission-max: fake-agent submitted
+kernel-bridge: approval appr_1a28f08528ebf2c5 pending for disp_1a28f0852847f1d4 (fs.write Some("/root/EvoBuddy/artifact-test-1797696016689/notes.txt"))
+permission-max: popover visible=true mapped=true alloc=532x161 at 454,696 window=1440x868 anchor=720,843 anchored=true buttons=2 title=true scope=true allow-button=true
+permission-max: popover click Allow once
+[fake-agent] permission answered Selected("allow-once")
+kernel-bridge: approval appr_1a28f08528ebf2c5 resolved (Allow)
+kernel-bridge: approval appr_1a28f08528ebf2c5 invalidated (allow_once consumed)
+[fake-agent] delta 0 sent
+[fake-agent] delta 1 sent
+permission-max: fake-agent finished still-maximised=true window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false
+permission-max: click restore
+permission-max: restored window=1440x868 outer-pos=920 detail=519x868 messages=560 stack-visible=true conv-visible=true overlay=false
+permission-max: OK

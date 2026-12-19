@@ -2013,6 +2013,13 @@ textview.eb-md-view text {
   font-size: 14px;
 }
 
+/* Copy of the pending permission card hosted by the window overlay while the
+ * maximised artifact panel covers the transcript. */
+.eb-permission-card.eb-permission-overlay-card {
+  background-color: @bg_card;
+  border: 1px solid @border_strong;
+}
+
 
 /* Scheduled tag: marks sidebar rows dispatched from a Scheduled job. */
 .eb-scheduled-tag {

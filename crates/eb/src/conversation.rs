@@ -28,7 +28,7 @@ use gtk::prelude::*;
 
 use crate::composer::Composer;
 use eb_api::PermissionDecision;
-use crate::model::{Artifact, Block, DiffLine, PlanEntry, Task, Turn};
+use crate::model::{Artifact, Block, DiffLine, PendingPermission, PlanEntry, Task, Turn};
 use crate::spec;
 use crate::widgets::*;
 
@@ -721,6 +721,23 @@ fn update_permission_card(conversation: &Conversation, task: &Task) {
         None => {}
     }
 
+    let resolver = conversation.permission_resolver.borrow().clone();
+    let card = permission_card(pending, resolver);
+
+    conversation.messages.pack_start(&card, false, false, 8);
+    card.show_all();
+    *conversation.permission_card.borrow_mut() =
+        Some((pending.title.clone(), card));
+}
+
+/// Build an inline tool-permission card: the request title and one button per
+/// offered option. The transcript and the window-level fallback (shown while
+/// the maximised panel covers the transcript) share this builder so both
+/// routes answer through the same responder/resolver contract.
+pub fn permission_card(
+    pending: &PendingPermission,
+    resolver: Option<Rc<dyn Fn(PermissionDecision)>>,
+) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     class(&card, "eb-permission-card");
     let title_label = gtk::Label::new(Some(&pending.title));
@@ -738,7 +755,7 @@ fn update_permission_card(conversation: &Conversation, task: &Task) {
         let button = gtk::Button::with_label(&option.label);
         class(&button, "eb-chip");
         let responder = pending.responder.clone();
-        let resolver = conversation.permission_resolver.borrow().clone();
+        let resolver = resolver.clone();
         let decision = PermissionDecision::Selected(option.id.clone());
         button.connect_clicked(move |_| {
             let _ = responder.respond(decision.clone());
@@ -749,11 +766,7 @@ fn update_permission_card(conversation: &Conversation, task: &Task) {
         buttons.pack_start(&button, false, false, 0);
     }
     card.pack_start(&buttons, false, false, 0);
-
-    conversation.messages.pack_start(&card, false, false, 8);
-    card.show_all();
-    *conversation.permission_card.borrow_mut() =
-        Some((pending.title.clone(), card));
+    card
 }
 
 pub fn fill_messages(conversation: &Conversation, task: &Task, opened: Option<usize>) {

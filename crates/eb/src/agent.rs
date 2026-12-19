@@ -386,6 +386,9 @@ pub struct Runner {
     polling: Cell<bool>,
     window: gtk::ApplicationWindow,
     permission_anchor: RefCell<Option<gtk::Widget>>,
+    /// Window-level anchor used when the composer's anchor is unmapped, as it
+    /// is while the maximised panel hides the conversation stack.
+    permission_fallback_anchor: RefCell<Option<gtk::Widget>>,
     immediate_refresh: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -500,6 +503,7 @@ impl Runner {
             polling: Cell::new(false),
             window,
             permission_anchor: RefCell::new(None),
+            permission_fallback_anchor: RefCell::new(None),
             immediate_refresh: RefCell::new(None),
         });
 
@@ -519,6 +523,25 @@ impl Runner {
     /// that can map behind the main window on some window managers.
     pub fn set_permission_anchor(&self, widget: gtk::Widget) {
         *self.permission_anchor.borrow_mut() = Some(widget);
+    }
+
+    /// Anchor permission prompts to a window-level widget that stays mapped
+    /// even when the conversation stack (and the composer anchor with it) is
+    /// hidden by the maximised panel.
+    pub fn set_permission_fallback_anchor(&self, widget: gtk::Widget) {
+        *self.permission_fallback_anchor.borrow_mut() = Some(widget);
+    }
+
+    fn permission_anchor_for_ask(&self) -> Option<gtk::Widget> {
+        let primary = self.permission_anchor.borrow().clone();
+        if primary.as_ref().is_some_and(|anchor| anchor.is_mapped()) {
+            return primary;
+        }
+        let fallback = self.permission_fallback_anchor.borrow().clone();
+        if fallback.as_ref().is_some_and(|anchor| anchor.is_mapped()) {
+            return fallback;
+        }
+        primary.or(fallback)
     }
 
     /// Install the direct repaint the agent uses after applying events.
@@ -1217,7 +1240,7 @@ impl Runner {
             let _ = job.reply.send(selected);
             return;
         }
-        if let Some(anchor) = self.permission_anchor.borrow().clone() {
+        if let Some(anchor) = self.permission_anchor_for_ask() {
             self.ask_permission_popover(job, anchor);
             return;
         }

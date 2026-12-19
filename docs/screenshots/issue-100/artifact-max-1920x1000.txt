@@ -1,0 +1,52 @@
+[evobuddy] desktop entry: not an AppImage run (APPIMAGE unset), skipped
+
+(com.evobuddy.app:26723): dbind-WARNING **: 15:58:48.615: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+kernel: owning /tmp/tmp.IO6SPLGG8y/kernel as factory 'host' (resume_session=false, workspace_constraint=false, permission_approval=true, cancel_confirm=true, exit_probe=true)
+kernel: capability limit — the task directory is the backend's working directory, not a sandbox: a backend can still write outside it
+kernel: capability limit — no backend resumes a kernel-persisted session; every turn starts a fresh backend session
+kernel: capability limit — the durable kernel log keeps audit summaries only; full blocks, artifacts and file reports stay in memory for the running turn
+[evobuddy] kernel data directory: /tmp/tmp.IO6SPLGG8y/kernel
+selftest: window 1920x1000 (want 1440x868)
+selftest: sash sidebar x=280 (want 280)
+selftest: sash artifact x=1340
+selftest: @bg_secondary = (0.969, 0.969, 0.969, 1.000)
+selftest: @bg_tertiary = (0.922, 0.922, 0.922, 1.000)
+selftest: @bg_hover_light = (0.949, 0.949, 0.949, 1.000)
+selftest: @bg_card = (1.000, 1.000, 1.000, 1.000)
+selftest: @border_strong = (0.902, 0.902, 0.902, 1.000)
+selftest: @color_bg_card_hover = (0.902, 0.902, 0.902, 1.000)
+selftest: @eb_text_primary = (0.000, 0.000, 0.000, 0.900)
+selftest: @eb_text_secondary = (0.000, 0.000, 0.000, 0.700)
+selftest: @eb_text_tertiary = (0.000, 0.000, 0.000, 0.500)
+selftest: --- layout, absolute x,y and size ---
+selftest: eb-sidebar                 0,   0  280x1000
+selftest: eb-sidebar-topbar          0,   0  280x64
+selftest: eb-sidebar-header          0,  64  280x154
+selftest: eb-sidebar-content         0, 218  280x724
+selftest: eb-sidebar-footer          0, 942  280x58
+selftest: eb-content-topbar      <hidden>
+selftest: eb-hero                <hidden>
+selftest: eb-segmented           <hidden>
+selftest: eb-chips               <hidden>
+selftest: eb-composer-card       <hidden>
+selftest: eb-composer-toolbar    <hidden>
+selftest: eb-composer-footer     <hidden>
+selftest: eb-notice              <hidden>
+selftest: eb-chat-topbar           281,   0  1059x64
+selftest: eb-chat-actions         1220,  16  104x32
+selftest: eb-messages              434,  64  752x768
+selftest: eb-input-area            395, 832  831x168
+selftest: eb-chat-card             419, 832  783x134
+selftest: eb-detail               1341,   0  579x1000
+selftest: eb-detail-header        1341,   0  579x64
+selftest: assertions passed
+artifact-max: before window=1920x1000 outer-pos=1340 inner=1340x1000 sidebar=280x1000 stack=1059x1000 conv=1059x1000 messages=752x768 composer=831x168 detail=579x1000 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: maximised window=1920x1000 outer-pos=280 inner=280x1000 sidebar=280x1000 stack=1059x1000 conv=1059x1000 messages=752x768 composer=831x168 detail=1639x1000 detail-visible=true stack-visible=false conv-visible=false
+artifact-max: maximised after drag window=1920x1000 outer-pos=280 inner=280x1000 sidebar=280x1000 stack=1059x1000 conv=1059x1000 messages=752x768 composer=831x168 detail=1639x1000 detail-visible=true stack-visible=false conv-visible=false
+artifact-max: restored window=1920x1000 outer-pos=1340 inner=1340x1000 sidebar=280x1000 stack=1059x1000 conv=1059x1000 messages=752x768 composer=831x168 detail=579x1000 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: left-drag clamp window=1920x1000 outer-pos=1125 inner=1125x1000 sidebar=280x1000 stack=844x1000 conv=844x1000 messages=752x768 composer=832x168 detail=794x1000 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: right-drag clamp window=1920x1000 outer-pos=1497 inner=1497x1000 sidebar=280x1000 stack=1216x1000 conv=1216x1000 messages=752x768 composer=832x168 detail=422x1000 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: maximised again window=1920x1000 outer-pos=280 inner=280x1000 sidebar=280x1000 stack=1216x1000 conv=1216x1000 messages=752x768 composer=832x168 detail=1639x1000 detail-visible=true stack-visible=false conv-visible=false
+artifact-max: task-switch reset window=1920x1000 outer-pos=1340 inner=1340x1000 sidebar=280x1000 stack=1059x1000 conv=1059x1000 messages=752x768 composer=831x168 detail=579x1000 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: OK
+artifact-max-1920x1000 rc=0

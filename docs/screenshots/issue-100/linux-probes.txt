@@ -1,0 +1,37 @@
+=== permission-max ===
+permission-max RC=0
+permission-max: before window=1440x868 outer-pos=920 detail-visible=true stack-visible=true conv-visible=true
+permission-max: maximised window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false anchor-mapped=true
+permission-max: inline permission requested while maximised
+permission-max: inline-card visible=true mapped=true alloc=265x94 at 588,750 title=true allow-button=true
+permission-max: inline click Allow once
+permission-max: inline decision=Selected("inline-allow")
+permission-max: inline overlay cleared pending-cleared=true
+permission-max: fake-agent submitted
+permission-max: popover visible=true mapped=true alloc=532x161 at 454,696 window=1440x868 anchor=720,843 anchored=true buttons=2 title=true scope=true allow-button=true
+permission-max: popover click Allow once
+permission-max: fake-agent finished still-maximised=true window=1440x868 outer-pos=280 detail=1159x868 stack-visible=false conv-visible=false
+permission-max: click restore
+permission-max: restored window=1440x868 outer-pos=920 detail=519x868 messages=560 stack-visible=true conv-visible=true overlay=false
+permission-max: OK
+=== artifact-max ===
+artifact-max RC=0
+selftest: assertions passed
+artifact-max: before window=1440x868 outer-pos=920 inner=920x868 sidebar=280x868 stack=639x868 conv=639x868 messages=560x636 composer=639x168 detail=519x868 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: maximised window=1440x868 outer-pos=280 inner=280x868 sidebar=280x868 stack=639x868 conv=639x868 messages=560x636 composer=639x168 detail=1159x868 detail-visible=true stack-visible=false conv-visible=false
+artifact-max: restored window=1440x868 outer-pos=920 inner=920x868 sidebar=280x868 stack=639x868 conv=639x868 messages=560x636 composer=639x168 detail=519x868 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: left-drag clamp window=1440x868 outer-pos=897 inner=897x868 sidebar=280x868 stack=616x868 conv=616x868 messages=537x636 composer=616x168 detail=542x868 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: right-drag clamp window=1440x868 outer-pos=1017 inner=1017x868 sidebar=280x868 stack=736x868 conv=736x868 messages=657x636 composer=736x168 detail=422x868 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: maximised again window=1440x868 outer-pos=280 inner=280x868 sidebar=280x868 stack=736x868 conv=736x868 messages=657x636 composer=736x168 detail=1159x868 detail-visible=true stack-visible=false conv-visible=false
+artifact-max: task-switch reset window=1440x868 outer-pos=920 inner=920x868 sidebar=280x868 stack=639x868 conv=639x868 messages=560x636 composer=639x168 detail=519x868 detail-visible=true stack-visible=true conv-visible=true
+artifact-max: OK
+=== panel-restore ===
+panel-restore RC=0
+selftest: assertions passed
+panel-restore: OK
+=== click ===
+click RC=0
+click: assertions passed (33 steps)
+=== artifact ===
+artifact RC=0
+selftest: assertions passed
