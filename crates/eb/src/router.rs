@@ -93,10 +93,6 @@ fn config_path() -> PathBuf {
     home().join(".evobuddy/router.json")
 }
 
-fn credentials_path() -> PathBuf {
-    home().join(".evobuddy/credentials.json")
-}
-
 fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -169,12 +165,8 @@ pub fn load() -> RouterConfig {
 }
 
 fn credential(name: &str) -> String {
-    if let Ok(text) = std::fs::read_to_string(credentials_path()) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(key) = value[name].as_str() {
-                return key.into();
-            }
-        }
+    if let Some(key) = crate::models::stored_credentials()[name].as_str() {
+        return key.into();
     }
     std::env::var(name).unwrap_or_default()
 }
@@ -205,21 +197,10 @@ fn save(config: &RouterConfig) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     if !config.custom.api_key.trim().is_empty() {
-        let mut credentials = serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(credentials_path()).unwrap_or_else(|_| "{}".into()),
-        )
-        .unwrap_or_else(|_| serde_json::json!({}));
-        credentials["CUSTOM_MODEL_API_KEY"] = serde_json::json!(config.custom.api_key.trim());
-        std::fs::write(
-            credentials_path(),
-            serde_json::to_string_pretty(&credentials).unwrap_or_default(),
-        )
-        .map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(credentials_path(), std::fs::Permissions::from_mode(0o600));
-        }
+        crate::models::update_credentials(|credentials| {
+            credentials["CUSTOM_MODEL_API_KEY"] =
+                serde_json::json!(config.custom.api_key.trim());
+        })?;
     }
     Ok(())
 }
@@ -511,11 +492,14 @@ pub fn label() -> String {
 mod tests {
     use super::*;
 
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
+
     /// The exact restart scenario from the field: router.json is saved
     /// without api_key (it lives in credentials.json), and load() must
     /// restore the custom model and re-attach the key.
     #[test]
     fn custom_config_survives_a_restart() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp = std::env::temp_dir().join(format!("eb-router-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(temp.join(".evobuddy")).unwrap();
@@ -543,6 +527,44 @@ mod tests {
         assert_eq!(config.custom.model, "glm-5.3-flash");
         assert_eq!(config.custom.base_url, "https://open.bigmodel.cn/api/coding/paas/v4");
         assert_eq!(config.custom.api_key, "k-123");
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn router_save_writes_private_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = std::env::temp_dir().join(format!(
+            "eb-router-credentials-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &temp);
+        let mut config = RouterConfig::default();
+        config.custom.api_key = "k-router-secret".into();
+        let result = save(&config);
+        match previous_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        result.unwrap();
+
+        let path = temp.join(".evobuddy/credentials.json");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["CUSTOM_MODEL_API_KEY"], "k-router-secret");
+
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
