@@ -496,6 +496,13 @@ def main():
             })
             # A permission request in the middle of the turn; the client must
             # answer it without blocking the prompt.
+            permission_options = [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            ]
+            if not mode("no_reject"):
+                permission_options.append(
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                )
             send({
                 "jsonrpc": "2.0",
                 "id": 900,
@@ -503,10 +510,7 @@ def main():
                 "params": {
                     "sessionId": session_id,
                     "toolCall": {"toolCallId": "call_exec"},
-                    "options": [
-                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
-                    ],
+                    "options": permission_options,
                 },
             })
             # Wait for the client's permission response; a client that ignores

@@ -121,6 +121,21 @@ jobs:
             ./target/debug/evobuddy 2>&1 | tee "$log"
           grep -q 'permission-max: OK' "$log"
 
+      # The composer permission menu, context popover, permission pill tooltip,
+      # and Experts panel must all carry the scope hint that permission mode and
+      # expert tiers only constrain the Custom Model route (unless an ACP agent
+      # opts into permission-mode negotiation).
+      - name: "Smoke: permission mode and expert tier scope hints"
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/evobuddy-scope-hint.log"
+          state="$(mktemp -d)"
+          timeout 120 xvfb-run -a --server-args="-screen 0 1920x1080x24" \
+            dbus-run-session -- env EB_SCOPE_HINT=1 \
+            EB_STATE="$state/tasks.json" EVOBUDDY_KERNEL_DIR="$state/kernel" \
+            ./target/debug/evobuddy 2>&1 | tee "$log"
+          grep -q 'scope-hint: OK' "$log"
+
       - name: Upload the selftest log
         if: always()
         uses: actions/upload-artifact@v4

@@ -3122,6 +3122,82 @@ mod integration_tests {
         drop(guard);
     }
 
+    /// The user's global mode outranks the slot's own `auto_approve` setting
+    /// once an agent opts in via the capability: a Read-only user must reject
+    /// even when the agent slot is configured to auto-approve. This locks the
+    /// direction of the priority so a future branch reorder cannot silently
+    /// let slot configuration widen the user's permission choice.
+    #[test]
+    fn user_permission_mode_outranks_agent_slot_auto_approve() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let guard = ModeGuard::new(eb_api::PERMISSION_MODE_READ_ONLY);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = Arc::new(CountingPrompter { calls: calls.clone() });
+        let mut config = fixture_scenario(&fixture_config(), "permission_mode");
+        config.auto_approve = true;
+        let agent = AcpAgent::new(config);
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("priority", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "read-only must not forward to the prompter: {text:?}"
+        );
+        assert!(
+            text.contains("PERMISSION_OUTCOME=selected:reject"),
+            "user read-only must beat slot auto_approve: {text:?}"
+        );
+        assert!(
+            !text.contains("PERMISSION_OUTCOME=selected:allow"),
+            "agent opt-in must not widen read-only to allow: {text:?}"
+        );
+        drop(guard);
+    }
+
+    /// Read-only mode falls back to `cancelled` when the agent offers no
+    /// `reject_*` option, rather than picking an allow option.
+    #[test]
+    fn capability_agent_read_only_without_reject_option_cancels() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let guard = ModeGuard::new(eb_api::PERMISSION_MODE_READ_ONLY);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = Arc::new(CountingPrompter { calls: calls.clone() });
+        let mut config = fixture_config();
+        config
+            .env
+            .push(("FAKE_ACP_PERMISSION_MODE".to_string(), "1".to_string()));
+        config
+            .env
+            .push(("FAKE_ACP_NO_REJECT".to_string(), "1".to_string()));
+        let agent = AcpAgent::new(config);
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_with_permissions("no-reject", sink, prompter.clone());
+        let text = deltas(&collect_events(&stream));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "read-only must not prompt: {text:?}"
+        );
+        assert!(
+            text.contains("PERMISSION_OUTCOME=cancelled"),
+            "missing reject option must yield cancelled: {text:?}"
+        );
+        assert!(
+            !text.contains("PERMISSION_OUTCOME=selected:allow"),
+            "read-only must never pick allow: {text:?}"
+        );
+        drop(guard);
+    }
+
     /// An agent that does not advertise the capability keeps the pre-existing
     /// flow: the host prompter answers (or configured auto_approve applies),
     /// even while a global permission mode is set.
