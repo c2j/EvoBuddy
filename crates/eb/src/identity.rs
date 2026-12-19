@@ -25,12 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use serde::de::IgnoredAny;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::identity_unicode::{
-    first_grapheme, grapheme_count, is_nfc, nfc, uppercase_first_grapheme,
+    first_grapheme, grapheme_count, is_nfc, nfc, strip_format_controls,
+    uppercase_first_grapheme,
 };
 
 #[allow(dead_code)]
@@ -173,20 +174,148 @@ impl fmt::Display for RejectReason {
 /// Declarations are strict: `provider`, `display_name` and `login` are
 /// required strings; avatar-like keys are recognised and ignored without
 /// interpreting their values; any other key is rejected.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawDeclaration {
     provider: String,
     display_name: String,
     login: String,
-    #[serde(default, rename = "avatar")]
-    _avatar: Option<IgnoredAny>,
-    #[serde(default, rename = "avatar_url")]
-    _avatar_url: Option<IgnoredAny>,
-    #[serde(default, rename = "avatarUrl")]
-    _avatar_url_camel: Option<IgnoredAny>,
-    #[serde(default, rename = "image")]
-    _image: Option<IgnoredAny>,
+}
+
+/// Structured result of the declaration's custom `Deserialize`. Syntax errors
+/// still surface through `serde_json::Error` (mapped to `InvalidJson`), while
+/// every field-level rejection is classified by our own code and carried as a
+/// `RejectReason` instead of matching serde's error message text (#84).
+enum DeclarationParse {
+    RootNotObject,
+    Classified(Result<RawDeclaration, RejectReason>),
+}
+
+impl<'de> Deserialize<'de> for DeclarationParse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DeclarationVisitor)
+    }
+}
+
+struct DeclarationVisitor;
+
+impl<'de> Visitor<'de> for DeclarationVisitor {
+    type Value = DeclarationParse;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(DeclarationParse::RootNotObject)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut entries = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value::<serde_json::Value>()?;
+            entries.push((key, value));
+        }
+        Ok(DeclarationParse::Classified(classify_declaration(entries)))
+    }
+}
+
+fn classify_declaration(
+    entries: Vec<(String, serde_json::Value)>,
+) -> Result<RawDeclaration, RejectReason> {
+    let mut provider = None;
+    let mut display_name = None;
+    let mut login = None;
+    let mut ignored = [false; 4];
+    for (key, value) in entries {
+        match key.as_str() {
+            "provider" => assign_string(&mut provider, value)?,
+            "display_name" => assign_string(&mut display_name, value)?,
+            "login" => assign_string(&mut login, value)?,
+            "avatar" => mark_ignored(&mut ignored[0])?,
+            "avatar_url" => mark_ignored(&mut ignored[1])?,
+            "avatarUrl" => mark_ignored(&mut ignored[2])?,
+            "image" => mark_ignored(&mut ignored[3])?,
+            _ => return Err(RejectReason::InvalidField("an unknown field")),
+        }
+    }
+    Ok(RawDeclaration {
+        provider: provider.ok_or(RejectReason::InvalidField("a missing required field"))?,
+        display_name: display_name
+            .ok_or(RejectReason::InvalidField("a missing required field"))?,
+        login: login.ok_or(RejectReason::InvalidField("a missing required field"))?,
+    })
+}
+
+fn assign_string(
+    slot: &mut Option<String>,
+    value: serde_json::Value,
+) -> Result<(), RejectReason> {
+    if slot.is_some() {
+        return Err(RejectReason::InvalidField("a duplicate field"));
+    }
+    match value {
+        serde_json::Value::String(text) => {
+            *slot = Some(text);
+            Ok(())
+        }
+        _ => Err(RejectReason::InvalidField("a field with the wrong type")),
+    }
+}
+
+fn mark_ignored(seen: &mut bool) -> Result<(), RejectReason> {
+    if *seen {
+        Err(RejectReason::InvalidField("a duplicate field"))
+    } else {
+        *seen = true;
+        Ok(())
+    }
 }
 
 pub fn parse_declaration(bytes: &[u8]) -> Result<Claim, RejectReason> {
@@ -194,7 +323,14 @@ pub fn parse_declaration(bytes: &[u8]) -> Result<Claim, RejectReason> {
         return Err(RejectReason::Empty);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| RejectReason::InvalidUtf8)?;
-    let raw: RawDeclaration = serde_json::from_str(text).map_err(map_json_error)?;
+    let parsed: DeclarationParse =
+        serde_json::from_str(text).map_err(|_| RejectReason::InvalidJson)?;
+    let raw = match parsed {
+        DeclarationParse::RootNotObject => {
+            return Err(RejectReason::InvalidField("a field with the wrong type"));
+        }
+        DeclarationParse::Classified(result) => result?,
+    };
     let provider = raw.provider;
     if provider.is_empty() || provider.chars().count() > MAX_PROVIDER_CHARS {
         return Err(RejectReason::ProviderLength);
@@ -236,27 +372,6 @@ pub fn parse_declaration(bytes: &[u8]) -> Result<Claim, RejectReason> {
         display_name,
         login,
     })
-}
-
-fn map_json_error(error: serde_json::Error) -> RejectReason {
-    let message = error.to_string();
-    let lower = message.to_ascii_lowercase();
-    if lower.starts_with("unknown field") {
-        return RejectReason::InvalidField("an unknown field");
-    }
-    if lower.starts_with("missing field") {
-        return RejectReason::InvalidField("a missing required field");
-    }
-    if lower.starts_with("duplicate field") {
-        return RejectReason::InvalidField("a duplicate field");
-    }
-    if lower.starts_with("invalid type") {
-        return RejectReason::InvalidField("a field with the wrong type");
-    }
-    if lower.starts_with("invalid value") {
-        return RejectReason::InvalidField("a field with an invalid value");
-    }
-    RejectReason::InvalidJson
 }
 
 fn valid_plugin_id(id: &str) -> bool {
@@ -326,6 +441,26 @@ pub struct AccountDisplay {
     pub tooltip: String,
 }
 
+/// Rendering-layer sanitization for claim text: strip Unicode Cf format
+/// controls (bidi overrides/isolates, zero-width marks, BOM, ...) and then
+/// NFC-normalize, since removing a control between a base and a combining
+/// mark can leave a non-NFC sequence. Claims, stored state, and fingerprints
+/// keep the original bytes (#84).
+pub fn render_text(input: &str) -> String {
+    nfc(&strip_format_controls(input))
+}
+
+/// Render-layer display name: sanitized like [`render_text`], falling back to
+/// the placeholder name when nothing visible remains.
+pub fn render_display_name(input: &str) -> String {
+    let cleaned = render_text(input);
+    if cleaned.trim().is_empty() {
+        "EvoBuddy User".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Text the sidebar actually paints: first grapheme (Unicode uppercase) for
 /// the avatar, the display name or placeholder text for the label, and the
 /// source/conflict note for the tooltip.
@@ -356,7 +491,7 @@ pub fn account_display(view: &IdentityView) -> AccountDisplay {
             }
             AccountDisplay {
                 avatar: avatar_for(&claim.display_name),
-                display_name: nfc(&claim.display_name),
+                display_name: render_display_name(&claim.display_name),
                 tooltip,
             }
         }
@@ -367,7 +502,7 @@ pub fn account_display(view: &IdentityView) -> AccountDisplay {
                     format!(
                         "{}（{}）",
                         declarer.plugin_id,
-                        nfc(&declarer.claim.display_name)
+                        render_display_name(&declarer.claim.display_name)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -382,7 +517,7 @@ pub fn account_display(view: &IdentityView) -> AccountDisplay {
         // future V layer cannot accidentally reuse the U tooltip.
         IdentityState::Verified { display_name, .. } => AccountDisplay {
             avatar: avatar_for(display_name),
-            display_name: nfc(display_name),
+            display_name: render_display_name(display_name),
             tooltip: String::new(),
         },
     }
@@ -392,7 +527,13 @@ pub fn account_display(view: &IdentityView) -> AccountDisplay {
 pub fn conflict_banner(declarers: &[Declarer]) -> (String, String) {
     let names = declarers
         .iter()
-        .map(|d| format!("{}（{}）", d.plugin_id, d.claim.display_name))
+        .map(|d| {
+            format!(
+                "{}（{}）",
+                d.plugin_id,
+                render_display_name(&d.claim.display_name)
+            )
+        })
         .collect::<Vec<_>>()
         .join("、");
     (
@@ -402,7 +543,7 @@ pub fn conflict_banner(declarers: &[Declarer]) -> (String, String) {
 }
 
 pub fn avatar_for(display_name: &str) -> String {
-    let normalized = nfc(display_name);
+    let normalized = render_text(display_name);
     if normalized.chars().any(char::is_control) {
         return "E".to_string();
     }
@@ -2673,4 +2814,180 @@ mod tests {
         }
     }
 
+    #[test]
+    fn format_controls_are_stripped_at_render_time_only() {
+        assert_eq!(render_text("Evi\u{202E}l"), "Evil");
+        assert_eq!(render_text("a\u{200B}b\u{FEFF}c"), "abc");
+        assert_eq!(render_text("user\u{2066}@example.test"), "user@example.test");
+        assert_eq!(render_display_name("\u{202E}"), "EvoBuddy User");
+        assert_eq!(render_display_name("  "), "EvoBuddy User");
+        assert_eq!(avatar_for("\u{202E}Evil"), "E");
+        assert_eq!(avatar_for("a\u{202E}b"), "A");
+        assert_eq!(avatar_for("\u{202E}"), "E");
+
+        let raw_name = "Evi\u{202E}l";
+        let raw_login = "u\u{200B}ser";
+        let body = decl_json("acme", raw_name, raw_login);
+        let claim = parse_declaration(body.as_bytes()).expect("Cf accepted by declaration parser");
+        assert_eq!(claim.display_name, raw_name);
+        assert_eq!(claim.login, raw_login);
+        let raw_fp = fingerprint(&claim);
+        let stripped = Claim {
+            display_name: "Evil".to_string(),
+            login: "user".to_string(),
+            ..claim.clone()
+        };
+        assert_ne!(raw_fp, fingerprint(&stripped));
+
+        let dir = TestDir::new("cf-render");
+        let root = dir.root();
+        let res = resolver(&dir);
+        let s = snap(&["alpha"]);
+        write_decl(&root, "alpha", "acme", raw_name, raw_login);
+        let view = res.confirm_with(&s, "alpha").expect("confirm");
+        assert_eq!(
+            view.declarations
+                .iter()
+                .find(|declarer| declarer.plugin_id == "alpha")
+                .unwrap()
+                .fingerprint,
+            raw_fp
+        );
+        match &view.state {
+            IdentityState::Unverified { claim, .. } => {
+                assert_eq!(claim.display_name, raw_name);
+                assert_eq!(claim.login, raw_login);
+            }
+            other => panic!("expected unverified, got {other:?}"),
+        }
+        let display = account_display(&view);
+        assert_eq!(display.avatar, "E");
+        assert_eq!(display.display_name, "Evil");
+        assert!(!display.display_name.contains('\u{202E}'));
+        assert!(!display.tooltip.contains('\u{202E}'));
+        assert!(display.tooltip.contains("由插件 alpha 提供，未验证"));
+    }
+
+    #[test]
+    fn format_control_stripping_renormalizes_nfc_and_covers_cf_ranges() {
+        let raw = "e\u{202E}\u{0301}lan";
+        assert!(crate::identity_unicode::is_nfc(raw));
+        assert!(parse_declaration(decl_json("acme", raw, "l").as_bytes()).is_ok());
+        let rendered = render_text(raw);
+        assert_eq!(rendered, "élan");
+        assert!(crate::identity_unicode::is_nfc(&rendered));
+
+        for ch in [
+            '\u{00AD}', '\u{0600}', '\u{061C}', '\u{070F}', '\u{0890}', '\u{180E}',
+            '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}', '\u{FFF9}',
+            '\u{110BD}', '\u{13430}', '\u{1343F}', '\u{1BCA0}', '\u{1D173}',
+            '\u{E0001}', '\u{E0020}', '\u{E007F}',
+        ] {
+            assert_eq!(
+                render_text(&format!("a{ch}b")),
+                "ab",
+                "Cf U+{:04X} was not stripped",
+                ch as u32
+            );
+        }
+        assert_eq!(render_text("中文🔒"), "中文🔒");
+        assert_eq!(render_text("A\u{0301}"), "Á");
+        // Join controls stay so emoji sequences and script shaping render.
+        assert_eq!(render_text("👨\u{200D}👩 Family"), "👨\u{200D}👩 Family");
+        assert_eq!(render_text("a\u{200C}b"), "a\u{200C}b");
+    }
+
+    #[test]
+    fn conflict_rendering_strips_format_controls_in_banner_and_tooltip() {
+        let dir = TestDir::new("cf-conflict");
+        let res = resolver(&dir);
+        let root = dir.root();
+        write_decl(&root, "alpha", "acme", "A\u{202E}lpha", "a");
+        write_decl(&root, "beta", "other", "B\u{2066}eta", "b");
+        let both = snap(&["alpha", "beta"]);
+        let view = res.resolve_with(&both);
+        let (title, names) = conflict_banner(&view.declarations);
+        let display = account_display(&view);
+        for text in [&title, &names, &display.display_name, &display.tooltip] {
+            assert!(!text.contains('\u{202E}'), "{text:?}");
+            assert!(!text.contains('\u{2066}'), "{text:?}");
+        }
+        assert_eq!(display.display_name, "EvoBuddy User");
+        assert!(names.contains("Alpha") && names.contains("Beta"), "{names}");
+
+        let ui = include_str!("identity_ui.rs");
+        assert!(ui.contains("render_display_name(&declarer.claim.display_name)"));
+        assert!(ui.contains("render_text(&declarer.claim.login)"));
+    }
+
+    #[test]
+    fn declaration_json_errors_are_classified_structurally() {
+        let cases = [
+            (
+                r#"{"provider":"p","display_name":"n","login":"l","email":"x"}"#,
+                RejectReason::InvalidField("an unknown field"),
+            ),
+            (
+                r#"{"provider":"p","display_name":"n"}"#,
+                RejectReason::InvalidField("a missing required field"),
+            ),
+            (
+                r#"{"provider":"p","display_name":"n","login":"l","login":"m"}"#,
+                RejectReason::InvalidField("a duplicate field"),
+            ),
+            (
+                r#"{"provider":"p","display_name":"n","login":"l","avatar":1,"avatar":2}"#,
+                RejectReason::InvalidField("a duplicate field"),
+            ),
+            (
+                r#"{"provider":1,"display_name":"n","login":"l"}"#,
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                r#"{"provider":"p","display_name":false,"login":"l"}"#,
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                "[]",
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                "[1,2]",
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                "null",
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                "\"text\"",
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                "42",
+                RejectReason::InvalidField("a field with the wrong type"),
+            ),
+            (
+                r#"{"provider":"p","display_name":"n","login":"l"} trailing"#,
+                RejectReason::InvalidJson,
+            ),
+            (r#"{"provider":"p","#, RejectReason::InvalidJson),
+            ("{not json", RejectReason::InvalidJson),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(
+                parse_declaration(body.as_bytes()),
+                Err(expected),
+                "body: {body}"
+            );
+        }
+
+        let ok = parse_declaration(
+            br#"{"provider":"acme","display_name":"Elan","login":"elan","avatar":null,"avatar_url":[],"avatarUrl":{},"image":7}"#,
+        )
+        .expect("ignored avatar fields accept any value");
+        assert_eq!(ok.provider, "acme");
+        assert_eq!(ok.display_name, "Elan");
+        assert_eq!(ok.login, "elan");
+    }
 }

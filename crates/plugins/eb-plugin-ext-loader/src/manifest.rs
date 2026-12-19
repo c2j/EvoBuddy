@@ -3,6 +3,10 @@
 //! The manifest is the *only* contract an external plugin has with the host
 //! besides the stdio NDJSON protocol. Everything here is data; nothing links
 //! `eb-api` into the external binary.
+//!
+//! `engines.evobuddy` accepts a documented semver subset (syntax, comparison,
+//! pre-release handling, invalid-input tier-2 fallback): see
+//! `docs/design/contribution-registry-checklist.md` §3.1.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1605,6 +1609,177 @@ mod tests {
             ">=0.7.0 <",
         ] {
             assert!(Requirement::parse(bad).is_none(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn documented_semver_subset_matches_parser() {
+        // Version syntax documented in checklist §3.1.
+        for good in [
+            "1.2.3",
+            "v1.2.3",
+            "1.2.3-alpha",
+            "1.2.3-rc.1",
+            "1.2.3-01",
+            "1.2.3-a-b",
+            "1.2.3+build.5",
+            "1.2.3-rc.1+build",
+            "1.2.3+bad!",
+        ] {
+            assert_eq!(
+                parse_version(good).map(|v| (v.major, v.minor, v.patch)),
+                Some((1, 2, 3)),
+                "version {good}"
+            );
+        }
+        for bad in [
+            "vv1.2.3",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.x",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "1.2.3-a_b",
+            "1.2.3-α",
+            "1.2.18446744073709551616",
+            "+1.2.3",
+        ] {
+            assert!(parse_version(bad).is_none(), "accepted version {bad}");
+        }
+
+        // Pre-release and build metadata are ignored in ordering.
+        assert_eq!(parse_version("1.2.3-alpha"), parse_version("1.2.3"));
+        assert_eq!(parse_version("1.2.3+build"), parse_version("1.2.3"));
+        let host = Version::new(0, 7, 42);
+        assert!(Requirement::parse(">=0.7.42-beta").unwrap().matches(host));
+        assert!(Requirement::parse("<=0.7.42-alpha").unwrap().matches(host));
+        assert!(Requirement::parse("=0.7.42+meta").unwrap().matches(host));
+        assert!(Requirement::parse("=0.7.42-rc.1").unwrap().matches(host));
+        assert!(!Requirement::parse(">0.7.42-alpha").unwrap().matches(host));
+
+        // Operators and ranges documented in §3.1.
+        for good in [
+            ">=0.7.40",
+            ">= 0.7.40",
+            " <=0.7.42 ",
+            "=0.7.42",
+            "0.7.42",
+            "^0.7.40",
+            "~0.7.40",
+            "*",
+            ">=0.7.0 <0.8.0",
+            ">=0.7.0, <0.8.0",
+            ">=0.7.0,<0.8.0",
+            ">=0.8.0 || >=0.7.42",
+            ">=0.7.0,",
+        ] {
+            let requirement = Requirement::parse(good).unwrap_or_else(|| panic!("{good}"));
+            assert!(requirement.matches(host), "{good}");
+        }
+        for bad in [
+            "<0.7.42",
+            ">0.7.42",
+            "^0.8.0",
+            "~0.6.0",
+            ">=0.7.43",
+            ">=0.8.0 || <0.7.0",
+        ] {
+            let requirement = Requirement::parse(bad).unwrap_or_else(|| panic!("{bad}"));
+            assert!(!requirement.matches(host), "{bad}");
+        }
+
+        // Caret rules for major > 0, 0.minor > 0, and 0.0.patch.
+        assert!(Requirement::parse("^1.2.3").unwrap().matches(Version::new(1, 9, 0)));
+        assert!(!Requirement::parse("^1.2.3").unwrap().matches(Version::new(2, 0, 0)));
+        assert!(Requirement::parse("^0.7.40").unwrap().matches(Version::new(0, 7, 99)));
+        assert!(!Requirement::parse("^0.7.40").unwrap().matches(Version::new(0, 8, 0)));
+        assert!(Requirement::parse("^0.0.3").unwrap().matches(Version::new(0, 0, 3)));
+        assert!(!Requirement::parse("^0.0.3").unwrap().matches(Version::new(0, 0, 4)));
+        // Tilde locks major.minor.
+        assert!(Requirement::parse("~0.7.0").unwrap().matches(host));
+        assert!(!Requirement::parse("~0.7.42").unwrap().matches(Version::new(0, 8, 0)));
+        // Star covers every valid host including 0.0.0.
+        assert!(Requirement::parse("*").unwrap().matches(Version::new(0, 0, 0)));
+
+        for bad in [
+            "",
+            " ",
+            "not-a-range",
+            ">=0.7",
+            ">=01.2.3",
+            ">=0.7.0 ||",
+            "|| >=0.7.0",
+            "|",
+            ">=0.7.0 ||  ",
+            "^",
+            ">=0.7.0 <",
+            "> = 0.7.0",
+            "!=1.2.3",
+            "1.2.3 - 2.0.0",
+            "^1.2",
+            "~1",
+            "* >=1.0.0",
+            ">=1.0.0 *",
+            ",",
+            ", ,",
+        ] {
+            assert!(Requirement::parse(bad).is_none(), "accepted range {bad}");
+        }
+
+        // Lower bounds documented for the tier classifier.
+        assert_eq!(
+            Requirement::parse(">99.0.0").unwrap().lower_bound(),
+            Some(Version::new(99, 0, 1))
+        );
+        assert_eq!(
+            Requirement::parse(">=0.8.0 || <0.6.0")
+                .unwrap()
+                .lower_bound(),
+            Some(Version::new(0, 8, 0))
+        );
+        assert!(Requirement::parse("<=0.6.0")
+            .unwrap()
+            .lower_bound()
+            .is_none());
+        assert_eq!(
+            Requirement::parse("*").unwrap().lower_bound(),
+            Some(Version::new(0, 0, 0))
+        );
+
+        // Tier classification follows the documented lower-bound rule.
+        let range = Requirement::parse(">=0.7.40 <0.7.41").unwrap();
+        let tier = EngineTier::classify(&EnginesDecl::Valid {
+            raw: ">=0.7.40 <0.7.41".to_string(),
+            requirement: range,
+        });
+        assert!(matches!(tier, EngineTier::AlreadySatisfied { .. }));
+        assert!(matches!(
+            EngineTier::classify(&EnginesDecl::Invalid),
+            EngineTier::Pointer
+        ));
+
+        // `engines` is not an independent manifest acceptance gate.
+        let root = scratch_root("semver-doc-no-unknown");
+        let manifest = with_after_version(
+            VALID,
+            "\"engines\": {\"evobuddy\": \"not a range\"},",
+        );
+        assert!(parse(&root, &manifest).is_ok());
+
+        // The documented section exists in the checklist.
+        let doc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/design/contribution-registry-checklist.md");
+        let doc = std::fs::read_to_string(&doc_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", doc_path.display()));
+        assert!(
+            doc.contains("### 3.1 `engines.evobuddy` 支持的语法子集（#86）"),
+            "checklist section missing"
+        );
+        for needle in ["pre-release", "档 2", "`^V`", "`~V`", "`*`", "lower_bound"] {
+            assert!(doc.contains(needle), "checklist missing {needle}");
         }
     }
 }
