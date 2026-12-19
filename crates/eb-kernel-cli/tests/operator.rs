@@ -536,6 +536,214 @@ fn an_operator_invocation_cancels_nothing_it_does_not_own() {
     cleanup(&[&data]);
 }
 
+// ---------- cancel ----------
+
+fn pending_run(
+    kernel: &Kernel,
+    ctl: &SessionHandle,
+    data: &Path,
+    key: &str,
+) -> (RunId, TaskId) {
+    let run = kernel
+        .create_run(ctl, key, IdempotencyKey::new(format!("{key}-run")))
+        .unwrap();
+    let task = kernel
+        .add_task(
+            ctl,
+            &run,
+            TaskSpec {
+                prompt: "p".into(),
+                workdir: data.to_path_buf(),
+                agent_factory: "fake".into(),
+                read_only: true,
+                requires_approval: false,
+                legacy_grant: None,
+                meta: Value::Null,
+            },
+            IdempotencyKey::new(format!("{key}-task")),
+        )
+        .unwrap();
+    (run, task)
+}
+
+/// `cancel --run` stops exactly the named run, and `cancel --all` sweeps the
+/// remaining live runs without counting or failing on one already terminal.
+#[test]
+fn a_standalone_cancel_targets_one_run_or_every_live_run() {
+    let data = tmpdir("cancel-data");
+    let kernel = Kernel::open(&data, Vec::new(), KernelConfig::default()).unwrap();
+    let ctl = kernel.control_session();
+    let (named, _) = pending_run(&kernel, &ctl, &data, "named");
+    let (other, _) = pending_run(&kernel, &ctl, &data, "other");
+    std::mem::forget(ctl);
+    std::mem::forget(kernel);
+    std::fs::write(
+        data.join("owner.lock"),
+        serde_json::to_string(&OwnerInfo {
+            owner_id: "own_crashed".into(),
+            pid: 0x3fff_ffff,
+            started_at_ms: 1,
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (code, first) =
+        invoke_operator(&operator_args(&data, "cancel", &["--run", named.as_str()]));
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("\"command\":\"cancel\""), "{first}");
+    assert!(first.contains("\"kind\":\"run\""), "{first}");
+    assert!(first.contains("\"count\":1"), "{first}");
+
+    // Reopening proves only the named run was cancelled.
+    {
+        let kernel = Kernel::open(&data, Vec::new(), KernelConfig::default()).unwrap();
+        assert_eq!(kernel.run(&named).unwrap().status, RunStatus::Cancelled);
+        assert_eq!(kernel.run(&other).unwrap().status, RunStatus::Active);
+    }
+
+    // Now --all sweeps `other`; the terminal `named` run is skipped, not an error.
+    let (code, all) = invoke_operator(&operator_args(&data, "cancel", &["--all"]));
+    assert_eq!(code, 0, "{all}");
+    assert!(all.contains("\"kind\":\"all\""), "{all}");
+    assert!(all.contains("\"ok\":true"), "{all}");
+    assert!(all.contains("\"count\":1"), "{all}");
+    assert!(all.contains(other.as_str()), "{all}");
+    assert!(!all.contains(named.as_str()), "a terminal run must be skipped: {all}");
+
+    let kernel = Kernel::open(&data, Vec::new(), KernelConfig::default()).unwrap();
+    assert_eq!(kernel.run(&named).unwrap().status, RunStatus::Cancelled);
+    assert_eq!(kernel.run(&other).unwrap().status, RunStatus::Cancelled);
+    let cancelled_runs: Vec<String> = kernel
+        .events_since(EventCursor(0))
+        .into_iter()
+        .filter_map(|persisted| match persisted.event {
+            KernelEvent::EntryAudited { op, target, kind, allowed, .. }
+                if op == "cancel_run" && kind == "observer" && allowed =>
+            {
+                Some(target)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(cancelled_runs.contains(&named.to_string()), "{cancelled_runs:?}");
+    assert!(cancelled_runs.contains(&other.to_string()), "{cancelled_runs:?}");
+    drop(kernel);
+
+    cleanup(&[&data]);
+}
+
+/// `cancel --dispatch` maps onto the kernel's single-dispatch cancel, leaving
+/// the observer session and kernel audit rules intact.
+#[test]
+fn a_cancel_dispatch_command_targets_only_the_named_dispatch() {
+    let data = tmpdir("cancel-dispatch-data");
+    let factory = Arc::new(FakeFactory::new(caps()));
+    factory.push_script(vec![FakeStep::WaitThen {
+        ms: 10_000,
+        on_done: vec![WorkerEvent::Exited { code: Some(0) }],
+    }]);
+    let kernel = Kernel::open(&data, vec![factory], KernelConfig::default()).unwrap();
+    let ctl = kernel.control_session();
+    let (run, task) = pending_run(&kernel, &ctl, &data, "dispatch");
+    let dispatch = kernel
+        .dispatch(&ctl, &task, IdempotencyKey::new("cancel-dispatch"))
+        .unwrap();
+
+    let observer = kernel.observer_session();
+    let request = eb_kernel_cli::operator::Request {
+        command: eb_kernel_cli::operator::Command::Cancel,
+        dispatch: Some(dispatch.clone()),
+        ..Default::default()
+    };
+    // Cancellation is recorded synchronously as CancelRequested, but the
+    // worker exit that settles it arrives asynchronously on the driver thread.
+    // Subscribe before issuing it and wait for the durable transition event
+    // instead of reading the status at an arbitrary instant.
+    let reader = kernel.subscribe();
+    let cursor_before = kernel.latest_cursor().0;
+    let mut out: Vec<u8> = Vec::new();
+    let code = eb_kernel_cli::operator::execute(&kernel, &observer, &request, &mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"kind\":\"dispatch\""), "{text}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let settled = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for dispatch {dispatch} to converge to Cancelled; events: {:?}",
+            kernel
+                .events_since(EventCursor(cursor_before))
+                .into_iter()
+                .map(|persisted| persisted.event)
+                .collect::<Vec<_>>()
+        );
+        match reader.recv_timeout(remaining) {
+            Ok(LiveItem::Event(persisted)) => {
+                if let KernelEvent::DispatchTransition {
+                    dispatch: settled_dispatch,
+                    to: DispatchStatus::Cancelled,
+                    ..
+                } = &persisted.event
+                {
+                    if settled_dispatch == &dispatch {
+                        break persisted;
+                    }
+                }
+            }
+            Ok(LiveItem::Gap { dropped }) => {
+                // A lagging subscriber skips nothing durable: check the log
+                // from the cursor and keep waiting for the live event if the
+                // transition has not landed yet.
+                if let Some(settled) = kernel
+                    .events_since(EventCursor(cursor_before))
+                    .into_iter()
+                    .find(|persisted| {
+                        matches!(
+                            &persisted.event,
+                            KernelEvent::DispatchTransition {
+                                dispatch: settled_dispatch,
+                                to: DispatchStatus::Cancelled,
+                                ..
+                            } if settled_dispatch == &dispatch
+                        )
+                    })
+                {
+                    break settled;
+                }
+                let _ = dropped;
+            }
+            Err(err) => panic!(
+                "waiting for dispatch {dispatch} Cancelled failed: {err}; output: {text}"
+            ),
+        }
+    };
+    assert!(settled.next_cursor().0 > cursor_before);
+    assert_eq!(
+        kernel.get_dispatch(&dispatch).unwrap().status,
+        DispatchStatus::Cancelled,
+        "{text}"
+    );
+    assert!(
+        kernel.events_since(EventCursor(0)).into_iter().any(|persisted| matches!(
+            persisted.event,
+            KernelEvent::EntryAudited { ref op, ref target, ref kind, allowed: true, .. }
+                if op == "cancel_dispatch" && kind == "observer" && target == dispatch.as_str()
+        )),
+        "the kernel must audit the observer's dispatch cancel"
+    );
+    // The run itself is untouched: only the named dispatch was cancelled.
+    assert_ne!(kernel.run(&run).unwrap().status, RunStatus::Cancelled);
+
+    observer.close();
+    ctl.close();
+    drop(kernel);
+    cleanup(&[&data]);
+}
+
 // ---------- usage ----------
 
 #[test]
@@ -544,6 +752,9 @@ fn operator_usage_errors_are_reported_before_anything_is_opened() {
         (vec!["approve"], "approve needs --approval"),
         (vec!["approve", "--approval", "appr_1"], "approve needs --verdict"),
         (vec!["wake"], "wake needs --run"),
+        (vec!["cancel"], "cancel needs --run, --dispatch, or --all"),
+        (vec!["cancel", "--all", "--run", "run_1"], "cancel takes exactly one"),
+        (vec!["cancel", "--all=yes"], "--all takes no value"),
         (vec!["mailbox", "--state", "soon"], "--state must be"),
         (vec!["mailbox", "--run", "task_1"], "--run needs an id"),
         (vec!["mailbox", "--nope"], "unknown operator flag"),

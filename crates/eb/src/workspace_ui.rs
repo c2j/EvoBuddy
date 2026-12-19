@@ -318,6 +318,7 @@ pub fn run_task(
     window: &gtk::ApplicationWindow,
     store: &Store,
     refresher: &Refresher,
+    agent: &std::rc::Rc<crate::agent::Runner>,
     action: crate::sidebar::TaskAction,
     index: usize,
 ) {
@@ -352,6 +353,8 @@ pub fn run_task(
             refresher.request();
         }
         crate::sidebar::TaskAction::OpenFolder => open_task_folder(store, index),
+        crate::sidebar::TaskAction::Cancel => agent.cancel_task(index),
+        crate::sidebar::TaskAction::CancelAll => agent.cancel_all(),
         crate::sidebar::TaskAction::Delete => delete_task(window, store, refresher, index),
     }
 }

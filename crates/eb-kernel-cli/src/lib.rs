@@ -7,9 +7,11 @@
 //! `eb-kernel` — this crate only sequences the calls.
 //!
 //! An invocation whose first argument names an operator command (`mailbox`,
-//! `approve`, `wake`, `audit`) is the other kind of client: an **observer**
-//! that addresses an existing run, owns nothing and cancels nothing
-//! ([`operator`]). The same commands are available on stdin while a run is in
+//! `approve`, `wake`, `audit`, `cancel`) is the other kind of client: an
+//! **observer** that addresses an existing run, owns nothing and cancels
+//! nothing on exit; an explicit `cancel` command delegates a cancel target to
+//! the kernel's own rules and audit ([`operator`]). The same commands are
+//! available on stdin while a run is in
 //! flight (`--operator-stdin`), which is the only way to answer an approval
 //! from a separate entry: a pending approval does not survive an owner
 //! restart, and one data directory has one owner.
@@ -43,7 +45,7 @@ eb-kernel-cli — headless entry to the EvoBuddy kernel (FEAT#55 phase 1)
 
 USAGE:
   eb-kernel-cli --data-dir DIR --workdir DIR --prompt TEXT [OPTIONS]
-  eb-kernel-cli <mailbox|approve|wake|audit> --data-dir DIR [OPTIONS]
+  eb-kernel-cli <mailbox|approve|wake|audit|cancel> --data-dir DIR [OPTIONS]
 
 REQUIRED (run):
   --data-dir DIR        kernel state directory (owner.lock, state.json, events.jsonl)

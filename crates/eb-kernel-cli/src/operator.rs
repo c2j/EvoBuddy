@@ -4,9 +4,11 @@
 //! Every command here runs on an **observer** session. An observer addresses
 //! an existing run explicitly, owns nothing, and its exit cancels nothing —
 //! the P0.1 contract that keeps a one-shot command from cancelling a live run
-//! by adopting it. For the same reason an operator invocation never calls
-//! [`Kernel::shutdown`]: that cancels every non-terminal run in the directory,
-//! which is not an observer's right.
+//! by adopting it. Cancellation happens only through an explicit `cancel`
+//! command, which delegates to the kernel's own `cancel_run` / `cancel_dispatch`
+//! ownership and audit rules. For the same reason an operator invocation never
+//! calls [`Kernel::shutdown`]: that cancels every non-terminal run in the
+//! directory without an explicit target.
 //!
 //! The kernel owns every rule (identity binding, idempotency, refusal codes);
 //! this module only sequences calls and prints what they returned.
@@ -29,6 +31,7 @@ pub enum Command {
     Approve,
     Wake,
     Audit,
+    Cancel,
 }
 
 impl Command {
@@ -38,6 +41,7 @@ impl Command {
             Command::Approve => "approve",
             Command::Wake => "wake",
             Command::Audit => "audit",
+            Command::Cancel => "cancel",
         }
     }
 }
@@ -72,6 +76,7 @@ pub struct Request {
     pub allowed: Option<bool>,
     pub target: Option<String>,
     pub since: u64,
+    pub all: bool,
 }
 
 impl Default for Request {
@@ -94,6 +99,7 @@ impl Default for Request {
             allowed: None,
             target: None,
             since: 0,
+            all: false,
         }
     }
 }
@@ -108,6 +114,9 @@ OPERATOR COMMANDS (observer session: owns nothing, exit cancels nothing)
   eb-kernel-cli --data-dir DIR wake --run RUN [--reason TEXT] [--limit N] [--key KEY]
   eb-kernel-cli --data-dir DIR audit [--op OP] [--session-kind control|observer]
                                      [--allowed true|false] [--target TEXT] [--since SEQ]
+  eb-kernel-cli --data-dir DIR cancel --run RUN
+  eb-kernel-cli --data-dir DIR cancel --dispatch DISPATCH
+  eb-kernel-cli --data-dir DIR cancel --all
 
   --state  queued|delivered|read|handled|settled|dropped|open|all (default: all)
   --kind   instruction|question|answer|result|status|wake
@@ -116,6 +125,11 @@ OPERATOR COMMANDS (observer session: owns nothing, exit cancels nothing)
 
 A wake redelivers unprocessed coordinator mail and writes one wake marker; it
 never dispatches. Repeating it with the same key replays the same marker.
+
+A cancel names exactly one target: --run cancels a whole run, --dispatch cancels
+one dispatch, and --all cancels every non-terminal run in the directory. It maps
+onto the kernel cancel_run / cancel_dispatch rules and audit entries; an operator
+session still never cancels anything on exit.
 
 The data directory must have no live owner: an operator invocation is a client
 of the one state owner, never a second dispatcher. A live owner is reported as
@@ -175,6 +189,7 @@ fn command_of(word: &str) -> Option<Command> {
         "approve" => Some(Command::Approve),
         "wake" => Some(Command::Wake),
         "audit" => Some(Command::Audit),
+        "cancel" => Some(Command::Cancel),
         _ => None,
     }
 }
@@ -248,6 +263,12 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
                 request.allowed = Some(parse_bool(&flag, &raw)?);
             }
             "--target" => request.target = Some(take(&flag)?),
+            "--all" => {
+                if inline.is_some() {
+                    return Err("--all takes no value".into());
+                }
+                request.all = true;
+            }
             "--since" => {
                 let raw = take(&flag)?;
                 request.since = raw
@@ -282,6 +303,19 @@ pub fn parse(args: &[String]) -> Result<Request, String> {
         Command::Wake => {
             if request.run.is_none() {
                 return Err(format!("wake needs --run\n\n{USAGE}"));
+            }
+        }
+        Command::Cancel => {
+            let targets = request.run.is_some() as u8
+                + request.dispatch.is_some() as u8
+                + request.all as u8;
+            if targets == 0 {
+                return Err(format!("cancel needs --run, --dispatch, or --all\n\n{USAGE}"));
+            }
+            if targets > 1 {
+                return Err(format!(
+                    "cancel takes exactly one of --run, --dispatch, --all\n\n{USAGE}"
+                ));
             }
         }
         Command::Mailbox | Command::Audit => {}
@@ -453,6 +487,94 @@ fn wake(kernel: &Kernel, session: &SessionHandle, request: &Request, out: &mut d
     if ok { 0 } else { 1 }
 }
 
+fn cancel(
+    kernel: &Kernel,
+    session: &SessionHandle,
+    request: &Request,
+    out: &mut dyn Write,
+) -> i32 {
+    if let Some(dispatch) = &request.dispatch {
+        let result = kernel.cancel_dispatch(session, dispatch);
+        let ok = result.is_ok();
+        match &result {
+            Ok(()) => note(out, format!("cancel requested for dispatch {dispatch}")),
+            Err(error) => note(out, format!("could not cancel dispatch {dispatch}: {error}")),
+        }
+        write_line(
+            out,
+            &json!({
+                "cli": "summary",
+                "command": "cancel",
+                "ok": ok,
+                "kind": "dispatch",
+                "count": usize::from(ok),
+                "dispatch": dispatch,
+            }),
+        );
+        return if ok { 0 } else { 1 };
+    }
+    if let Some(run) = &request.run {
+        let result = kernel.cancel_run(session, run);
+        let ok = result.is_ok();
+        match &result {
+            Ok(()) => note(out, format!("cancel requested for run {run}")),
+            Err(error) => note(out, format!("could not cancel run {run}: {error}")),
+        }
+        write_line(
+            out,
+            &json!({
+                "cli": "summary",
+                "command": "cancel",
+                "ok": ok,
+                "kind": "run",
+                "count": usize::from(ok),
+                "run": run,
+            }),
+        );
+        return if ok { 0 } else { 1 };
+    }
+
+    // --all: every run ever created is in the durable log; only live ones are
+    // targeted, so a terminal run is skipped instead of refusing the sweep.
+    let mut runs = Vec::new();
+    for persisted in kernel.events_since(EventCursor(0)) {
+        if let KernelEvent::RunCreated { run } = persisted.event {
+            if !runs.contains(&run) {
+                runs.push(run);
+            }
+        }
+    }
+    let mut ok = true;
+    let mut cancelled = Vec::new();
+    for run in runs {
+        let live = kernel.run(&run).is_some_and(|record| !record.status.is_terminal());
+        if !live {
+            continue;
+        }
+        match kernel.cancel_run(session, &run) {
+            Ok(()) => cancelled.push(json!(run)),
+            Err(error) => {
+                ok = false;
+                note(out, format!("could not cancel run {run}: {error}"));
+            }
+        }
+    }
+    let count = cancelled.len();
+    note(out, format!("cancelled {count} live run(s)"));
+    write_line(
+        out,
+        &json!({
+            "cli": "summary",
+            "command": "cancel",
+            "ok": ok,
+            "kind": "all",
+            "count": count,
+            "cancelled": cancelled,
+        }),
+    );
+    if ok { 0 } else { 1 }
+}
+
 fn audit(kernel: &Kernel, request: &Request, out: &mut dyn Write) -> i32 {
     let mut count = 0usize;
     for persisted in kernel.events_since(EventCursor(request.since)) {
@@ -523,6 +645,7 @@ pub fn execute(
         Command::Approve => approve(kernel, session, request, out),
         Command::Wake => wake(kernel, session, request, out),
         Command::Audit => audit(kernel, request, out),
+        Command::Cancel => cancel(kernel, session, request, out),
     }
 }
 

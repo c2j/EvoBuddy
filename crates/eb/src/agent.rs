@@ -27,10 +27,96 @@ use crate::kernel_bridge::{HostRequest, KernelBridge, LegacyPlanRef, ReviewChoic
 use crate::model::{Artifact, Store};
 use crate::shell::Refresher;
 
+/// The queued dispatched task that should run next.
+struct DispatchCandidate {
+    index: usize,
+    route: Option<String>,
+    prompt: String,
+}
+
+/// Pick the oldest queued dispatch rather than trusting the tasks array order.
+///
+/// The kernel orders its own schedule queue with `queue::order_candidates`:
+/// fairness_window → class → priority → enqueue_seq. Host turns all submit
+/// through one `dispatch_batch` lane instead of `schedule_run`, so class,
+/// priority and the fairness window are uniform here and the rule collapses to
+/// the oldest enqueue key first. For approved plan items that key is the
+/// approval timestamp (`schedule::item_approved_at`); scheduled prompt jobs
+/// without a plan link fall back to the task's `updated_at`. Equal keys stay
+/// FIFO by task index, which is the host's enqueue order.
+fn next_dispatch_candidate(
+    tasks: &[crate::model::Task],
+    approved_at: impl Fn(&str) -> Option<u64>,
+) -> Option<DispatchCandidate> {
+    tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, task)| {
+            if !(task.dispatch_queued && task.origin.as_deref() == Some("dispatched")) {
+                return None;
+            }
+            let prompt = task.turns.iter().rev().find_map(|turn| match turn {
+                crate::model::Turn::User { text, .. } => Some(text.clone()),
+                crate::model::Turn::Agent { .. } => None,
+            })?;
+            let approved = task
+                .plan_item_id
+                .as_deref()
+                .and_then(&approved_at)
+                .or(task.updated_at)
+                .unwrap_or(0);
+            Some((
+                approved,
+                index,
+                DispatchCandidate {
+                    index,
+                    route: task.agent_route.clone(),
+                    prompt,
+                },
+            ))
+        })
+        .min_by_key(|(approved, index, _)| (*approved, *index))
+        .map(|(_, _, candidate)| candidate)
+}
+
 /// One in-flight turn, identified by the token the kernel bridge handed out.
 struct Active {
     task: usize,
     token: u64,
+}
+
+/// How much of the active-turn set a cancel entry targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelTarget {
+    Current,
+    Task(usize),
+    All,
+}
+
+/// The tokens a cancel entry asks the kernel bridge to stop. The bridge maps
+/// each token to `cancel_dispatch` once the turn has a dispatch, or
+/// `cancel_run` while its run exists without a dispatch yet.
+fn cancel_tokens(
+    active: &[Active],
+    route: &crate::model::Route,
+    target: CancelTarget,
+) -> Vec<u64> {
+    match target {
+        CancelTarget::Current => match *route {
+            crate::model::Route::Task(task) => active
+                .iter()
+                .filter(|slot| slot.task == task)
+                .map(|slot| slot.token)
+                .collect(),
+            _ => Vec::new(),
+        },
+        CancelTarget::Task(task) => active
+            .iter()
+            .filter(|slot| slot.task == task)
+            .map(|slot| slot.token)
+            .collect(),
+        CancelTarget::All => active.iter().map(|slot| slot.token).collect(),
+    }
 }
 
 /// How long the main thread waits for `AnswerSource::start` to hand back a
@@ -1110,19 +1196,16 @@ impl Runner {
         }
         let candidate = {
             let app = self.store.borrow();
-            app.tasks.iter().enumerate().find_map(|(index, task)| {
-                if task.dispatch_queued && task.origin.as_deref() == Some("dispatched") {
-                    let prompt = task.turns.iter().rev().find_map(|turn| match turn {
-                        crate::model::Turn::User { text, .. } => Some(text.clone()),
-                        crate::model::Turn::Agent { .. } => None,
-                    })?;
-                    Some((index, task.agent_route.clone(), prompt))
-                } else {
-                    None
-                }
+            next_dispatch_candidate(&app.tasks, |item_id| {
+                crate::schedule::item_approved_at(item_id).map(|(at, _)| at)
             })
         };
-        let Some((index, route, prompt)) = candidate else {
+        let Some(DispatchCandidate {
+            index,
+            route,
+            prompt,
+        }) = candidate
+        else {
             return;
         };
         if self.dispatch_blocked(index, route.as_deref()) {
@@ -1150,20 +1233,34 @@ impl Runner {
         })
     }
 
-    /// Cancel the turn streaming in the task the user is looking at; the
+    /// Cancel the turns streaming in the task the user is looking at; the
     /// producer reports the terminal event and the normal drain path marks the
     /// turn finished. Background turns in other tasks are untouched.
     pub fn cancel(&self) {
         if std::env::var_os("EB_DEBUG").is_some() {
             eprintln!("agent: cancel requested");
         }
-        let task = match self.store.borrow().route {
-            crate::model::Route::Task(index) => index,
-            _ => return,
+        self.cancel_target(CancelTarget::Current);
+    }
+
+    /// Cancel every active turn belonging to `task` (specified-task entry).
+    pub fn cancel_task(&self, task: usize) {
+        self.cancel_target(CancelTarget::Task(task));
+    }
+
+    /// Cancel every active turn in every task (cancel-all entry).
+    pub fn cancel_all(&self) {
+        self.cancel_target(CancelTarget::All);
+    }
+
+    fn cancel_target(&self, target: CancelTarget) {
+        let tokens = {
+            let app = self.store.borrow();
+            let active = self.active.borrow();
+            cancel_tokens(&active, &app.route, target)
         };
-        let slot = self.active.borrow();
-        if let Some(active) = slot.iter().rev().find(|active| active.task == task) {
-            self.bridge.cancel(active.token);
+        for token in tokens {
+            self.bridge.cancel(token);
         }
     }
 
@@ -2395,6 +2492,101 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("dropped the start request"), "{error}");
+    }
+
+    #[test]
+    fn cancel_entries_cover_current_specified_and_all_tasks() {
+        let active = vec![
+            Active { task: 0, token: 10 },
+            Active { task: 1, token: 11 },
+            Active { task: 2, token: 12 },
+        ];
+        let route = crate::model::Route::Task(0);
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::Current),
+            vec![10]
+        );
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::Task(2)),
+            vec![12]
+        );
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::All),
+            vec![10, 11, 12]
+        );
+        assert!(
+            cancel_tokens(&active, &crate::model::Route::Welcome, CancelTarget::Current).is_empty(),
+            "a non-task route has no current turn to cancel"
+        );
+
+        // Every active slot of one task is stopped, not only the newest one.
+        let repeated = vec![
+            Active { task: 0, token: 1 },
+            Active { task: 1, token: 2 },
+            Active { task: 1, token: 3 },
+        ];
+        let route = crate::model::Route::Task(1);
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::Current),
+            vec![2, 3]
+        );
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::Task(1)),
+            vec![2, 3]
+        );
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::All),
+            vec![1, 2, 3]
+        );
+    }
+
+    fn queued_dispatched_task(app: &mut crate::model::App, title: &str, prompt: &str) -> usize {
+        app.begin_background_task(title, prompt).unwrap()
+    }
+
+    #[test]
+    fn dispatch_selects_oldest_approved_item_even_when_it_is_later_in_tasks_array() {
+        let mut app = crate::model::App::new();
+        // Array order is newer-first: the older approval lives at index 1.
+        let newer = queued_dispatched_task(&mut app, "Newer", "newer prompt");
+        app.tasks[newer].plan_item_id = Some("item-new".into());
+        app.tasks[newer].updated_at = Some(200);
+        app.tasks[newer].agent_route = Some("custom".into());
+        let older = queued_dispatched_task(&mut app, "Older", "older prompt");
+        app.tasks[older].plan_item_id = Some("item-old".into());
+        app.tasks[older].updated_at = Some(100);
+        app.tasks[older].agent_route = Some("acp:grok".into());
+
+        let approved = |id: &str| match id {
+            "item-new" => Some(200),
+            "item-old" => Some(100),
+            _ => None,
+        };
+        let picked = next_dispatch_candidate(&app.tasks, approved).expect("a queued candidate");
+        assert_eq!(picked.index, older, "approval time must beat tasks array order");
+        assert_eq!(picked.prompt, "older prompt");
+        assert_eq!(picked.route.as_deref(), Some("acp:grok"));
+    }
+
+    #[test]
+    fn dispatch_ties_break_fifo_and_fallback_to_task_timestamp() {
+        let mut app = crate::model::App::new();
+        let first = queued_dispatched_task(&mut app, "First", "first prompt");
+        app.tasks[first].plan_item_id = Some("item-first".into());
+        let second = queued_dispatched_task(&mut app, "Second", "second prompt");
+        app.tasks[second].plan_item_id = Some("item-second".into());
+        // Same-second approvals keep FIFO enqueue order.
+        let same = next_dispatch_candidate(&app.tasks, |_| Some(500)).unwrap();
+        assert_eq!(same.index, first);
+
+        // Scheduled prompt tasks without plan items use updated_at as their
+        // enqueue key, still by timestamp even when later in the array.
+        app.tasks[first].plan_item_id = None;
+        app.tasks[first].updated_at = Some(900);
+        app.tasks[second].plan_item_id = None;
+        app.tasks[second].updated_at = Some(400);
+        let fallback = next_dispatch_candidate(&app.tasks, |_| Some(1)).unwrap();
+        assert_eq!(fallback.index, second);
     }
 
     /// Artifact resolution reads on the main thread, so a huge or binary file
