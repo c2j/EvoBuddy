@@ -1475,6 +1475,82 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// Wraps a backend and holds the turn whose prompt is `prompt` after
+    /// forwarding its first streamed chunk until the turn is cancelled. The
+    /// cancel then lands mid-stream by construction, instead of racing a
+    /// machine slow enough to deliver the whole stream to the test at once.
+    struct HoldFirstChunk {
+        inner: Arc<dyn AnswerSource>,
+        prompt: &'static str,
+    }
+
+    struct HoldHandle {
+        inner: Box<dyn AnswerHandle>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl AnswerHandle for HoldHandle {
+        fn cancel(&self) {
+            self.release.store(true, Ordering::SeqCst);
+            self.inner.cancel();
+        }
+    }
+
+    impl AnswerSource for HoldFirstChunk {
+        fn start(&self, prompt: &str, sink: AgentSink) -> Box<dyn AnswerHandle> {
+            self.inner.start(prompt, sink)
+        }
+
+        fn start_in_context(
+            &self,
+            prompt: &str,
+            sink: AgentSink,
+            permissions: Arc<dyn PermissionPrompter>,
+            workspace: Option<PathBuf>,
+            route: Option<&str>,
+            context: TurnContext,
+        ) -> Box<dyn AnswerHandle> {
+            if prompt != self.prompt {
+                return self.inner.start_in_context(
+                    prompt, sink, permissions, workspace, route, context,
+                );
+            }
+            let (inner_sink, inner_stream) = AgentSink::channel();
+            let inner = self.inner.start_in_context(
+                prompt,
+                inner_sink,
+                permissions,
+                workspace,
+                route,
+                context,
+            );
+            let release = Arc::new(AtomicBool::new(false));
+            let gate = release.clone();
+            std::thread::spawn(move || {
+                let mut held = false;
+                loop {
+                    match inner_stream.recv_timeout(Duration::from_millis(10)) {
+                        Ok(event) => {
+                            let chunk = matches!(event, AgentEvent::Delta { .. });
+                            if sink.send(event).is_err() {
+                                break;
+                            }
+                            if chunk && !held {
+                                held = true;
+                                while !gate.load(Ordering::SeqCst) {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                        }
+                        Err(AgentStreamError::Timeout | AgentStreamError::Empty) => continue,
+                        Err(AgentStreamError::Closed) => break,
+                    }
+                }
+            });
+            Box::new(HoldHandle { inner, release })
+        }
+    }
+
     /// A source that plays a scripted turn against whatever prompter the
     /// bridge handed it — the same path a real backend takes.
     struct Scripted {
@@ -1563,24 +1639,48 @@ mod tests {
         }
     }
 
-    fn wait_for(bridge: &KernelBridge, token: u64, what: &str) -> Vec<AgentEvent> {
+    /// Move this turn's events into `seen`, leaving every other turn's events
+    /// in the bridge's queue: waiting for one turn must never swallow another
+    /// turn's terminal event, or the later wait sees an empty transcript.
+    fn drain_for(bridge: &KernelBridge, token: u64, seen: &mut Vec<AgentEvent>) {
+        let mut others = Vec::new();
+        for item in bridge.drain_events() {
+            if item.token == token {
+                seen.push(item.event);
+            } else {
+                others.push(item);
+            }
+        }
+        if !others.is_empty() {
+            let mut events = bridge.shared.events.lock().unwrap();
+            others.append(&mut events);
+            *events = others;
+        }
+    }
+
+    fn wait_for_until(
+        bridge: &KernelBridge,
+        token: u64,
+        what: &str,
+        done: impl Fn(&[AgentEvent]) -> bool,
+    ) -> Vec<AgentEvent> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut seen = Vec::new();
         loop {
-            for item in bridge.drain_events() {
-                if item.token == token {
-                    seen.push(item.event);
-                }
-            }
-            if seen
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. }))
-            {
+            drain_for(bridge, token, &mut seen);
+            if done(&seen) {
                 return seen;
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}: {seen:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait_for(bridge: &KernelBridge, token: u64, what: &str) -> Vec<AgentEvent> {
+        wait_for_until(bridge, token, what, |seen| {
+            seen.iter()
+                .any(|event| matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. }))
+        })
     }
 
     fn request(prompt: &str, workspace: &Path) -> TurnRequest {
@@ -1591,6 +1691,33 @@ mod tests {
             context: TurnContext::default(),
             legacy_plan: None,
         }
+    }
+
+    /// The CI flake reported `timed out waiting for the second turn: []`:
+    /// waiting for one turn drained the queue and swallowed another turn's
+    /// terminal event. Waiting for one turn must leave the others intact.
+    #[test]
+    fn waiting_for_one_turn_keeps_another_turns_events() {
+        let dir = temp_dir("drain-preserve");
+        let bridge = bridge(
+            &dir.join("kernel"),
+            Scripted::new(|sink, _| {
+                let _ = sink.send(AgentEvent::Finished);
+            }),
+        );
+        bridge.shared.push_event(2, AgentEvent::Finished);
+        let shared = bridge.shared.clone();
+        let produce = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            shared.push_event(1, AgentEvent::Finished);
+        });
+        let first = wait_for(&bridge, 1, "the first turn");
+        produce.join().unwrap();
+        assert!(matches!(first.last(), Some(AgentEvent::Finished)), "{first:?}");
+        let second = wait_for(&bridge, 2, "the second turn");
+        assert!(matches!(second.last(), Some(AgentEvent::Finished)), "{second:?}");
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1661,7 +1788,14 @@ mod tests {
         });
         let bridge = bridge(&dir.join("kernel"), source);
         let token = bridge.submit(request("hi", &workdir));
-        std::thread::sleep(Duration::from_millis(200));
+        // Cancel only once the turn is actually streaming: a fixed sleep can
+        // expire before the submit thread has dispatched under load, and the
+        // cancel would then hit the run before the dispatch exists.
+        wait_for_until(&bridge, token, "the turn to start streaming", |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Delta { text } if text == "streaming"))
+        });
         bridge.cancel(token);
         let events = wait_for(&bridge, token, "the cancel to converge");
         assert!(
@@ -1691,28 +1825,42 @@ mod tests {
         });
         let bridge = bridge(&dir.join("kernel"), source);
         let first = bridge.submit(request("one", &workdir));
-        std::thread::sleep(Duration::from_millis(300));
+        // Wait until the first turn actually holds the directory (its worker
+        // has started and streamed): a fixed sleep can expire before the
+        // submit thread dispatched under load, letting the second turn win the
+        // directory and putting the wait notice on the wrong turn.
+        wait_for_until(&bridge, first, "the first turn to hold the directory", |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Delta { text } if text == "first"))
+        });
         let second = bridge.submit(request("two", &workdir));
         // The second turn must not have started while the first holds the
         // directory, and the wait must be visible.
-        let mut notices = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && notices.is_empty() {
-            for item in bridge.drain_events() {
-                if item.token == second {
-                    if let AgentEvent::Status { text } = &item.event {
-                        notices.push(text.clone());
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let notices = wait_for_until(&bridge, second, "the second turn's wait notice", |events| {
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    AgentEvent::Status { text } if text.contains("in use by another turn")
+                )
+            })
+        });
         assert!(
-            notices.iter().any(|text| text.contains("in use by another turn")),
+            notices.iter().any(|event| matches!(
+                event,
+                AgentEvent::Status { text } if text.contains("in use by another turn")
+            )),
             "{notices:?}"
         );
+        assert!(
+            !notices
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Finished | AgentEvent::Failed { .. })),
+            "the second turn must not settle while the directory is held: {notices:?}"
+        );
         release.store(true, Ordering::SeqCst);
-        let _ = wait_for(&bridge, first, "the first turn");
+        let first_events = wait_for(&bridge, first, "the first turn");
+        assert!(matches!(first_events.last(), Some(AgentEvent::Finished)), "{first_events:?}");
         let events = wait_for(&bridge, second, "the second turn");
         assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
         bridge.shutdown();
@@ -2130,33 +2278,47 @@ mod tests {
         std::fs::create_dir_all(&first_dir).unwrap();
         std::fs::create_dir_all(&second_dir).unwrap();
 
-        let source: Arc<dyn AnswerSource> = Arc::new(
-            eb_plugin_demo_agent::FakeAgent::writing_workspace(Duration::from_millis(40), 8),
-        );
+        let source: Arc<dyn AnswerSource> = Arc::new(HoldFirstChunk {
+            inner: Arc::new(
+                eb_plugin_demo_agent::FakeAgent::writing_workspace(Duration::from_millis(40), 8),
+            ),
+            prompt: "first",
+        });
         let bridge = bridge(&kernel_dir, source);
         let first = bridge.submit(request("first", &first_dir));
         let second = bridge.submit(request("second", &second_dir));
 
         // Cancel one attempt mid-stream; the other must run to its own end.
-        // Mid-stream means after the worker has started, so wait for the note
-        // it writes before it streams instead of sleeping a fixed 120ms: on a
-        // loaded machine that sleep can land before the worker thread has run
-        // at all, and the result-isolation assertions below would then fail on
-        // an empty directory rather than on anything about isolation.
-        let started_by = Instant::now() + Duration::from_secs(20);
-        while !first_dir.join("agent-note.txt").exists() {
+        // Mid-stream means after the bridge has delivered a streamed chunk:
+        // waiting only for the note file (written before the first chunk) can
+        // still miss the stream entirely on a machine slow enough to starve
+        // this thread past the whole turn.
+        let mut seen_first = Vec::new();
+        let mut seen_second = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for item in bridge.drain_events() {
+                if item.token == first {
+                    seen_first.push(item.event);
+                } else if item.token == second {
+                    seen_second.push(item.event);
+                }
+            }
+            if seen_first
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Delta { text } if text.starts_with("chunk ")))
+            {
+                break;
+            }
             assert!(
-                Instant::now() < started_by,
-                "the first worker never wrote its note into {}",
-                first_dir.display()
+                Instant::now() < deadline,
+                "the first worker never streamed: {seen_first:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
         bridge.cancel(first);
 
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut seen_first = Vec::new();
-        let mut seen_second = Vec::new();
         let terminal = |events: &[AgentEvent]| {
             events
                 .iter()
