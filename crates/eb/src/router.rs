@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+pub use eb_api::{permission_mode, set_permission_mode};
 use eb_api::{AgentSink, AnswerHandle, AnswerSource, PermissionPrompter};
 use eb_plugin_acp_agent::{AcpAgent, AcpConfig, TailPolicy};
 
@@ -184,7 +184,7 @@ fn save(config: &RouterConfig) -> Result<(), String> {
     let value = serde_json::json!({
         "default": config.default.id(),
         "acp": config.acp,
-        "permission_mode": PERMISSION_MODE.load(Ordering::SeqCst),
+        "permission_mode": permission_mode(),
         "custom": {
             "name": config.custom.name,
             "base_url": config.custom.base_url,
@@ -397,19 +397,6 @@ impl AgentRouter {
 }
 
 static ROUTER: OnceLock<Arc<AgentRouter>> = OnceLock::new();
-
-/// The composer's ◇ permission picker (0 Default Permissions, 1 Auto-approve,
-/// 2 Read-only). Process-global because tool workers reach it from their own
-/// threads at ask time; persisted in router.json.
-static PERMISSION_MODE: AtomicUsize = AtomicUsize::new(0);
-
-pub fn permission_mode() -> usize {
-    PERMISSION_MODE.load(Ordering::SeqCst)
-}
-
-pub fn set_permission_mode(mode: usize) {
-    PERMISSION_MODE.store(mode.min(2), Ordering::SeqCst);
-}
 
 /// One lock for the whole process, for every test that writes the composer
 /// permission mode or asserts on what a gated tool call does under it. The

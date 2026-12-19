@@ -72,6 +72,7 @@ pub fn requested() -> bool {
         "EB_PANEL_RESTORE",
         "EB_ARTIFACT_MAX",
         "EB_PERMISSION_MAX",
+        "EB_SCOPE_HINT",
         "EB_MAX_SHOT",
     ]
     .iter()
@@ -187,6 +188,10 @@ pub fn attach(
                 }
                 if std::env::var_os("EB_PERMISSION_MAX").is_some() {
                     start_permission_max(&views, &store, &application);
+                    return;
+                }
+                if std::env::var_os("EB_SCOPE_HINT").is_some() {
+                    start_scope_hint(&views, &application);
                     return;
                 }
                 if std::env::var_os("EB_ARTIFACT_MAX").is_some() {
@@ -1616,6 +1621,187 @@ fn labels_under(root: &gtk::Widget) -> Vec<String> {
         }
     });
     labels
+}
+
+/// `EB_SCOPE_HINT=1`: the permission-mode and expert-tier scope hints must be
+/// on screen, not only in source. Checks the ◇ pill tooltip and menu footer,
+/// the ⓘ context popover row, and the Experts panel tier note.
+fn scope_hint_fail(application: &gtk::Application, message: &str) -> ! {
+    eprintln!("scope-hint: ASSERT FAILED: {message}");
+    application.quit();
+    std::process::exit(1);
+}
+
+fn scope_hint_button(views: &Views, tooltip: &str) -> Option<gtk::Button> {
+    widgets(views).into_iter().find_map(|widget| {
+        let button = widget.downcast::<gtk::Button>().ok()?;
+        let matches = button
+            .tooltip_text()
+            .map(|text| text == tooltip)
+            .unwrap_or(false);
+        (matches && button.is_visible()).then_some(button)
+    })
+}
+
+fn scope_hint_button_with_label(views: &Views, needle: &str) -> Option<gtk::Button> {
+    widgets(views).into_iter().find_map(|widget| {
+        let button = widget.downcast::<gtk::Button>().ok()?;
+        if !button.is_visible() {
+            return None;
+        }
+        let mut matches = false;
+        walk_widgets(&button.clone().upcast::<gtk::Widget>(), &mut |child| {
+            if let Ok(label) = child.clone().downcast::<gtk::Label>() {
+                if label.text() == needle {
+                    matches = true;
+                }
+            }
+        });
+        matches.then_some(button)
+    })
+}
+
+fn scope_hint_label(root: &gtk::Widget, class_name: &str, needle: &str) -> Option<gtk::Label> {
+    let mut found = None;
+    walk_widgets(root, &mut |widget| {
+        if found.is_some() {
+            return;
+        }
+        if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
+            if widget.style_context().has_class(class_name) && label.text().contains(needle) {
+                found = Some(label);
+            }
+        }
+    });
+    found
+}
+
+fn scope_hint_label_visible(label: &gtk::Label) -> bool {
+    label.is_visible() && label.allocation().width() > 0 && label.allocation().height() > 0
+}
+
+fn start_scope_hint(views: &Rc<Views>, application: &gtk::Application) {
+    views.window.present();
+    let views = views.clone();
+    let application = application.clone();
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+        drive_scope_hint(&views, &application, &Rc::new(Cell::new(0)));
+    });
+}
+
+fn drive_scope_hint(views: &Rc<Views>, application: &gtk::Application, phase: &Rc<Cell<u8>>) {
+    let step = phase.get();
+    let next = |delay_ms: u64| {
+        let views = views.clone();
+        let application = application.clone();
+        let phase = phase.clone();
+        phase.set(step + 1);
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+            drive_scope_hint(&views, &application, &phase);
+        });
+    };
+    match step {
+        0 => {
+            let hint = crate::composer::PERMISSION_SCOPE_HINT;
+            let Some(pill) = scope_hint_button(views, hint) else {
+                scope_hint_fail(
+                    application,
+                    "no visible ◇ permission pill carries the Custom Model scope tooltip",
+                );
+            };
+            println!("scope-hint: permission pill tooltip={:?}", pill.tooltip_text());
+            click(&pill.clone().upcast::<gtk::Widget>(), &views.window);
+            next(200);
+        }
+        1 => {
+            views.window.size_allocate(&views.window.allocation());
+            let Some(popover) = gtk::grab_get_current()
+                .and_then(|widget| widget.downcast::<gtk::Popover>().ok())
+            else {
+                scope_hint_fail(application, "permission menu did not open");
+            };
+            let hint = crate::composer::PERMISSION_SCOPE_HINT;
+            let Some(note) = scope_hint_label(
+                &popover.clone().upcast::<gtk::Widget>(),
+                "eb-menu-note",
+                hint,
+            ) else {
+                let labels = labels_under(&popover.clone().upcast::<gtk::Widget>());
+                scope_hint_fail(
+                    application,
+                    &format!("permission menu footer missing; labels={labels:?}"),
+                );
+            };
+            if !scope_hint_label_visible(&note) {
+                scope_hint_fail(application, "permission menu footer is not on screen");
+            }
+            println!("scope-hint: permission menu note visible text={:?}", note.text());
+            popover.popdown();
+            let Some(context) = scope_hint_button(views, "This turn's context") else {
+                scope_hint_fail(application, "ⓘ context button missing");
+            };
+            click(&context.clone().upcast::<gtk::Widget>(), &views.window);
+            next(150);
+        }
+        2 => {
+            views.window.size_allocate(&views.window.allocation());
+            let Some(popover) = gtk::grab_get_current()
+                .and_then(|widget| widget.downcast::<gtk::Popover>().ok())
+            else {
+                scope_hint_fail(application, "context popover did not open");
+            };
+            let labels = labels_under(&popover.clone().upcast::<gtk::Widget>());
+            let Some(row) = labels
+                .iter()
+                .find(|text| text.contains("Permissions:") && text.contains("Custom Model tools"))
+            else {
+                scope_hint_fail(
+                    application,
+                    &format!("context popover has no permissions scope row; labels={labels:?}"),
+                );
+            };
+            println!("scope-hint: context popover row={row:?}");
+            popover.popdown();
+            let Some(experts) = scope_hint_button_with_label(
+                views,
+                "Experts · Skills · Connectors",
+            ) else {
+                scope_hint_fail(application, "Experts nav row missing");
+            };
+            click(&experts.clone().upcast::<gtk::Widget>(), &views.window);
+            next(250);
+        }
+        3 => {
+            views.window.size_allocate(&views.window.allocation());
+            let Some(tab) = scope_hint_button_with_label(views, "Experts") else {
+                scope_hint_fail(application, "Experts catalog tab missing");
+            };
+            click(&tab.clone().upcast::<gtk::Widget>(), &views.window);
+            next(200);
+        }
+        4 => {
+            views.window.size_allocate(&views.window.allocation());
+            let root = views.unbuilt_root.clone().upcast::<gtk::Widget>();
+            let Some(note) = scope_hint_label(
+                &root,
+                "eb-skill-meta",
+                "Expert tiers restrict Custom Model built-in tools only",
+            ) else {
+                let labels = labels_under(&root);
+                scope_hint_fail(
+                    application,
+                    &format!("Experts panel tier scope note missing; labels={labels:?}"),
+                );
+            };
+            if !scope_hint_label_visible(&note) {
+                scope_hint_fail(application, "Experts panel tier scope note is not on screen");
+            }
+            println!("scope-hint: experts note visible text={:?}", note.text());
+            println!("scope-hint: OK");
+            application.quit();
+        }
+        _ => application.quit(),
+    }
 }
 
 fn start_permission_max(

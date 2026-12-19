@@ -1263,11 +1263,23 @@ pub fn build(
             } else {
                 skills.join(", ")
             };
+            let permission = match crate::router::permission_mode() {
+                1 => "Auto-approve",
+                2 => "Read-only",
+                _ => "Default Permissions",
+            };
             vec![
                 ("Route".to_string(), route),
                 ("Expert".to_string(), expert),
                 ("Skills".to_string(), skills),
                 ("Tools".to_string(), tools),
+                (
+                    "Permissions".to_string(),
+                    format!(
+                        "{permission} — {}",
+                        composer::PERMISSION_SCOPE_HINT
+                    ),
+                ),
             ]
         })
     };
@@ -3882,6 +3894,15 @@ fn fill_catalog(container: &gtk::Box, refresher: &Refresher, store: &Store) {
         scope.set_ellipsize(gtk::pango::EllipsizeMode::End);
         class(&scope, "eb-skill-meta");
         container.pack_start(&scope, false, false, 0);
+    }
+    if tab == 0 {
+        let tier_scope = gtk::Label::new(Some(
+            "Expert tiers restrict Custom Model built-in tools only; ACP/dsh agents bring their own tools.",
+        ));
+        tier_scope.set_xalign(0.0);
+        tier_scope.set_line_wrap(true);
+        class(&tier_scope, "eb-skill-meta");
+        container.pack_start(&tier_scope, false, false, 0);
     }
 
     let divider = gtk::Separator::new(gtk::Orientation::Horizontal);

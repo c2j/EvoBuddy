@@ -942,6 +942,12 @@ impl WorkerHandle for HostWorkerHandle {
 
 /// The worker-side half of the permission bridge: every ask becomes a kernel
 /// approval, so nothing is authorized without a record a client answered.
+///
+/// Deliberately does not consult the composer permission mode or expert
+/// allowlist. Those apply to the custom route and to ACP agents that opt in
+/// through capability negotiation (`evobuddy.permissionMode`); reading them
+/// here would silently change agents without the capability and bypass the
+/// mediated-approval contract (see docs/acp-agent.md, #94).
 struct KernelPrompter {
     shared: Arc<Shared>,
     sink: WorkerEventSink,

@@ -1275,7 +1275,7 @@ fn presets_page(chips: RouteChips) -> gtk::Box {
     class(&experts, "eb-settings-group");
     experts.pack_start(&text("Experts & skills", "eb-settings-title-small"), false, false, 0);
     let note = wrap(
-        "Experts and skills live in the main window under Experts · Skills · Connectors. Active expert and enabled skills are applied to the next prompt.",
+        "Experts and skills live in the main window under Experts · Skills · Connectors. Active expert and enabled skills are applied to the next prompt. Expert tiers restrict the Custom Model built-in toolset only; ACP/dsh agents bring their own tools and are not restricted. The composer's permission mode applies to Custom Model tools, and to an ACP agent only when that agent declares support.",
         "eb-settings-description",
     );
     experts.pack_start(&note, false, false, 0);
@@ -1565,6 +1565,10 @@ pub fn open() {
     content.pack_start(&page_subtitle, false, false, 0);
     let stack = gtk::Stack::new();
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    if std::env::var_os("EB_SETTINGS_PAGE").is_some() {
+        // Screenshot harness: skip the crossfade so the capture never lands mid-transition.
+        stack.set_transition_type(gtk::StackTransitionType::None);
+    }
     stack.set_vexpand(true);
 
     let controller = Controller::new();

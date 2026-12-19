@@ -1402,6 +1402,14 @@ button.eb-menu-item.eb-menu-item-danger .eb-menu-item-label {
   font-size: 13px;
 }
 
+/* Non-interactive scope footer inside a menu (permission mode applies to the
+   built-in custom route unless an ACP agent negotiates support). */
+.eb-menu-note {
+  color: @eb_text_secondary;
+  font-size: 11.5px;
+  padding: 6px 8px 4px 8px;
+}
+
 button.eb-menu-item.eb-menu-item-active .eb-menu-item-label {
   font-weight: 600;
 }

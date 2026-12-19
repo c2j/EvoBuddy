@@ -201,6 +201,11 @@ def main():
                 capabilities = {
                     "sessionCapabilities": {"close": {}, "resume": {}, "list": {}},
                 }
+            if mode("permission_mode"):
+                # Opt into the host permission policy via the ACP extension
+                # channel; the typed capability struct preserves `_meta`.
+                capabilities = dict(capabilities)
+                capabilities["_meta"] = {"evobuddy": {"permissionMode": True}}
             respond(request_id, {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "fake-acp", "title": "Fake ACP", "version": "1.0"},
@@ -491,6 +496,13 @@ def main():
             })
             # A permission request in the middle of the turn; the client must
             # answer it without blocking the prompt.
+            permission_options = [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            ]
+            if not mode("no_reject"):
+                permission_options.append(
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                )
             send({
                 "jsonrpc": "2.0",
                 "id": 900,
@@ -498,14 +510,12 @@ def main():
                 "params": {
                     "sessionId": session_id,
                     "toolCall": {"toolCallId": "call_exec"},
-                    "options": [
-                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
-                    ],
+                    "options": permission_options,
                 },
             })
             # Wait for the client's permission response; a client that ignores
             # requests would make this test hang instead of silently passing.
+            permission_outcome = "none"
             while True:
                 response_line = sys.stdin.readline()
                 if not response_line:
@@ -515,11 +525,24 @@ def main():
                 except json.JSONDecodeError:
                     continue
                 if response.get("id") == 900:
+                    result = response.get("result") or {}
+                    outcome = result.get("outcome") or {}
+                    if "error" in response:
+                        permission_outcome = "error"
+                    elif outcome.get("outcome") == "selected":
+                        permission_outcome = "selected:" + str(outcome.get("optionId"))
+                    else:
+                        permission_outcome = str(outcome.get("outcome") or "unknown")
                     break
                 if response.get("method") == "session/cancel":
                     respond(prompt_id, {"stopReason": "cancelled"})
                     prompt_id = None
                     break
+            if mode("permission_mode") or mode("permission_mode_nocap"):
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "PERMISSION_OUTCOME=" + permission_outcome},
+                })
             update(session_id, {
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "call_exec",

@@ -24,6 +24,11 @@ use crate::spec;
 use crate::widgets::*;
 use eb_api::contrib::Contribs;
 
+/// Shown next to the ◇ permission control and inside its menu: the mode is
+/// enforced by the host's built-in Custom Model tools, while external ACP/dsh
+/// agents decide their own permissions unless they advertise the capability.
+pub(crate) const PERMISSION_SCOPE_HINT: &str = "Applies to Custom Model tools. ACP/dsh agents manage their own permissions unless the agent declares support.";
+
 /// Which dropdown was opened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Picker {
@@ -903,7 +908,15 @@ fn pill(
         })
     };
 
-    attach_menu(&button, items, choice, gtk::PositionType::Top, on_pick);
+    button.set_tooltip_text(Some(PERMISSION_SCOPE_HINT));
+    attach_menu_with_note(
+        &button,
+        items,
+        choice,
+        gtk::PositionType::Top,
+        on_pick,
+        Some(PERMISSION_SCOPE_HINT),
+    );
     (button, label)
 }
 
