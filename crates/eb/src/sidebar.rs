@@ -30,6 +30,8 @@ pub enum TaskAction {
     ShareTask,
     OpenWindow,
     OpenFolder,
+    Cancel,
+    CancelAll,
     Archive,
     Delete,
 }
@@ -1054,6 +1056,10 @@ fn attach_task_menu(
         window_group.push(("Open Folder", TaskAction::OpenFolder));
     }
     groups.push(window_group);
+    groups.push(vec![
+        ("Cancel", TaskAction::Cancel),
+        ("Cancel All Turns", TaskAction::CancelAll),
+    ]);
     groups.push(vec![
         (
             if row.archived { "Unarchive" } else { "Archive" },

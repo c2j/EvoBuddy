@@ -33,6 +33,40 @@ struct Active {
     token: u64,
 }
 
+/// How much of the active-turn set a cancel entry targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelTarget {
+    Current,
+    Task(usize),
+    All,
+}
+
+/// The tokens a cancel entry asks the kernel bridge to stop. The bridge maps
+/// each token to `cancel_dispatch` once the turn has a dispatch, or
+/// `cancel_run` while its run exists without a dispatch yet.
+fn cancel_tokens(
+    active: &[Active],
+    route: &crate::model::Route,
+    target: CancelTarget,
+) -> Vec<u64> {
+    match target {
+        CancelTarget::Current => match *route {
+            crate::model::Route::Task(task) => active
+                .iter()
+                .filter(|slot| slot.task == task)
+                .map(|slot| slot.token)
+                .collect(),
+            _ => Vec::new(),
+        },
+        CancelTarget::Task(task) => active
+            .iter()
+            .filter(|slot| slot.task == task)
+            .map(|slot| slot.token)
+            .collect(),
+        CancelTarget::All => active.iter().map(|slot| slot.token).collect(),
+    }
+}
+
 /// How long the main thread waits for `AnswerSource::start` to hand back a
 /// handle. Generous compared with a well-behaved source (which returns after a
 /// spawn), small enough that a contract-breaking source surfaces as an error
@@ -1150,20 +1184,34 @@ impl Runner {
         })
     }
 
-    /// Cancel the turn streaming in the task the user is looking at; the
+    /// Cancel the turns streaming in the task the user is looking at; the
     /// producer reports the terminal event and the normal drain path marks the
     /// turn finished. Background turns in other tasks are untouched.
     pub fn cancel(&self) {
         if std::env::var_os("EB_DEBUG").is_some() {
             eprintln!("agent: cancel requested");
         }
-        let task = match self.store.borrow().route {
-            crate::model::Route::Task(index) => index,
-            _ => return,
+        self.cancel_target(CancelTarget::Current);
+    }
+
+    /// Cancel every active turn belonging to `task` (specified-task entry).
+    pub fn cancel_task(&self, task: usize) {
+        self.cancel_target(CancelTarget::Task(task));
+    }
+
+    /// Cancel every active turn in every task (cancel-all entry).
+    pub fn cancel_all(&self) {
+        self.cancel_target(CancelTarget::All);
+    }
+
+    fn cancel_target(&self, target: CancelTarget) {
+        let tokens = {
+            let app = self.store.borrow();
+            let active = self.active.borrow();
+            cancel_tokens(&active, &app.route, target)
         };
-        let slot = self.active.borrow();
-        if let Some(active) = slot.iter().rev().find(|active| active.task == task) {
-            self.bridge.cancel(active.token);
+        for token in tokens {
+            self.bridge.cancel(token);
         }
     }
 
@@ -2395,6 +2443,52 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("dropped the start request"), "{error}");
+    }
+
+    #[test]
+    fn cancel_entries_cover_current_specified_and_all_tasks() {
+        let active = vec![
+            Active { task: 0, token: 10 },
+            Active { task: 1, token: 11 },
+            Active { task: 2, token: 12 },
+        ];
+        let route = crate::model::Route::Task(0);
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::Current),
+            vec![10]
+        );
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::Task(2)),
+            vec![12]
+        );
+        assert_eq!(
+            cancel_tokens(&active, &route, CancelTarget::All),
+            vec![10, 11, 12]
+        );
+        assert!(
+            cancel_tokens(&active, &crate::model::Route::Welcome, CancelTarget::Current).is_empty(),
+            "a non-task route has no current turn to cancel"
+        );
+
+        // Every active slot of one task is stopped, not only the newest one.
+        let repeated = vec![
+            Active { task: 0, token: 1 },
+            Active { task: 1, token: 2 },
+            Active { task: 1, token: 3 },
+        ];
+        let route = crate::model::Route::Task(1);
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::Current),
+            vec![2, 3]
+        );
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::Task(1)),
+            vec![2, 3]
+        );
+        assert_eq!(
+            cancel_tokens(&repeated, &route, CancelTarget::All),
+            vec![1, 2, 3]
+        );
     }
 
     /// Artifact resolution reads on the main thread, so a huge or binary file

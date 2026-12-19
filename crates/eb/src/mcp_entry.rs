@@ -19,8 +19,8 @@
 //!   server-side capability.
 //! * **Every `tools/call` leaves exactly one `EntryAudited` line.** A tool that
 //!   delegates to a mutating kernel entry point (`respond_approval`,
-//!   `wake_coordinator`) is audited by that entry point, by result, so the
-//!   entry writes nothing more. Everything else — read-only queries, argument
+//!   `wake_coordinator`, `cancel_run`, `cancel_dispatch`) is audited by that
+//!   entry point, by result, so the entry writes nothing more. Everything else — read-only queries, argument
 //!   refusals, unknown tools, unauthenticated calls — writes exactly one line
 //!   through [`Kernel::audit_entry`]. Data is never returned without its line:
 //!   if the audit write fails the call fails. A call that is malformed beyond
@@ -31,10 +31,12 @@
 //!   at all, or not an object, is not identifiable as a `tools/call` and stays
 //!   a transport-level rejection.
 //! * Only **observer-reachable** operations are exposed. Nothing that needs a
-//!   control session (create/adopt/cancel/dispatch/retry/schedule) is in the
-//!   catalog, and a call for such a name is refused *and* audited. Approval
-//!   answers go through the kernel's approval mediation exactly as the CLI
-//!   operator's do — same session kind, same checks, no bypass.
+//!   control session (create/adopt/dispatch/retry/schedule) is in the catalog,
+//!   and a call for such a name is refused *and* audited. Approval answers and
+//!   explicit cancels go through the kernel's mediation exactly as the CLI
+//!   operator's do — same session kind, same checks, no bypass. A cancel names
+//!   one run or one dispatch so one call stays one audit line; the all-runs
+//!   sweep belongs to the CLI operator entry.
 //!
 //! Transport: the Streamable HTTP subset the host already speaks elsewhere
 //! (`plugin_web_server`, `preview_web_server`) — loopback only, a capability
@@ -737,7 +739,7 @@ fn initialize(ctx: &Ctx, id: Value, params: &Value) -> Response {
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
             "instructions": "Read-only views of the EvoBuddy kernel control plane plus approval \
-answers and coordinator wakes, on an observer session. Every tool call is audited.",
+answers, explicit cancels and coordinator wakes, on an observer session. Every tool call is audited.",
         }),
     );
     response
@@ -841,7 +843,7 @@ fn finish_entry_failure(
 
 /// The mutating tools whose audit line the kernel itself writes.
 fn delegates_to_kernel(name: &str) -> bool {
-    matches!(name, "kernel_approve" | "kernel_wake")
+    matches!(name, "kernel_approve" | "kernel_wake" | "kernel_cancel")
 }
 
 fn run_tool(
@@ -856,6 +858,7 @@ fn run_tool(
         "kernel_status" => tool_status(ctx, session, args),
         "kernel_approve" => tool_approve(ctx, session, args),
         "kernel_wake" => tool_wake(ctx, session, args),
+        "kernel_cancel" => tool_cancel(ctx, session, args),
         other => Err(ToolFail::entry(format!(
             "tool {other} is not exposed to an observer session"
         ))),
@@ -1047,6 +1050,28 @@ fn tool_wake(
             "note": "nothing to wake: no unprocessed mail, or the run is not active",
         })),
         Err(error) => Err(ToolFail::Kernel(error.to_string())),
+    }
+}
+
+fn tool_cancel(
+    ctx: &Ctx,
+    session: &SessionHandle,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolFail> {
+    let run = opt_id::<RunId>(args, "run")?;
+    let dispatch = opt_id::<DispatchId>(args, "dispatch")?;
+    match (&run, &dispatch) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(ToolFail::entry("cancel needs exactly one of run or dispatch"))
+        }
+        (Some(run), None) => match ctx.kernel.cancel_run(session, run) {
+            Ok(()) => Ok(json!({ "kind": "run", "run": run, "ok": true })),
+            Err(error) => Err(ToolFail::Kernel(error.to_string())),
+        },
+        (None, Some(dispatch)) => match ctx.kernel.cancel_dispatch(session, dispatch) {
+            Ok(()) => Ok(json!({ "kind": "dispatch", "dispatch": dispatch, "ok": true })),
+            Err(error) => Err(ToolFail::Kernel(error.to_string())),
+        },
     }
 }
 
@@ -1296,6 +1321,19 @@ never dispatches, never redelivers mail). A run that is not active is not woken.
                         "run": { "type": "string", "description": "run id (run_...)" },
                         "reason": { "type": "string" },
                         "key": { "type": "string", "description": "idempotency key (default mcp-wake:<run>:<reason>)" }
+                    }
+                }
+            },
+            {
+                "name": "kernel_cancel",
+                "description": "Request cancellation of exactly one run or one dispatch, exactly as \
+the CLI operator entry does: the kernel records the cancel, invalidates its authorizations and \
+audits the outcome. An observer session never cancels anything on exit.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run": { "type": "string", "description": "run id (run_...)" },
+                        "dispatch": { "type": "string", "description": "dispatch id (disp_...)" }
                     }
                 }
             }
@@ -1721,6 +1759,7 @@ mod tests {
             vec![
                 "kernel_approve",
                 "kernel_audit",
+                "kernel_cancel",
                 "kernel_mailbox",
                 "kernel_status",
                 "kernel_wake"
@@ -1851,6 +1890,54 @@ mod tests {
         assert_eq!(lines[0].op, "wake_coordinator");
         assert_eq!(lines[0].kind, "observer");
         assert!(lines[0].allowed);
+
+        // refused by the entry: a cancel without a target or with two targets
+        // never reaches the kernel, and still writes its one line.
+        for arguments in [json!({}), json!({ "run": run.as_str(), "dispatch": "disp_1" })] {
+            let mut outcome = None;
+            let lines = lines_of_one_call(&kernel, || {
+                outcome = Some(call(port, &session, "kernel_cancel", arguments));
+            });
+            let (is_error, _) = outcome.unwrap();
+            assert!(is_error);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].op, "mcp_tool_call");
+            assert!(!lines[0].allowed);
+        }
+
+        // allowed by the kernel: explicit cancel of one run is one line too.
+        let mut outcome = None;
+        let lines = lines_of_one_call(&kernel, || {
+            outcome = Some(call(
+                port,
+                &session,
+                "kernel_cancel",
+                json!({ "run": run.as_str() }),
+            ));
+        });
+        let (is_error, payload) = outcome.unwrap();
+        assert!(!is_error, "{payload}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].op, "cancel_run");
+        assert_eq!(lines[0].kind, "observer");
+        assert!(lines[0].allowed);
+        assert_eq!(kernel.run(&run).unwrap().status, eb_kernel::RunStatus::Cancelled);
+
+        // refused by the kernel: an unknown run is audited by cancel_run.
+        let mut outcome = None;
+        let lines = lines_of_one_call(&kernel, || {
+            outcome = Some(call(
+                port,
+                &session,
+                "kernel_cancel",
+                json!({ "run": "run_missing" }),
+            ));
+        });
+        let (is_error, _) = outcome.unwrap();
+        assert!(is_error);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].op, "cancel_run");
+        assert!(!lines[0].allowed);
 
         drop(entry);
         kernel.shutdown();
@@ -2281,6 +2368,83 @@ mod tests {
 
         drop(entry);
         bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kernel_cancel_reaches_cancel_dispatch_for_one_dispatch() {
+        let dir = temp_dir("cancel-dispatch");
+        let factory = Arc::new(eb_kernel::FakeFactory::new(eb_kernel::AgentCapabilities {
+            resume_session: false,
+            structured_events: true,
+            workspace_constraint: true,
+            permission_approval: true,
+            cancel_confirm: true,
+            exit_probe: true,
+            max_concurrent: None,
+            notes: vec![],
+        }));
+        factory.push_script(vec![eb_kernel::FakeStep::WaitThen {
+            ms: 10_000,
+            on_done: vec![eb_kernel::WorkerEvent::Exited { code: Some(0) }],
+        }]);
+        let kernel = Kernel::open(&dir.join("kernel"), vec![factory], KernelConfig::default()).unwrap();
+        let entry = McpEntry::start(kernel.clone(), 0, TOKEN).unwrap();
+        let port = entry.port();
+        let session = handshake(port);
+
+        let ctl = kernel.control_session();
+        let run = kernel
+            .create_run(&ctl, "cancel probe", IdempotencyKey::new("mcp-cancel-run"))
+            .unwrap();
+        let task = kernel
+            .add_task(
+                &ctl,
+                &run,
+                eb_kernel::TaskSpec {
+                    prompt: "p".into(),
+                    workdir: dir.clone(),
+                    agent_factory: "fake".into(),
+                    read_only: true,
+                    requires_approval: false,
+                    legacy_grant: None,
+                    meta: Value::Null,
+                },
+                IdempotencyKey::new("mcp-cancel-task"),
+            )
+            .unwrap();
+        let dispatch = kernel
+            .dispatch(&ctl, &task, IdempotencyKey::new("mcp-cancel-dispatch"))
+            .unwrap();
+
+        let mut outcome = None;
+        let lines = lines_of_one_call(&kernel, || {
+            outcome = Some(call(
+                port,
+                &session,
+                "kernel_cancel",
+                json!({ "dispatch": dispatch.as_str() }),
+            ));
+        });
+        let (is_error, payload) = outcome.unwrap();
+        assert!(!is_error, "{payload}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].op, "cancel_dispatch");
+        assert_eq!(lines[0].kind, "observer");
+        assert!(lines[0].allowed);
+        assert_eq!(
+            kernel.get_dispatch(&dispatch).unwrap().status,
+            eb_kernel::DispatchStatus::CancelRequested
+        );
+        assert_ne!(
+            kernel.run(&run).unwrap().status,
+            eb_kernel::RunStatus::Cancelled,
+            "cancelling one dispatch leaves the run itself alone"
+        );
+
+        drop(entry);
+        drop(ctl);
+        drop(kernel);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

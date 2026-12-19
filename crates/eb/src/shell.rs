@@ -1313,8 +1313,9 @@ pub fn build(
         let store = store.clone();
         let refresher = refresher.clone();
         let window = window.clone();
+        let agent = agent.clone();
         Rc::new(move |action, index| {
-            crate::workspace_ui::run_task(&window, &store, &refresher, action, index);
+            crate::workspace_ui::run_task(&window, &store, &refresher, &agent, action, index);
         })
     };
     let workspace_action: Rc<dyn Fn(crate::sidebar::WorkspaceAction, String)> = {
@@ -1352,8 +1353,9 @@ pub fn build(
                 let store = store.clone();
                 let refresher = refresher.clone();
                 let window = window.clone();
+                let agent = agent.clone();
                 Rc::new(move |action, index| {
-                    crate::workspace_ui::run_task(&window, &store, &refresher, action, index);
+                    crate::workspace_ui::run_task(&window, &store, &refresher, &agent, action, index);
                 })
             },
         },
