@@ -2027,6 +2027,7 @@ mod tests {
             blocks: Vec::new(),
             streaming: true,
             time: None,
+            interrupted: false,
         });
         std::fs::write(root.join("l.txt"), "alpha\ngamma\n").unwrap();
         report(&mut app, task, "l.txt", FileAction::Write);

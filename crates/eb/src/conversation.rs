@@ -1003,6 +1003,7 @@ fn build_turn(
             blocks,
             streaming,
             time,
+            ..
         } => {
             let status = status.as_deref().map(|status| {
                 status_with_elapsed(status, *streaming, started_at)

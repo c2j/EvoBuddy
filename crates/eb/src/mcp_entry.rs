@@ -2162,6 +2162,7 @@ mod tests {
             route: None,
             context: TurnContext::default(),
             legacy_plan: None,
+            plan_item_id: None,
         });
 
         // The ask is a durable pending approval, and only the window can

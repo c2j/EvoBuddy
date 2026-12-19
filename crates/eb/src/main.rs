@@ -672,25 +672,44 @@ fn build_ui(application: &gtk::Application) {
 
     let store = model::store(model::App::new());
     if !selftest::requested() {
-        let loaded = state::load();
+        let mut loaded = match state::load_readable() {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                eprintln!("[evobuddy] {message}");
+                eprintln!(
+                    "[evobuddy] the saved tasks are unreadable; refusing to start or generate \
+                     plans from a half-written state file"
+                );
+                let dialog = gtk::MessageDialog::new(
+                    None::<&gtk::Window>,
+                    gtk::DialogFlags::MODAL,
+                    gtk::MessageType::Error,
+                    gtk::ButtonsType::Close,
+                    "EvoBuddy cannot start",
+                );
+                dialog.set_title("EvoBuddy");
+                dialog.format_secondary_text(Some(&format!(
+                    "{message}\n\nThe saved tasks are unreadable. EvoBuddy refuses to start \
+                     or generate plans from a half-written state file."
+                )));
+                dialog.show_all();
+                let unattended = dialog.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_secs(30), move || {
+                    unattended.response(gtk::ResponseType::Close);
+                });
+                dialog.run();
+                dialog.close();
+                std::process::exit(2);
+            }
+        };
+        let recovered = state::mark_interrupted(&mut loaded.tasks);
         let mut app = store.borrow_mut();
         // router.json was read when the host mounted. Keep the composer
         // picker on that ◇ mode. Self-tests stay on Default so screenshots
         // do not follow a developer's own setting.
         app.permission = crate::router::permission_mode();
         app.workspaces = loaded.workspaces;
-        app.tasks = loaded
-            .tasks
-            .into_iter()
-            .map(|mut task| {
-                for turn in &mut task.turns {
-                    if let model::Turn::Agent { streaming, .. } = turn {
-                        *streaming = false;
-                    }
-                }
-                task
-            })
-            .collect();
+        app.tasks = loaded.tasks;
         if !app.tasks.is_empty() {
             app.route = model::Route::Task(0);
             app.nav = None;
@@ -724,8 +743,8 @@ fn build_ui(application: &gtk::Application) {
             removed
         };
         drop(cleaned);
-        if cleaned > 0 || !store.borrow().tasks.is_empty() {
-            // Persist the workspace migration immediately.
+        if recovered > 0 || cleaned > 0 || !store.borrow().tasks.is_empty() {
+            // Persist the workspace migration and interrupted turns immediately.
             state::save(&store);
         }
     }
@@ -815,6 +834,7 @@ fn build_ui(application: &gtk::Application) {
                         )],
                         streaming: false,
                         time: Some(eb_api::model::unix_now()),
+                        interrupted: false,
                     },
                 ],
                 agent_route: None,
@@ -832,6 +852,7 @@ fn build_ui(application: &gtk::Application) {
                 origin: None,
                 plan_item_id: None,
                 dispatch_queued: false,
+                adopted: false,
                 cross_workspace: false,
                 artifact: Some(model::Artifact {
                     name: "demo.py".into(),

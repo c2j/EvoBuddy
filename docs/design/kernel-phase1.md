@@ -17,7 +17,7 @@
 | `crates/plugins/eb-plugin-acp-agent` | `AnswerSource` 实现：initialize→session/new→session/prompt；握手保存 `agentCapabilities`（loadSession/sessionCapabilities 等）；`AcpHandle::cancel` 发 `session/cancel`；cwd 变化丢弃重建 session（#45-A3）；watchdog 按静默超时杀直接子进程（#44） | 能力声明协议直接消费其 `agentCapabilities`；worker 句柄复用其取消语义；session 续接依赖 #42 先落地；进程树清理由 #44 先修复（见 §10） |
 | `crates/eb/src/process_supervisor.rs` + `eb-api/src/process.rs` | 宿主侧唯一 `ProcessSupervisor`：进程组/job object 级联清理、stderr 排水、`poll_managed` 活性查询 | 内核 worker 句柄在宿主接入时委托给它；内核自身不实现进程组（保持无平台依赖），`WorkerHandle::poll_exit` 语义与 `poll_managed` 对齐 |
 | `crates/eb/src/bridge.rs` | dsh live bridge：`ACTIVE_SESSION` 全局单会话、`/session/*` HTTP | 属「单任务 dsh route」专用通道，不是统一执行入口；接入阶段改为内核 worker 的一种 Agent 实现 |
-| `crates/eb/src/schedule.rs` | 计划-审批-派发串行调度；崩溃中途 plan item 静默丢弃（#45-A1） | Scheduled 迁移属第三阶段；内核 Dispatch/幂等键为其准备身份映射 |
+| `crates/eb/src/schedule.rs` | 计划-审批-派发串行调度；崩溃中途 plan item 静默丢弃（#45-A1，已在 #87 以 interrupted + NeedsReview 裁决回写修复） | Scheduled 迁移属第三阶段；内核 Dispatch/幂等键为其准备身份映射 |
 
 ## 1. 服务所有权与唯一状态所有者（P0.1）
 
@@ -523,7 +523,7 @@ ACP stub：`AcpStubFactory`（`agent_factory="acp"`）把现有
 
 | #45 项 | 级别 | 处置 |
 |---|---|---|
-| A1 崩溃中途 plan item 静默丢弃 | P0 | **随迁移修复**：内核 Dispatch/NeedsReview 机制即为此设计；迁移期旧 tasks.json 的 streaming turn 标记中断→结转（agent.rs:576 恢复路径改造） |
+| A1 崩溃中途 plan item 静默丢弃 | P0 | **已修复（#87）**：启动恢复把旧 tasks.json 的 streaming turn 标 `interrupted`（`state::mark_interrupted`），计划快照视为 open、`should_carry` 顺延至下一计划；内核既有的 Dispatch/NeedsReview 机制负责审核，裁决经 `TaskSpec.meta.eb.plan_item_id` 回写宿主结转（内核源码与 schema 未改） |
 | A3 workspace 切换丢 ACP 历史 | P0 | **依赖 #42 先修**；内核 WorkerSpec.workdir 固定后 cwd 不再漂移 |
 | A2 `add_interval` 丢 scope | P1 | **先修复**（独立小修，与内核无关） |
 | A4 后台 task 无法取消 | P1 | **随迁移修复**：内核 cancel 以 dispatch/worker 为粒度，天然支持 |
@@ -845,6 +845,20 @@ tool 调用映射到与 CLI 相同的 `operator::execute`，身份与审计沿�
   `launch_turn` 先 `schedule::mark_started` 再提交；内核侧每次尝试一个 DispatchId 加幂等
   键，重复提交不会产生第二次派发。内核 `schedule_run`（队列重排）目前只由内核测试驱动，
   宿主仍走 `dispatch_batch`——两条路径不叠加。
+- 崩溃恢复与结转（#87，内核零改动）：进程在 streaming 中退出时，宿主重启调用
+  `state::mark_interrupted` 把恢复出的 streaming turn 置 `interrupted=true`（`status="Interrupted"`）
+  并立即持久化；`TaskSnap::open()` 把 interrupted 计为未完成，`finished_link` 不再把中断条目
+  当已完成，`should_carry` 把已批准/已开始的未完成条目（含中断）顺延到下一计划，风险标 high。
+  内核侧沿用既有 `NeedsReview`：提交时 `plan_item_id` 写进 `TaskSpec.meta.eb`，审核裁决成功后
+  `KernelBridge::take_review_resolutions` 返回 `ReviewResolution`，Runner 回写匹配会话
+  （`ConfirmedExited`/`Abandon` 转 Failed 并保持未完成，`StillRunning` 保留中断且 `failure_unseen=true`）。
+  `StillRunning` 表示旧 dispatch 仍在运行：宿主置 `Task.adopted=true`（侧栏状态保留中断/Failed），
+  `TaskSnap::open()` 排除 adopted，`should_carry` 不再结转该条目（避免批准下一计划时与旧 attempt
+  并行双派发）；`mark_interrupted` 同步置 `failure_unseen` 供 UI 提示。宿主桥接层把 adopted dispatch
+  id 原子持久化到内核目录 `review-adopted.json`；重启 reconcile 遇到已采纳 dispatch 时静默重放
+  `StillRunning` 裁决并照常发出 `ReviewResolution` 自愈宿主回写，不再弹出审核请求。宿主
+  `state::save` 改为同目录临时文件原子替换（失败保留旧文件），GUI/headless 用 `load_readable()`
+  拒绝启动或从损坏/截断的 `tasks.json` 生成计划（这一轮仍未改 `crates/eb-kernel` 源码）。
 
 ### 13.14 跨入口审计核对与已知缺口
 

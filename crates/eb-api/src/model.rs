@@ -158,6 +158,10 @@ pub struct Task {
     pub plan_item_id: Option<String>,
     /// The agent has not been started; the row is waiting for a free slot.
     pub dispatch_queued: bool,
+    /// A kernel review verdict confirmed this task's dispatch is still
+    /// running and the host adopted it. Schedule carryover must not dispatch
+    /// the same work again while that attempt exists.
+    pub adopted: bool,
     /// A cross-workspace run binds to no workspace and searches every
     /// agent's and custom model's conversations.
     pub cross_workspace: bool,
@@ -185,6 +189,11 @@ pub enum Turn {
         /// then simply show no timestamp.
         #[serde(default)]
         time: Option<u64>,
+        /// The process exited while this turn was streaming. Recovery keeps
+        /// the turn unfinished and carryover open until a kernel review
+        /// verdict resolves it. Missing on older saved sessions.
+        #[serde(default)]
+        interrupted: bool,
     },
 }
 
@@ -452,6 +461,7 @@ impl App {
                     blocks: Vec::new(),
                     streaming: true,
                     time: Some(unix_now()),
+                    interrupted: false,
                 },
             ],
             artifact: None,
@@ -476,6 +486,7 @@ impl App {
             origin: None,
             plan_item_id: None,
             dispatch_queued: false,
+            adopted: false,
             cross_workspace: false,
         });
 
@@ -509,6 +520,7 @@ impl App {
                     blocks: Vec::new(),
                     streaming: false,
                     time: Some(unix_now()),
+                    interrupted: false,
                 },
             ],
             artifact: None,
@@ -533,6 +545,7 @@ impl App {
             origin: Some("dispatched".into()),
             plan_item_id: None,
             dispatch_queued: true,
+            adopted: false,
             cross_workspace: false,
         });
         Some(index)
@@ -548,6 +561,7 @@ impl App {
         }
         let task = self.tasks.get_mut(index)?;
         task.meta = "now".to_string();
+        task.adopted = false;
         task.turns.push(Turn::User {
             text: text.to_string(),
             // Unix seconds as text; the renderer formats it date-aware
@@ -560,6 +574,7 @@ impl App {
             blocks: Vec::new(),
             streaming: true,
             time: Some(unix_now()),
+            interrupted: false,
         });
         task.started_at = Some(std::time::Instant::now());
         task.updated_at = Some(unix_now());
@@ -647,15 +662,16 @@ impl App {
             .turns
             .iter()
             .rposition(|turn| matches!(turn, Turn::Agent { .. }));
-        let Some((name, status, blocks, streaming)) =
+        let Some((name, status, blocks, streaming, interrupted)) =
             task.turns.iter_mut().rev().find_map(|turn| match turn {
                 Turn::Agent {
                     name,
                     status,
                     blocks,
                     streaming,
+                    interrupted,
                     ..
-                } => Some((name, status, blocks, streaming)),
+                } => Some((name, status, blocks, streaming, interrupted)),
                 Turn::User { .. } => None,
             })
         else {
@@ -728,6 +744,7 @@ impl App {
             task.files.report(&file_root, touch);
         }
         if terminal {
+            *interrupted = false;
             task.started_at = None;
             // A turn that finishes while the user is looking at another task is
             // the product's `unread`; the open task never marks itself.
@@ -1382,6 +1399,7 @@ mod tests {
                 blocks,
                 streaming: false,
                 time: None,
+                interrupted: false,
             }],
             pending_permission: None,
             artifact: None,
@@ -1405,6 +1423,7 @@ mod tests {
             origin: None,
             plan_item_id: None,
             dispatch_queued: false,
+            adopted: false,
         }
     }
 
@@ -1476,6 +1495,13 @@ mod tests {
         // A stopped turn left mid-plan still reads as Planning.
         let stopped = settled_agent(None, vec![plan_block(&["pending", "in_progress"])]);
         assert_eq!(task_status(&stopped), TaskStatus::Planning);
+
+        // A turn interrupted by a host crash is unfinished, never Completed.
+        let mut interrupted = settled_agent(Some("Interrupted"), vec![Block::Text("partial".into())]);
+        if let Some(Turn::Agent { interrupted, .. }) = interrupted.turns.last_mut() {
+            *interrupted = true;
+        }
+        assert_eq!(task_status(&interrupted), TaskStatus::Failed);
     }
 
     /// The row's red badge is a "has the user seen this failure yet" flag, not
@@ -1576,19 +1602,22 @@ pub enum TaskStatus {
 /// - a terminal turn whose processing status starts with "Failed" is Failed;
 /// - any other streaming turn is Working, any other settled turn Completed.
 pub fn task_status(task: &Task) -> TaskStatus {
-    let Some((status, blocks, streaming)) = task.turns.iter().rev().find_map(|turn| match turn {
-        Turn::Agent {
-            status,
-            blocks,
-            streaming,
-            ..
-        } => Some((status, blocks, *streaming)),
-        Turn::User { .. } => None,
-    }) else {
+    let Some((status, blocks, streaming, interrupted)) =
+        task.turns.iter().rev().find_map(|turn| match turn {
+            Turn::Agent {
+                status,
+                blocks,
+                streaming,
+                interrupted,
+                ..
+            } => Some((status, blocks, *streaming, *interrupted)),
+            Turn::User { .. } => None,
+        })
+    else {
         return TaskStatus::Completed;
     };
 
-    if status.as_deref().is_some_and(|s| s.starts_with("Failed")) {
+    if interrupted || status.as_deref().is_some_and(|s| s.starts_with("Failed")) {
         return TaskStatus::Failed;
     }
     let planning = match blocks.last() {
