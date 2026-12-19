@@ -977,11 +977,57 @@ fn base64_encode(data: &[u8]) -> String {
 
 fn random_bytes(length: usize) -> Vec<u8> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(bytes) = csprng_bytes(length) {
+        return bytes;
+    }
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
+    fallback_bytes(fallback_seed(tick), length)
+}
+
+#[cfg(unix)]
+fn csprng_bytes(length: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = vec![0u8; length];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+#[cfg(windows)]
+fn csprng_bytes(length: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; length];
+    extern "system" {
+        fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+    }
+    let len = u32::try_from(out.len()).ok()?;
+    let ok = unsafe { SystemFunction036(out.as_mut_ptr(), len) };
+    (ok != 0).then_some(out)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn csprng_bytes(_length: usize) -> Option<Vec<u8>> {
+    None
+}
+
+/// Fallback seed without a process id: clock, stack address and a counter.
+fn fallback_seed(tick: u64) -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let mut state = nanos ^ ((std::process::id() as u64) << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = 0u8;
+    let stack = std::hint::black_box(&probe) as *const u8 as u64;
+    (nanos as u64)
+        ^ ((nanos >> 64) as u64).rotate_left(29)
+        ^ stack.wrapping_mul(0x9e3779b97f4a7c15)
+        ^ tick.wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
+/// Deterministic SplitMix64 stream for the seed; takes no process id so the
+/// same seed derives the same bytes in every process.
+fn fallback_bytes(mut state: u64, length: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(length);
     while out.len() < length {
         state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -1303,4 +1349,63 @@ mod tests {
         assert!(Options::parse(&["--port".to_string(), "36510".to_string()]).is_ok());
         assert!(Options::parse(&["--bogus".to_string()]).is_err());
     }
+    /// The random stream must not derive from the process id: with an injected
+    /// seed two different processes emit the same bytes. A child of this test
+    /// binary plays the second process so the pids really differ.
+    #[test]
+    fn random_bytes_carries_no_process_id() {
+        const TEST: &str = "lingma_bridge::tests::random_bytes_carries_no_process_id";
+        const SEED: &str = "1700000000123456789";
+        if let Ok(seed) = std::env::var("EB_LINGMA_RAND_SEED") {
+            let seed = seed.parse::<u64>().unwrap();
+            println!("RAND_PID={}", std::process::id());
+            println!(
+                "RAND_BYTES={}",
+                fallback_bytes(seed, 16)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut seen: Vec<(u32, String)> = Vec::new();
+        for _ in 0..6 {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", TEST, "--nocapture"])
+                .env("EB_LINGMA_RAND_SEED", SEED)
+                .output()
+                .expect("the child test binary runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8_lossy(&out.stdout);
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("the child printed no {key}: {text}"))
+                    .to_string()
+            };
+            seen.push((field("RAND_PID=").parse().unwrap(), field("RAND_BYTES=")));
+            if seen.iter().any(|(pid, _)| *pid != seen[0].0) {
+                break;
+            }
+        }
+        let first = seen[0].clone();
+        assert!(
+            seen.iter().any(|(pid, _)| *pid != first.0),
+            "the probe needs two different processes: {seen:?}"
+        );
+        for (pid, bytes) in &seen {
+            assert_eq!(bytes, &first.1, "pid {pid} derived another stream: {seen:?}");
+        }
+
+        let seed = 1_700_000_000_123_456_789u64;
+        let hex = |bytes: Vec<u8>| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(fallback_bytes(seed, 16)), first.1);
+        assert_ne!(hex(fallback_bytes(seed.wrapping_add(1), 16)), first.1);
+        assert_eq!(fallback_bytes(seed, 4).len(), 4);
+        // Production bytes still differ between calls.
+        assert_ne!(random_bytes(16), random_bytes(16));
+    }
+
 }

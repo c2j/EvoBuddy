@@ -19,17 +19,63 @@ pub(crate) fn now_ms() -> u64 {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// splitmix64 finalizer over (pid, time, counter); enough entropy for a
-/// collision-resistant suffix without a rand dependency.
-fn rand16() -> u64 {
-    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut x = (std::process::id() as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ now_ms().wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ tick.wrapping_mul(0x94D0_49BB_1331_11EB);
+/// SplitMix64 finalizer over explicit entropy and a per-process counter.
+/// It deliberately takes no process id: the same seed and counter derive the
+/// same suffix in every process.
+fn rand_suffix(entropy: u64, tick: u64) -> u64 {
+    let mut x = entropy ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+/// Random suffix for ids, sourced from the system CSPRNG with a non-pid
+/// fallback so ids stay collision-resistant across processes.
+fn rand16() -> u64 {
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let entropy = random_u64().unwrap_or_else(fallback_entropy);
+    rand_suffix(entropy, tick)
+}
+
+#[cfg(unix)]
+fn random_u64() -> Option<u64> {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[cfg(windows)]
+fn random_u64() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    extern "system" {
+        fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+    }
+    let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) };
+    (ok != 0).then(|| u64::from_le_bytes(bytes))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn random_u64() -> Option<u64> {
+    None
+}
+
+/// Fallback entropy when no CSPRNG can be read: clock, stack address and the
+/// caller's counter. Process id stays out so a seeded derivation is stable
+/// across processes.
+fn fallback_entropy() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = 0u8;
+    let stack = std::hint::black_box(&probe) as *const u8 as u64;
+    (nanos as u64)
+        ^ ((nanos >> 64) as u64).rotate_left(29)
+        ^ stack.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 pub(crate) fn rand_pub() -> u64 {
@@ -147,5 +193,70 @@ mod tests {
             IdempotencyKey::derive(&["a"]),
             IdempotencyKey::derive(&["b"])
         );
+    }
+
+    /// The random suffix must carry no process id: with an injected seed two
+    /// different processes derive the same suffix. A child of this test binary
+    /// plays the second process so the pids really differ.
+    #[test]
+    fn random_suffix_carries_no_process_id() {
+        const TEST: &str = "id::tests::random_suffix_carries_no_process_id";
+        const SEED: &str = "1700000000123456789:7";
+        if let Ok(seed) = std::env::var("EB_KERNEL_RAND_SEED") {
+            let mut parts = seed.split(':');
+            let entropy = parts.next().unwrap().parse::<u64>().unwrap();
+            let tick = parts.next().unwrap().parse::<u64>().unwrap();
+            println!("RAND_PID={}", std::process::id());
+            println!("RAND_SUFFIX={:016x}", rand_suffix(entropy, tick));
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut seen: Vec<(u32, String)> = Vec::new();
+        for _ in 0..6 {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", TEST, "--nocapture"])
+                .env("EB_KERNEL_RAND_SEED", SEED)
+                .output()
+                .expect("the child test binary runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8_lossy(&out.stdout);
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("the child printed no {key}: {text}"))
+                    .to_string()
+            };
+            seen.push((field("RAND_PID=").parse().unwrap(), field("RAND_SUFFIX=")));
+            if seen.iter().any(|(pid, _)| *pid != seen[0].0) {
+                break;
+            }
+        }
+        let first = seen[0].clone();
+        assert!(
+            seen.iter().any(|(pid, _)| *pid != first.0),
+            "the probe needs two different processes: {seen:?}"
+        );
+        for (pid, suffix) in &seen {
+            assert_eq!(suffix, &first.1, "pid {pid} derived another suffix: {seen:?}");
+        }
+
+        let (entropy, tick) = (1_700_000_000_123_456_789u64, 7u64);
+        assert_eq!(format!("{:016x}", rand_suffix(entropy, tick)), first.1);
+        assert_ne!(
+            rand_suffix(entropy, tick + 1),
+            rand_suffix(entropy, tick),
+            "the counter must still separate two ids"
+        );
+        assert_ne!(
+            rand_suffix(entropy.wrapping_add(1), tick),
+            rand_suffix(entropy, tick),
+            "a different seed must derive another suffix"
+        );
+        // Production ids still differ and stay well-formed.
+        let a = RunId::new();
+        let b = RunId::new();
+        assert_ne!(a, b);
+        assert!(a.as_str().starts_with("run_"));
     }
 }

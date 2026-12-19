@@ -93,6 +93,10 @@ mod workspace_ui;
 #[cfg(test)]
 mod external_llm_acceptance;
 
+// Test-only fixtures shared across modules (mock server reaping).
+#[cfg(test)]
+mod test_support;
+
 use std::rc::Rc;
 use std::time::Duration;
 
