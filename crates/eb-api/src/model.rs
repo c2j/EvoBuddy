@@ -401,6 +401,7 @@ impl App {
         self.route = Route::Welcome;
         self.active_task = None;
         self.detail_visible = false;
+        self.detail_maximised = false;
         self.artifact_dismissed = false;
         self.artifact_select = None;
         self.tool_preview = None;
@@ -414,6 +415,7 @@ impl App {
         self.nav = None;
         self.route = Route::Task(index);
         self.active_task = Some(index);
+        self.detail_maximised = false;
         self.artifact_dismissed = false;
         self.artifact_select = None;
         // The preview belonged to another task; a fresh task opens on its
@@ -494,6 +496,7 @@ impl App {
         self.route = Route::Task(index);
         self.active_task = Some(index);
         self.detail_visible = false;
+        self.detail_maximised = false;
         Some(index)
     }
 
@@ -1437,6 +1440,28 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn switching_or_starting_a_task_resets_the_maximised_panel() {
+        let mut app = App::new();
+        let first = app.begin_task("first").unwrap();
+        app.detail_maximised = true;
+        let second = app.begin_background_task("second", "do it").unwrap();
+        app.open_task(second);
+        assert!(
+            !app.detail_maximised,
+            "switching task drops the old maximum"
+        );
+        app.detail_maximised = true;
+        app.open_task(first);
+        assert!(!app.detail_maximised);
+        app.detail_maximised = true;
+        app.new_task();
+        assert!(!app.detail_maximised, "the landing page is never maximised");
+        app.detail_maximised = true;
+        app.begin_task("third").unwrap();
+        assert!(!app.detail_maximised, "a fresh task opens unmaximised");
     }
 
     #[test]

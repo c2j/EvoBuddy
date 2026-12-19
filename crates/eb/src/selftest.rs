@@ -70,6 +70,8 @@ pub fn requested() -> bool {
         "EB_PLUGIN_FLOW",
         "EB_PLUGIN_MOUNT",
         "EB_PANEL_RESTORE",
+        "EB_ARTIFACT_MAX",
+        "EB_MAX_SHOT",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
@@ -172,6 +174,10 @@ pub fn attach(views: &Rc<Views>, probes: &Probes, application: &gtk::Application
                         &application,
                         std::path::PathBuf::from(dir.to_string_lossy().into_owned()),
                     );
+                    return;
+                }
+                if std::env::var_os("EB_ARTIFACT_MAX").is_some() {
+                    start_artifact_max(&views, &application);
                     return;
                 }
                 if click_requested() {
@@ -1283,6 +1289,249 @@ fn expect_reading_page(views: &Views, when: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ArtifactMaxGeom {
+    window_w: i32,
+    outer_pos: i32,
+    detail_w: i32,
+    messages_w: i32,
+    detail_visible: bool,
+    stack_visible: bool,
+    conv_visible: bool,
+}
+
+fn artifact_max_geometry(views: &Views, phase: &str) -> ArtifactMaxGeom {
+    let alloc = |widget: &gtk::Widget| {
+        let a = widget.allocation();
+        format!("{}x{}", a.width(), a.height())
+    };
+    let geom = ArtifactMaxGeom {
+        window_w: views.window.size().0,
+        outer_pos: views.outer.position(),
+        detail_w: views.detail.root.allocation().width(),
+        messages_w: views.conversation.messages.allocation().width(),
+        detail_visible: views.detail.root.is_visible(),
+        stack_visible: views.stack.is_visible(),
+        conv_visible: views.conversation.root.is_visible(),
+    };
+    println!(
+        "artifact-max: {phase} window={}x{} outer-pos={} inner={} sidebar={} stack={} conv={} messages={} composer={} detail={} detail-visible={} stack-visible={} conv-visible={}",
+        geom.window_w,
+        views.window.size().1,
+        geom.outer_pos,
+        alloc(&views.inner.clone().upcast::<gtk::Widget>()),
+        alloc(&views.sidebar.root.clone().upcast::<gtk::Widget>()),
+        alloc(&views.stack.clone().upcast::<gtk::Widget>()),
+        alloc(&views.conversation.root.clone().upcast::<gtk::Widget>()),
+        alloc(&views.conversation.messages.clone().upcast::<gtk::Widget>()),
+        alloc(&views.chat_composer.root.clone().upcast::<gtk::Widget>()),
+        alloc(&views.detail.root.clone().upcast::<gtk::Widget>()),
+        geom.detail_visible,
+        geom.stack_visible,
+        geom.conv_visible,
+    );
+    geom
+}
+
+fn max_check(failures: &Cell<usize>, phase: &str, ok: bool, message: &str) {
+    if !ok {
+        eprintln!("artifact-max: ASSERT FAILED ({phase}): {message}");
+        failures.set(failures.get() + 1);
+    }
+}
+
+fn start_artifact_max(views: &Rc<Views>, application: &gtk::Application) {
+    views.window.present();
+    let views = views.clone();
+    let application = application.clone();
+    let failures = Rc::new(Cell::new(0usize));
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+        drive_artifact_max(views, application, Rc::new(Cell::new(0u8)), failures);
+    });
+}
+
+fn drive_artifact_max(
+    views: Rc<Views>,
+    application: gtk::Application,
+    step: Rc<Cell<u8>>,
+    failures: Rc<Cell<usize>>,
+) {
+    let index = step.get();
+    step.set(index + 1);
+    let sidebar = spec::SIDEBAR_WIDTH;
+    // GtkPaned's separator is the CSS 1px sash between the two children.
+    const HANDLE: i32 = 1;
+    match index {
+        0 => {
+            let g = artifact_max_geometry(&views, "before");
+            max_check(
+                &failures,
+                "before",
+                g.detail_visible && g.stack_visible && g.outer_pos > sidebar && g.messages_w > 1,
+                "expected an open panel beside a laid-out conversation",
+            );
+            if let Some(button) = by_tooltip(&views, "Give the panel the whole window") {
+                click(&button, &views.window);
+            } else {
+                println!("artifact-max: maximize button missing");
+                application.quit();
+                std::process::exit(1);
+            }
+        }
+        1 => {
+            let g = artifact_max_geometry(&views, "maximised");
+            let full = g.window_w - sidebar - HANDLE;
+            max_check(
+                &failures,
+                "maximised",
+                g.detail_visible
+                    && !g.stack_visible
+                    && g.outer_pos == sidebar
+                    && g.detail_w == full,
+                &format!(
+                    "panel should fill {full}px (outer-pos {sidebar}); got outer-pos {} detail {}",
+                    g.outer_pos, g.detail_w
+                ),
+            );
+            if let Some(path) = std::env::var_os("EB_MAX_SHOT") {
+                snapshot(&views, &path.to_string_lossy());
+            }
+            // A drag right while maximised must not reopen a gap over the
+            // hidden conversation.
+            views.outer.set_position(sidebar + 320);
+        }
+        2 => {
+            let g = artifact_max_geometry(&views, "maximised after drag");
+            let full = g.window_w - sidebar - HANDLE;
+            max_check(
+                &failures,
+                "maximised after drag",
+                g.detail_visible
+                    && !g.stack_visible
+                    && g.outer_pos == sidebar
+                    && g.detail_w == full,
+                &format!(
+                    "maximised sash should stay pinned at {sidebar}; got outer-pos {} detail {}",
+                    g.outer_pos, g.detail_w
+                ),
+            );
+            if let Some(button) = by_tooltip(&views, "Give the panel the whole window") {
+                click(&button, &views.window);
+            }
+        }
+        3 => {
+            let g = artifact_max_geometry(&views, "restored");
+            max_check(
+                &failures,
+                "restored",
+                g.detail_visible
+                    && g.stack_visible
+                    && g.outer_pos > sidebar
+                    && g.detail_w == g.window_w - g.outer_pos - HANDLE
+                    && g.messages_w > 1,
+                &format!(
+                    "restore should bring the shared layout back; got outer-pos {} detail {} messages {}",
+                    g.outer_pos, g.detail_w, g.messages_w
+                ),
+            );
+            // Drag left past the conversation's real minimum: GtkPaned
+            // clamps, and the message column must follow the clamped pane.
+            views.outer.set_position(700);
+        }
+        4 => {
+            let g = artifact_max_geometry(&views, "left-drag clamp");
+            let pane = g.outer_pos - sidebar;
+            let expected_messages = crate::shell::adaptive_message_width(pane, true);
+            max_check(
+                &failures,
+                "left-drag clamp",
+                g.stack_visible
+                    && g.outer_pos > 700
+                    && g.outer_pos > sidebar
+                    && g.detail_w == g.window_w - g.outer_pos - HANDLE
+                    && g.messages_w == expected_messages,
+                &format!(
+                    "left drag should clamp above 700 and lay out for the actual pane; got outer-pos {} detail {} messages {} (want {expected_messages})",
+                    g.outer_pos, g.detail_w, g.messages_w
+                ),
+            );
+            // Drag right past the panel's content minimum.
+            views.outer.set_position(g.window_w - 100);
+        }
+        5 => {
+            let g = artifact_max_geometry(&views, "right-drag clamp");
+            let pane = g.outer_pos - sidebar;
+            let expected_messages = crate::shell::adaptive_message_width(pane, true);
+            let panel_min = views.detail.root.preferred_width().0;
+            max_check(
+                &failures,
+                "right-drag clamp",
+                g.stack_visible
+                    && g.outer_pos < g.window_w - 100
+                    && g.outer_pos > sidebar
+                    && g.detail_w >= panel_min
+                    && g.detail_w == g.window_w - g.outer_pos - HANDLE
+                    && g.messages_w == expected_messages,
+                &format!(
+                    "right drag should clamp at the panel minimum {panel_min}; got outer-pos {} detail {} messages {} (want {expected_messages})",
+                    g.outer_pos, g.detail_w, g.messages_w
+                ),
+            );
+            if let Some(button) = by_tooltip(&views, "Give the panel the whole window") {
+                click(&button, &views.window);
+            }
+        }
+        6 => {
+            let g = artifact_max_geometry(&views, "maximised again");
+            let full = g.window_w - sidebar - HANDLE;
+            max_check(
+                &failures,
+                "maximised again",
+                g.detail_visible
+                    && !g.stack_visible
+                    && g.outer_pos == sidebar
+                    && g.detail_w == full,
+                &format!(
+                    "maximising after a drag should refill {full}px; got outer-pos {} detail {}",
+                    g.outer_pos, g.detail_w
+                ),
+            );
+            // Switching task resets the transient maximised view state.
+            (views.open_task)(0);
+        }
+        _ => {
+            let g = artifact_max_geometry(&views, "task-switch reset");
+            max_check(
+                &failures,
+                "task-switch reset",
+                g.detail_visible
+                    && g.stack_visible
+                    && g.outer_pos > sidebar
+                    && g.detail_w == g.window_w - g.outer_pos - HANDLE
+                    && g.messages_w > 1,
+                &format!(
+                    "task switch should restore the shared layout; got outer-pos {} detail {} messages {} stack-visible {}",
+                    g.outer_pos, g.detail_w, g.messages_w, g.stack_visible
+                ),
+            );
+            let failed = failures.get();
+            if assert_requested() && failed > 0 {
+                eprintln!("artifact-max: {failed} assertion(s) failed");
+                application.quit();
+                std::process::exit(1);
+            }
+            if assert_requested() {
+                println!("artifact-max: OK");
+            }
+            application.quit();
+            return;
+        }
+    }
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+        drive_artifact_max(views, application, step, failures);
+    });
 }
 
 fn start_click_audit(views: &Rc<Views>, application: &gtk::Application) {
