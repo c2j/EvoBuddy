@@ -148,84 +148,193 @@ impl Default for AgentRuntime {
     }
 }
 
-/// Build a bounded plain-text transcript when a conversation switches routes.
-/// ACP cannot export its internal session, so this is the portable context the
-/// next agent receives. Tool rows are summarized rather than replayed.
+/// Why a stateful source may no longer have its previous session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ContextRebuild {
+    /// The turn's workspace (and therefore the ACP `session.cwd`) changed.
+    workspace_changed: bool,
+    /// The external session process is gone (restored task or protocol
+    /// failure); a load-capable agent may reload it, others start fresh.
+    session_rebuilt: bool,
+}
+
 /// Whether this turn's prompt should carry the prior visible conversation.
 ///
 /// The custom route is a stateless HTTP chat call, so it needs the composed
 /// context on every turn after the first; stateful sources (ACP keeps a
-/// server-side session, dsh bridges one) only need it when the conversation
-/// migrates across agents.
+/// server-side session, dsh bridges one) need it when the conversation
+/// migrates across agents or when their session is rebuilt.
 fn needs_migrated_context(
     route: &str,
     has_prior_answer: bool,
     last_route: Option<&str>,
     had_turns: bool,
+    rebuild: ContextRebuild,
 ) -> bool {
     if route == "custom" {
         return has_prior_answer;
     }
-    (last_route.is_some() || had_turns) && last_route.as_deref() != Some(route)
+    let route_changed =
+        (last_route.is_some() || had_turns) && last_route.as_deref() != Some(route);
+    route_changed
+        || (has_prior_answer && (rebuild.workspace_changed || rebuild.session_rebuilt))
 }
 
-fn migrated_prompt(task: &crate::model::Task, prompt: &str) -> String {
-    migrated_prompt_with(task, prompt, None)
-}
-
-fn migrated_prompt_with(task: &crate::model::Task, prompt: &str, note: Option<&str>) -> String {
-    let mut context = String::new();
-    let end = task.turns.len().saturating_sub(2);
-    for turn in task.turns.iter().take(end) {
-        match turn {
-            crate::model::Turn::User { text, .. } => {
-                context.push_str("User: ");
-                context.push_str(text.trim());
-                context.push('\n');
+/// Plain-text form of one prior turn, in the same summarized shape used for
+/// cross-agent migration. Returns `Ok(None)` for turns with nothing visible
+/// and `Err(())` when the turn cannot fit in `remaining_bytes` (checked by
+/// length before allocating, so one huge block cannot amplify memory).
+fn transcript_chunk(
+    turn: &crate::model::Turn,
+    remaining_bytes: usize,
+) -> Result<Option<String>, ()> {
+    match turn {
+        crate::model::Turn::User { text, .. } => {
+            let trimmed = text.trim();
+            let needed = "User: ".len().saturating_add(trimmed.len()).saturating_add(1);
+            if needed > remaining_bytes {
+                return Err(());
             }
-            crate::model::Turn::Agent { blocks, .. } => {
-                let mut body = String::new();
-                for block in blocks {
-                    match block {
-                        crate::model::Block::Text(text) => {
-                            if !body.is_empty() {
-                                body.push('\n');
-                            }
-                            body.push_str(text.trim());
-                        }
-                        crate::model::Block::Tool { primary, .. } => {
-                            body.push_str(&format!("\n[tool: {primary}]"));
-                        }
-                        crate::model::Block::Exec { command, .. } => {
-                            body.push_str(&format!("\n[exec: {command}]"));
-                        }
-                        crate::model::Block::Diff { path, .. } => {
-                            body.push_str(&format!("\n[diff: {path}]"));
-                        }
-                        crate::model::Block::Group { blocks, .. } => {
-                            for nested in blocks {
-                                if let crate::model::Block::Tool { primary, .. } = nested {
-                                    body.push_str(&format!("\n[tool: {primary}]"));
-                                }
-                            }
-                        }
-                        crate::model::Block::Plan { entries } => {
-                            body.push_str(&format!("\n[plan: {} steps]", entries.len()));
-                        }
-                        crate::model::Block::Table { .. } => body.push_str("\n[table]"),
-                        // Reasoning is deliberately not replayed into the next
-                        // agent's context; only the answer's substance migrates.
-                        crate::model::Block::Thought { .. } => {}
+            Ok(Some(format!("User: {trimmed}\n")))
+        }
+        crate::model::Turn::Agent { blocks, .. } => {
+            let mut estimated = 0usize;
+            for block in blocks {
+                estimated = match block {
+                    crate::model::Block::Text(text) => {
+                        let trimmed = text.trim();
+                        let separator = usize::from(estimated > 0);
+                        estimated
+                            .saturating_add(separator)
+                            .saturating_add(trimmed.len())
                     }
+                    crate::model::Block::Tool { primary, .. } => estimated
+                        .saturating_add("\n[tool: ".len())
+                        .saturating_add(primary.len())
+                        .saturating_add(1),
+                    crate::model::Block::Exec { command, .. } => estimated
+                        .saturating_add("\n[exec: ".len())
+                        .saturating_add(command.len())
+                        .saturating_add(1),
+                    crate::model::Block::Diff { path, .. } => estimated
+                        .saturating_add("\n[diff: ".len())
+                        .saturating_add(path.len())
+                        .saturating_add(1),
+                    crate::model::Block::Group { blocks, .. } => blocks
+                        .iter()
+                        .filter_map(|nested| match nested {
+                            crate::model::Block::Tool { primary, .. } => Some(primary),
+                            _ => None,
+                        })
+                        .fold(estimated, |total, primary| {
+                            total
+                                .saturating_add("\n[tool: ".len())
+                                .saturating_add(primary.len())
+                                .saturating_add(1)
+                        }),
+                    crate::model::Block::Plan { entries } => estimated
+                        .saturating_add("\n[plan: ".len())
+                        .saturating_add(entries.len().to_string().len())
+                        .saturating_add(" steps]".len()),
+                    crate::model::Block::Table { .. } => estimated.saturating_add("\n[table]".len()),
+                    // Reasoning is deliberately not replayed into the next
+                    // agent's context; only the answer's substance migrates.
+                    crate::model::Block::Thought { .. } => estimated,
+                };
+            }
+            if estimated == 0 {
+                return Ok(None);
+            }
+            let needed = estimated
+                .saturating_add("Assistant: ".len())
+                .saturating_add(1);
+            if needed > remaining_bytes {
+                return Err(());
+            }
+            let mut body = String::with_capacity(estimated);
+            for block in blocks {
+                match block {
+                    crate::model::Block::Text(text) => {
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        body.push_str(text.trim());
+                    }
+                    crate::model::Block::Tool { primary, .. } => {
+                        body.push_str(&format!("\n[tool: {primary}]"));
+                    }
+                    crate::model::Block::Exec { command, .. } => {
+                        body.push_str(&format!("\n[exec: {command}]"));
+                    }
+                    crate::model::Block::Diff { path, .. } => {
+                        body.push_str(&format!("\n[diff: {path}]"));
+                    }
+                    crate::model::Block::Group { blocks, .. } => {
+                        for nested in blocks {
+                            if let crate::model::Block::Tool { primary, .. } = nested {
+                                body.push_str(&format!("\n[tool: {primary}]"));
+                            }
+                        }
+                    }
+                    crate::model::Block::Plan { entries } => {
+                        body.push_str(&format!("\n[plan: {} steps]", entries.len()));
+                    }
+                    crate::model::Block::Table { .. } => body.push_str("\n[table]"),
+                    crate::model::Block::Thought { .. } => {}
                 }
-                if !body.trim().is_empty() {
-                    context.push_str("Assistant: ");
-                    context.push_str(body.trim());
-                    context.push('\n');
-                }
+            }
+            if body.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(format!("Assistant: {}\n", body.trim())))
             }
         }
     }
+}
+
+/// Build the bounded plain-text history of all turns except the current
+/// user/agent pair. Enforces the same #42/#99 replay bounds used by the
+/// workspace session loader: 10 000 events, 4 MiB of payload, and one
+/// explicit truncation marker so no history is lost silently.
+fn bounded_transcript(task: &crate::model::Task) -> String {
+    let mut context = String::new();
+    let mut events = 0usize;
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    let end = task.turns.len().saturating_sub(2);
+    for turn in task.turns.iter().take(end) {
+        if events >= crate::workspace_ui::MAX_REPLAY_EVENTS {
+            truncated = true;
+            break;
+        }
+        let remaining = crate::workspace_ui::MAX_REPLAY_BYTES.saturating_sub(bytes);
+        match transcript_chunk(turn, remaining) {
+            Ok(Some(chunk)) => {
+                bytes += chunk.len();
+                events += 1;
+                context.push_str(&chunk);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if truncated {
+        if !context.is_empty() && !context.ends_with('\n') {
+            context.push('\n');
+        }
+        context.push_str(crate::workspace_ui::REPLAY_TRUNCATED_MARKER);
+        context.push('\n');
+    }
+    context
+}
+
+/// Cap the composed transcript to the model's context window. When the
+/// bounded transcript was already truncated, the #99 marker sits at the tail
+/// and survives this oldest-first cut.
+fn capped_transcript(mut context: String) -> String {
     // The cap is context-window aware when the custom model's window has
     // been configured or detected; otherwise it stays at the historical
     // 24 000 characters. See custom_model::transcript_char_cap.
@@ -239,6 +348,19 @@ fn migrated_prompt_with(task: &crate::model::Task, prompt: &str, note: Option<&s
             .unwrap_or(context.len());
         context = format!("[… earlier context omitted …]\n{}", &context[start..]);
     }
+    context
+}
+
+fn prior_context(task: &crate::model::Task) -> String {
+    capped_transcript(bounded_transcript(task))
+}
+
+fn migrated_prompt(task: &crate::model::Task, prompt: &str) -> String {
+    migrated_prompt_with(task, prompt, None)
+}
+
+fn migrated_prompt_with(task: &crate::model::Task, prompt: &str, note: Option<&str>) -> String {
+    let context = prior_context(task);
     match note {
         Some(note) => format!(
             "The conversation is being continued in a different agent. The following is the prior visible conversation, provided so you can continue without losing context. Do not repeat it verbatim.\n\n{context}\n---\nNew request:\n{prompt}{note}"
@@ -554,7 +676,7 @@ impl Runner {
         // Resolve the task's Workspace, or create a Temporary one on its first
         // prompt. The workspace owns the execution root; the task stores only
         // the id.
-        let (workspace_id, title) = {
+        let (mut workspace_id, title) = {
             let app = self.store.borrow();
             let task_ref = app.tasks.get(task);
             (
@@ -609,9 +731,10 @@ impl Runner {
                     let mut app = self.store.borrow_mut();
                     app.workspaces.push(workspace.clone());
                     if let Some(task_ref) = app.tasks.get_mut(task) {
-                        task_ref.workspace_id = Some(id);
+                        task_ref.workspace_id = Some(id.clone());
                     }
                     drop(app);
+                    workspace_id = Some(id);
                     crate::state::save(&self.store);
                     Some(std::path::PathBuf::from(root))
                 } else {
@@ -669,37 +792,63 @@ impl Runner {
         }
         // Paint the user's turn before waiting for any agent handshake.
         self.refresh_now();
-        let (route_override, last_route, had_turns) = {
+        let (
+            route_override,
+            last_route,
+            had_turns,
+            last_workspace_id,
+            restored_session,
+            has_prior_answer,
+            acp_session_id,
+        ) = {
             let app = self.store.borrow();
             let task_ref = app.tasks.get(task);
             (
                 task_ref.and_then(|task| task.agent_route.clone()),
                 task_ref.and_then(|task| task.last_route.clone()),
                 task_ref.map(|task| task.turns.len() > 2).unwrap_or(false),
+                task_ref.and_then(|task| task.last_workspace_id.clone()),
+                task_ref.map(|task| task.session_rebuilt).unwrap_or(false),
+                task_ref
+                    .map(|task_ref| {
+                        task_ref
+                            .turns
+                            .iter()
+                            .any(|turn| matches!(turn, crate::model::Turn::Agent { .. }))
+                    })
+                    .unwrap_or(false),
+                task_ref.and_then(|task| task.acp_session_id.clone()),
             )
         };
         let route = crate::router::effective_route(route_override.as_deref());
+        let acp_route = route.starts_with("acp");
         // The custom source is a stateless HTTP chat call, so every turn
         // after the first must carry the prior visible conversation itself;
         // stateful sources (ACP keeps a session, dsh bridges one) only need
-        // the composed context when the conversation migrates across agents.
-        let has_prior_answer = {
-            let app = self.store.borrow();
-            app.tasks
-                .get(task)
-                .map(|task_ref| {
-                    task_ref
-                        .turns
-                        .iter()
-                        .any(|turn| matches!(turn, crate::model::Turn::Agent { .. }))
-                })
-                .unwrap_or(false)
-        };
+        // the composed context when the conversation migrates across agents or
+        // its session had to be rebuilt (workspace/cwd switch, restart, dead
+        // agent process).
+        let workspace_changed = has_prior_answer
+            && last_workspace_id.as_deref() != workspace_id.as_deref();
+        let live_session_rebuilt = has_prior_answer
+            && acp_route
+            && crate::router::acp_session_will_rebuild(
+                &route,
+                &workspace
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                acp_session_id.as_deref(),
+            );
         let migrate = needs_migrated_context(
             route.as_str(),
             has_prior_answer,
             last_route.as_deref(),
             had_turns,
+            ContextRebuild {
+                workspace_changed,
+                session_rebuilt: has_prior_answer
+                    && (restored_session || live_session_rebuilt),
+            },
         );
 
         // Resolve the task's expert and skills. A task created before this
@@ -724,20 +873,28 @@ impl Runner {
                 None => (None, Vec::new()),
             }
         };
-        let acp_session_id = self
-            .store
-            .borrow()
-            .tasks
-            .get(task)
-            .and_then(|task_ref| task_ref.acp_session_id.clone());
+        // ACP routes keep the transcript out of the prompt: the plugin first
+        // tries `session/load` (capability-gated) and only falls back to this
+        // bounded transcript when it has to start a fresh session. Other
+        // stateful/custom prompts still receive the composed prompt directly.
+        let replay_transcript = if migrate && acp_route {
+            let app = self.store.borrow();
+            app.tasks
+                .get(task)
+                .map(prior_context)
+                .filter(|transcript| !transcript.trim().is_empty())
+        } else {
+            None
+        };
         let turn_context = eb_api::TurnContext {
             allowed_tools: crate::catalog::allowed_tools(expert.as_deref())
                 .map(|names| names.iter().map(|name| name.to_string()).collect()),
             session_id: acp_session_id,
+            replay_transcript,
         };
 
         let agent_text = crate::catalog::prompt_for_context(&text, expert.as_deref(), &skills);
-        let agent_text = if migrate {
+        let agent_text = if migrate && !acp_route {
             let app = self.store.borrow();
             match app.tasks.get(task) {
                 Some(task_ref) => {
@@ -800,6 +957,8 @@ impl Runner {
         });
         if let Some(task_ref) = self.store.borrow_mut().tasks.get_mut(task) {
             task_ref.last_route = Some(route.clone());
+            task_ref.last_workspace_id = workspace_id.clone();
+            task_ref.session_rebuilt = false;
         }
         crate::state::save(&self.store);
         self.active.borrow_mut().push(Active { task, token });
@@ -1773,10 +1932,28 @@ mod tests {
     #[test]
     fn custom_route_always_carries_context_after_the_first_turn() {
         // First message: nothing to carry.
-        assert!(!needs_migrated_context("custom", false, None, false));
+        assert!(!needs_migrated_context(
+            "custom",
+            false,
+            None,
+            false,
+            ContextRebuild::default()
+        ));
         // Every later turn: the stateless HTTP call needs the history.
-        assert!(needs_migrated_context("custom", true, Some("custom"), true));
-        assert!(needs_migrated_context("custom", true, None, true));
+        assert!(needs_migrated_context(
+            "custom",
+            true,
+            Some("custom"),
+            true,
+            ContextRebuild::default()
+        ));
+        assert!(needs_migrated_context(
+            "custom",
+            true,
+            None,
+            true,
+            ContextRebuild::default()
+        ));
     }
 
     #[test]
@@ -1810,16 +1987,135 @@ mod tests {
             "acp:opencode",
             true,
             Some("acp:opencode"),
-            true
+            true,
+            ContextRebuild::default()
         ));
         // The conversation moved to another agent: carry it.
         assert!(needs_migrated_context(
             "acp:grok",
             true,
             Some("acp:opencode"),
-            true
+            true,
+            ContextRebuild::default()
         ));
-        assert!(needs_migrated_context("acp:opencode", true, None, true));
+        assert!(needs_migrated_context(
+            "acp:opencode",
+            true,
+            None,
+            true,
+            ContextRebuild::default()
+        ));
+    }
+
+    #[test]
+    fn stateful_routes_migrate_when_workspace_or_session_is_rebuilt() {
+        // Same agent and workspace: no migration without a rebuild signal.
+        assert!(!needs_migrated_context(
+            "acp:opencode",
+            true,
+            Some("acp:opencode"),
+            true,
+            ContextRebuild::default()
+        ));
+        // Workspace/cwd change forces a different ACP session cwd.
+        assert!(needs_migrated_context(
+            "acp:opencode",
+            true,
+            Some("acp:opencode"),
+            true,
+            ContextRebuild {
+                workspace_changed: true,
+                session_rebuilt: false,
+            }
+        ));
+        // Restart / dead session rebuild.
+        assert!(needs_migrated_context(
+            "acp:opencode",
+            true,
+            Some("acp:opencode"),
+            true,
+            ContextRebuild {
+                workspace_changed: false,
+                session_rebuilt: true,
+            }
+        ));
+        // First turn has no transcript to replay even if the task was restored.
+        assert!(!needs_migrated_context(
+            "acp:opencode",
+            false,
+            None,
+            false,
+            ContextRebuild {
+                workspace_changed: true,
+                session_rebuilt: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn transcript_builder_enforces_replay_event_budget_and_marker() {
+        let mut task = task_with_turns();
+        let end = crate::workspace_ui::MAX_REPLAY_EVENTS;
+        task.turns.clear();
+        for index in 0..=end {
+            task.turns.push(crate::model::Turn::User {
+                text: format!("question {index}"),
+                time: "now".into(),
+            });
+            task.turns.push(crate::model::Turn::Agent {
+                name: "ACP".into(),
+                status: None,
+                blocks: vec![crate::model::Block::Text(format!("answer {index}"))],
+                streaming: false,
+                time: None,
+                interrupted: false,
+            });
+        }
+        // Current pair is excluded, leaving exactly end + ... prior turns.
+        task.turns.push(crate::model::Turn::User {
+            text: "current".into(),
+            time: "now".into(),
+        });
+        task.turns.push(crate::model::Turn::Agent {
+            name: "ACP".into(),
+            status: None,
+            blocks: Vec::new(),
+            streaming: false,
+            time: None,
+            interrupted: false,
+        });
+        let transcript = bounded_transcript(&task);
+        assert!(
+            transcript.contains(crate::workspace_ui::REPLAY_TRUNCATED_MARKER),
+            "event bound did not append the shared truncation marker"
+        );
+        assert!(
+            transcript.contains("User: question 0"),
+            "oldest events must be retained until the bound is reached"
+        );
+        assert!(
+            !transcript.contains("question 10000"),
+            "events past the bound must be dropped"
+        );
+    }
+
+    #[test]
+    fn transcript_builder_enforces_replay_byte_budget_and_marker() {
+        let mut task = task_with_turns();
+        task.turns[0] = crate::model::Turn::User {
+            text: "a".repeat(crate::workspace_ui::MAX_REPLAY_BYTES + 1),
+            time: "now".into(),
+        };
+        let transcript = bounded_transcript(&task);
+        assert_eq!(
+            transcript.trim(),
+            crate::workspace_ui::REPLAY_TRUNCATED_MARKER,
+            "an oversized event must be rejected with the shared marker"
+        );
+        assert!(
+            transcript.len() < 1024,
+            "oversized history must not be materialized"
+        );
     }
 
     fn task_with_turns() -> crate::model::Task {
@@ -1859,6 +2155,8 @@ mod tests {
             session_id: None,
             acp_session_id: None,
             workspace_id: None,
+            last_workspace_id: None,
+            session_rebuilt: false,
             agent_route: Some("acp:grok".into()),
             last_route: Some("acp:opencode".into()),
             expert: None,
@@ -1878,6 +2176,146 @@ mod tests {
             adopted: false,
             cross_workspace: false,
         }
+    }
+
+    /// End-to-end host+plugin fixture check (fixture agent, not a live
+    /// provider): switching workspace changes the ACP cwd, rebuilds the
+    /// session, and the prior transcript reaches the fresh session's prompt.
+    #[test]
+    fn workspace_switch_rebuild_replays_prior_transcript_to_no_load_agent() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !python {
+            eprintln!("skipping fixture E2E test: python3 not available");
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eb-agent-replay-{}-{stamp}",
+            std::process::id()
+        ));
+        let dir_b = dir.join("workspace-b");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let fixture = format!(
+            "{}/../plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let agent = eb_plugin_acp_agent::AcpAgent::new(eb_plugin_acp_agent::AcpConfig {
+            program: "python3".to_string(),
+            args: vec![fixture],
+            cwd: dir.clone(),
+            auto_approve: false,
+            name: "fixture".to_string(),
+            debug: false,
+            env: vec![
+                ("FAKE_ACP_SCENARIO".to_string(), "grok_no_load".to_string()),
+                ("FAKE_ACP_ECHO_PROMPT".to_string(), "1".to_string()),
+            ],
+            auth_method: None,
+            tail: eb_plugin_acp_agent::TailPolicy {
+                first: std::time::Duration::from_millis(200),
+                quiet: std::time::Duration::from_secs(2),
+                busy: std::time::Duration::from_secs(4),
+                max: std::time::Duration::from_secs(10),
+            },
+            log: None,
+        });
+
+        let mut task = task_with_turns();
+        task.turns[0] = crate::model::Turn::User {
+            text: "remember the launch code is 7".into(),
+            time: "now".into(),
+        };
+        task.turns[1] = crate::model::Turn::Agent {
+            name: "ACP".into(),
+            status: Some("Finished".into()),
+            blocks: vec![crate::model::Block::Text("noted 7.".into())],
+            streaming: false,
+            time: None,
+            interrupted: false,
+        };
+        task.turns[2] = crate::model::Turn::User {
+            text: "what is the launch code?".into(),
+            time: "now".into(),
+        };
+        task.agent_route = Some("acp:grok".into());
+        task.last_route = Some("acp:grok".into());
+        task.last_workspace_id = Some("ws-a".into());
+        task.workspace_id = Some("ws-b".into());
+        let has_prior_answer = true;
+        let workspace_changed = task.last_workspace_id != task.workspace_id;
+        assert!(workspace_changed);
+        assert!(needs_migrated_context(
+            "acp:grok",
+            has_prior_answer,
+            task.last_route.as_deref(),
+            task.turns.len() > 2,
+            ContextRebuild {
+                workspace_changed,
+                session_rebuilt: false,
+            }
+        ));
+        let transcript = prior_context(&task);
+        assert!(transcript.contains("User: remember the launch code is 7"));
+        let turn_context = eb_api::TurnContext {
+            allowed_tools: None,
+            session_id: None,
+            replay_transcript: Some(transcript),
+        };
+
+        use eb_api::AnswerSource as _;
+        let (sink, stream) = eb_api::AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "what is the launch code?",
+            sink,
+            std::sync::Arc::new(eb_api::DenyAll),
+            Some(dir_b),
+            Some("acp:grok"),
+            turn_context,
+        );
+        let mut events = Vec::new();
+        loop {
+            match stream.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(event) => {
+                    let terminal = matches!(
+                        event,
+                        eb_api::AgentEvent::Finished | eb_api::AgentEvent::Failed { .. }
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+                Err(error) => panic!("fixture stream ended early: {error:?} ({events:?})"),
+            }
+        }
+        assert!(
+            events.iter().all(|event| !matches!(event, eb_api::AgentEvent::Replay { .. })),
+            "fallback transcript must not surface as Replay events: {events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                eb_api::AgentEvent::Delta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("remember the launch code is 7"), "text: {text:?}");
+        assert!(text.contains("noted 7."), "text: {text:?}");
+        assert!(
+            text.contains("New request:\nwhat is the launch code?"),
+            "text: {text:?}"
+        );
+        assert!(text.contains("Hello from ACP."), "text: {text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

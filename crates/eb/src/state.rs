@@ -41,6 +41,7 @@ fn task_json(task: &Task) -> serde_json::Value {
         "session_id": task.session_id,
         "acp_session_id": task.acp_session_id,
         "workspace_id": task.workspace_id,
+        "last_workspace_id": task.last_workspace_id,
         "agent_route": task.agent_route,
         "last_route": task.last_route,
         "expert": task.expert,
@@ -257,6 +258,9 @@ fn load_from_paths(task_path: &Path, workspaces_path: &Path) -> Loaded {
             session_id,
             acp_session_id,
             workspace_id,
+            last_workspace_id: value["last_workspace_id"].as_str().map(str::to_string),
+            // A restored task has no live external session process.
+            session_rebuilt: true,
             agent_route: value["agent_route"].as_str().map(str::to_string),
             last_route: value["last_route"].as_str().map(str::to_string),
             expert: value["expert"].as_str().map(str::to_string),
@@ -627,16 +631,38 @@ mod tests {
         let task_path = dir.join("tasks.json");
         std::env::set_var("EB_STATE", &task_path);
         let mut app = crate::model::App::new();
+        app.workspaces.push(crate::model::Workspace {
+            id: "ws-b".into(),
+            name: "Workspace B".into(),
+            root: "/tmp/ws-b".into(),
+            created_at: 0,
+            updated_at: 0,
+            state: crate::model::WorkspaceState::Kept,
+        });
         let index = app.begin_task("continue me").unwrap();
         app.tasks[index].acp_session_id = Some("sess_persisted".into());
+        app.tasks[index].workspace_id = Some("ws-b".into());
+        app.tasks[index].last_workspace_id = Some("ws-a".into());
+        app.tasks[index].session_rebuilt = false;
         let store = std::rc::Rc::new(std::cell::RefCell::new(app));
         save(&store);
         drop(store);
         let loaded = load();
         assert_eq!(loaded.tasks.len(), 1);
         assert_eq!(loaded.tasks[0].acp_session_id.as_deref(), Some("sess_persisted"));
+        assert_eq!(loaded.tasks[0].workspace_id.as_deref(), Some("ws-b"));
+        assert_eq!(loaded.tasks[0].last_workspace_id.as_deref(), Some("ws-a"));
+        assert!(
+            loaded.tasks[0].session_rebuilt,
+            "restored tasks have no live ACP session process"
+        );
         let written = std::fs::read_to_string(&task_path).unwrap();
         assert!(written.contains("\"acp_session_id\": \"sess_persisted\""), "{written}");
+        assert!(written.contains("\"last_workspace_id\": \"ws-a\""), "{written}");
+        assert!(
+            !written.contains("session_rebuilt"),
+            "runtime-only rebuild flag must not persist: {written}"
+        );
 
         // A legacy `tasks.json` without the key has no session to continue.
         std::fs::write(

@@ -302,6 +302,41 @@ impl AcpAgent {
         AcpConfig::from_env().map(Self::new)
     }
 
+    /// Whether the next turn at `workspace` cannot reuse the live session
+    /// (no session, dead child, cwd change, or a different requested session
+    /// id). Used by the host to sense a session rebuild before a turn starts.
+    /// Never blocks: while a turn holds the session lock, the live run itself
+    /// owns continuity, so a busy slot reports `false`.
+    pub fn session_will_rebuild(
+        &self,
+        workspace: &std::path::Path,
+        desired: Option<&str>,
+    ) -> bool {
+        let mut slot = match self.session.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let Some(session) = slot.as_mut() else {
+            return true;
+        };
+        if session.child.try_wait().ok().flatten().is_some() {
+            *slot = None;
+            return true;
+        }
+        if session.cwd != workspace {
+            return true;
+        }
+        if session.caps.load_session {
+            if let Some(want) = desired.filter(|id| !id.is_empty()) {
+                if session.session_id != want {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Spawn the agent, run `initialize` + `session/new`, then drop the session.
     /// No `session/prompt` is sent, so this costs no model tokens: it answers
     /// "does this executable speak ACP, and what does it advertise?" for the
@@ -367,17 +402,18 @@ impl AcpAgent {
 
     /// Connect at `workspace`, load `desired` when the agent supports it, or
     /// start a new session. Loading failures fall back to a fresh session.
+    /// The bool reports whether the old session's history was loaded.
     fn connect_desired(
         config: &AcpConfig,
         permissions: Arc<dyn PermissionPrompter>,
         workspace: &std::path::Path,
         desired: Option<&str>,
-    ) -> Result<AcpSession, String> {
+    ) -> Result<(AcpSession, bool), String> {
         let mut session = AcpSession::connect(config, permissions.clone(), workspace)?;
         if let Some(id) = desired.filter(|id| !id.is_empty()) {
             if session.caps.load_session {
                 match session.load_session(id, Phase::Discard) {
-                    Ok(()) => return Ok(session),
+                    Ok(()) => return Ok((session, true)),
                     Err(error) => {
                         if config.debug {
                             eprintln!(
@@ -387,13 +423,20 @@ impl AcpAgent {
                         drop(session);
                         let mut fresh = AcpSession::connect(config, permissions, workspace)?;
                         fresh.new_session(config)?;
-                        return Ok(fresh);
+                        return Ok((fresh, false));
                     }
                 }
             }
         }
         session.new_session(config)?;
-        Ok(session)
+        Ok((session, false))
+    }
+
+    /// Shared transcript wording with the host's cross-agent migration prompt.
+    fn continued_prompt(transcript: &str, prompt: &str) -> String {
+        format!(
+            "The conversation is being continued in a fresh session. The following is the prior visible conversation, provided so you can continue without losing context. Do not repeat it verbatim.\n\n{transcript}\n---\nNew request:\n{prompt}"
+        )
     }
 
     fn run(
@@ -404,6 +447,7 @@ impl AcpAgent {
         permissions: Arc<dyn PermissionPrompter>,
         workspace: std::path::PathBuf,
         session_hint: Option<String>,
+        replay_transcript: Option<String>,
     ) {
         // The external agent may take seconds to boot (opencode/dsh load their
         // own runtime). Acknowledge immediately so the composer switches to its
@@ -448,13 +492,15 @@ impl AcpAgent {
             }
         }
         let created = slot.is_none();
+        let mut history_loaded = false;
         if slot.is_none() {
             if self.config.debug {
                 eprintln!("acp: launching {}", self.config.program);
             }
             let hint = resume_id.as_deref().or(desired.as_deref());
             match Self::connect_desired(&self.config, permissions.clone(), &workspace, hint) {
-                Ok(session) => {
+                Ok((session, loaded)) => {
+                    history_loaded = loaded;
                     let mut cancel = lock(&self.cancel);
                     cancel.stdin = Some(session.stdin.clone());
                     cancel.session_id = Some(session.session_id.clone());
@@ -537,6 +583,21 @@ impl AcpAgent {
                 }
             });
         }
+        // Capability gating: a session/load success already restored the
+        // server-side history. Only a freshly created session (no capability,
+        // no prior id, or stale load fallback) needs the host's bounded
+        // transcript prepended. It is prompt context, not replayed events:
+        // nothing here emits transcript events, side effects or audit rows.
+        let prompt = if created && !history_loaded {
+            replay_transcript
+                .as_deref()
+                .map(str::trim)
+                .filter(|transcript| !transcript.is_empty())
+                .map(|transcript| Self::continued_prompt(transcript, &prompt))
+                .unwrap_or(prompt)
+        } else {
+            prompt
+        };
         let result = session.prompt(&prompt, &sink, &cancelled, self.config.tail);
         done.store(true, Ordering::SeqCst);
         match result {
@@ -577,6 +638,7 @@ impl AcpAgent {
         permissions: Arc<dyn PermissionPrompter>,
         cwd: std::path::PathBuf,
         session_id: Option<String>,
+        replay_transcript: Option<String>,
     ) -> Box<dyn AnswerHandle> {
         if self.config.debug || std::env::var_os("EB_DEBUG").is_some() {
             eprintln!(
@@ -595,7 +657,15 @@ impl AcpAgent {
         std::thread::Builder::new()
             .name("evobuddy-acp".to_string())
             .spawn(move || {
-                agent.run(prompt, sink, cancelled, permissions, cwd, session_id)
+                agent.run(
+                    prompt,
+                    sink,
+                    cancelled,
+                    permissions,
+                    cwd,
+                    session_id,
+                    replay_transcript,
+                )
             })
             .expect("spawn ACP worker");
         Box::new(handle)
@@ -619,6 +689,7 @@ impl AnswerSource for AcpAgent {
             permissions,
             self.config.cwd.clone(),
             None,
+            None,
         )
     }
 
@@ -630,7 +701,7 @@ impl AnswerSource for AcpAgent {
         workspace: Option<std::path::PathBuf>,
     ) -> Box<dyn AnswerHandle> {
         let cwd = workspace.unwrap_or_else(|| self.config.cwd.clone());
-        self.spawn_run(prompt, sink, permissions, cwd, None)
+        self.spawn_run(prompt, sink, permissions, cwd, None, None)
     }
 
     fn start_in_context(
@@ -643,7 +714,14 @@ impl AnswerSource for AcpAgent {
         context: eb_api::TurnContext,
     ) -> Box<dyn AnswerHandle> {
         let cwd = workspace.unwrap_or_else(|| self.config.cwd.clone());
-        self.spawn_run(prompt, sink, permissions, cwd, context.session_id)
+        self.spawn_run(
+            prompt,
+            sink,
+            permissions,
+            cwd,
+            context.session_id,
+            context.replay_transcript,
+        )
     }
 }
 
@@ -3681,6 +3759,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_silent".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&stream);
@@ -3895,6 +3974,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_hist_1".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&live_stream);
@@ -3938,6 +4018,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_manual".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&live_stream);
@@ -3971,6 +4052,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_hist_1".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&stream);
@@ -3998,6 +4080,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_hist_1".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&stream);
@@ -4029,6 +4112,7 @@ mod integration_tests {
                 TurnContext {
                     allowed_tools: None,
                     session_id: Some("sess_hist_ws".to_string()),
+                    replay_transcript: None,
                 },
             );
             let events = collect_events(&stream);
@@ -4052,6 +4136,230 @@ mod integration_tests {
     }
 
     #[test]
+    fn workspace_rebuild_without_load_cap_replays_transcript_only_on_fresh_session() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("fallback-a");
+        let dir_b = temp_workspace("fallback-b");
+        let mut config = fixture_scenario(&fixture_config(), "grok_no_load");
+        config
+            .env
+            .push(("FAKE_ACP_ECHO_PROMPT".to_string(), "1".to_string()));
+        let agent = AcpAgent::new(config);
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "remember the launch code is 7",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_a.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: None,
+                replay_transcript: None,
+            },
+        );
+        let events = collect_events(&stream);
+        let text = deltas(&events);
+        assert!(text.contains("PROMPT[remember the launch code is 7]"), "text: {text:?}");
+        assert!(!text.contains("fresh session"), "first turn must not carry replay context");
+
+        // Workspace switch rebuilds the ACP session (new cwd). Without
+        // loadSession the bounded transcript is the only history carrier.
+        let transcript = "User: remember the launch code is 7\nAssistant: noted 7.\n";
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "what is the launch code?",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_b.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: None,
+                replay_transcript: Some(transcript.to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(
+            events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+            "fallback transcript must be prompt context, not replayed events: {events:?}"
+        );
+        let text = deltas(&events);
+        assert!(text.contains("remember the launch code is 7"), "text: {text:?}");
+        assert!(text.contains("noted 7."), "text: {text:?}");
+        assert!(text.contains("New request:\nwhat is the launch code?"), "text: {text:?}");
+        assert!(text.contains("Hello from ACP."), "text: {text:?}");
+
+        // Reusing the fresh session in the same workspace must not resend the
+        // transcript on later turns.
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "and the second code?",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_b.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: None,
+                replay_transcript: Some("TRANSCRIPT_MUST_NOT_BE_RESENT".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        let text = deltas(&events);
+        assert!(text.contains("PROMPT[and the second code?]"), "text: {text:?}");
+        assert!(!text.contains("TRANSCRIPT_MUST_NOT_BE_RESENT"), "text: {text:?}");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn session_rebuild_detection_senses_workspace_change_and_dead_child() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("detect-a");
+        let dir_b = temp_workspace("detect-b");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "grok_no_load"));
+        assert!(
+            agent.session_will_rebuild(&dir_a, None),
+            "no live session must be reported as needing a rebuild"
+        );
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "hello",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_a.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: None,
+                replay_transcript: None,
+            },
+        );
+        let _ = collect_events(&stream);
+        assert!(
+            !agent.session_will_rebuild(&dir_a, None),
+            "live session in the same workspace continues without a rebuild"
+        );
+        assert!(
+            agent.session_will_rebuild(&dir_b, None),
+            "cwd change must be sensed as a session rebuild"
+        );
+        {
+            let mut slot = lock(&agent.session);
+            let session = slot.as_mut().expect("live fixture session");
+            let _ = session.child.kill();
+            let _ = session.child.wait();
+        }
+        assert!(
+            agent.session_will_rebuild(&dir_a, None),
+            "a dead child must be sensed as a session rebuild"
+        );
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn stale_session_load_failure_uses_fallback_transcript() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("fallback-stale");
+        let mut config = fixture_scenario(&fixture_config(), "session_load_stale");
+        config
+            .env
+            .push(("FAKE_ACP_ECHO_PROMPT".to_string(), "1".to_string()));
+        let agent = AcpAgent::new(config);
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "continue after restart",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("stale_missing".to_string()),
+                replay_transcript: Some(
+                    "User: the server is on port 4040\nAssistant: noted.\n".to_string(),
+                ),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(
+            events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+            "fallback transcript must not emit Replay events: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Session { id } if id == "sess_fallback"
+            )),
+            "fresh fallback session must be reported: {events:?}"
+        );
+        let text = deltas(&events);
+        assert!(text.contains("the server is on port 4040"), "text: {text:?}");
+        assert!(text.contains("New request:\ncontinue after restart"), "text: {text:?}");
+        assert!(text.contains("Hello from ACP."), "text: {text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_capability_prefers_session_load_over_fallback_transcript() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("prefer-load-a");
+        let dir_b = temp_workspace("prefer-load-b");
+        let mut config = fixture_scenario(&fixture_config(), "session_load");
+        config
+            .env
+            .push(("FAKE_ACP_ECHO_PROMPT".to_string(), "1".to_string()));
+        let agent = AcpAgent::new(config);
+        for dir in [&dir_a, &dir_b] {
+            let (sink, stream) = AgentSink::channel();
+            let _handle = agent.start_in_context(
+                "next step",
+                sink,
+                Arc::new(DenyAll),
+                Some(dir.clone()),
+                Some("acp:test"),
+                TurnContext {
+                    allowed_tools: None,
+                    session_id: Some("sess_hist_ws".to_string()),
+                    replay_transcript: Some(
+                        "FALLBACK_TRANSCRIPT_MUST_NOT_BE_SENT".to_string(),
+                    ),
+                },
+            );
+            let events = collect_events(&stream);
+            assert!(
+                events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+                "automatic load must stay discard-replay: {events:?}"
+            );
+            let text = deltas(&events);
+            assert!(text.contains("RESUMED sess_hist_ws "), "text: {text:?}");
+            assert!(text.contains("PROMPT[next step]"), "text: {text:?}");
+            assert!(
+                !text.contains("FALLBACK_TRANSCRIPT_MUST_NOT_BE_SENT"),
+                "load-capable agent must not receive fallback transcript: {text:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
     fn restart_loads_session_and_stale_id_falls_back_to_new_session() {
         if !python_available() {
             eprintln!("skipping ACP integration test: python3 not available");
@@ -4069,6 +4377,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("sess_restart_1".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&stream);
@@ -4090,6 +4399,7 @@ mod integration_tests {
             TurnContext {
                 allowed_tools: None,
                 session_id: Some("stale_missing".to_string()),
+                replay_transcript: None,
             },
         );
         let events = collect_events(&stream);

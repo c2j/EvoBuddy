@@ -331,6 +331,13 @@ pub struct TurnContext {
     /// Sources that keep their own session (ACP) use it to continue across
     /// restarts and workspace switches; others ignore it.
     pub session_id: Option<String>,
+    /// Bounded plain-text prior conversation supplied by the host when a
+    /// stateful source's session had to be rebuilt (workspace/cwd change or
+    /// restart). Sources that can resume or load the old session keep it and
+    /// ignore this; sources forced to start a fresh session prepend it to the
+    /// first prompt. It is transcript-only context: consuming it must not
+    /// emit transcript events, side effects or audit entries.
+    pub replay_transcript: Option<String>,
 }
 
 /// Who answers a submitted prompt.
