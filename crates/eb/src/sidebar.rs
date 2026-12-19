@@ -25,6 +25,7 @@ use crate::widgets::*;
 pub enum TaskAction {
     Pin,
     Rename,
+    ContinueSession,
     SaveToWorkspace,
     ShareTask,
     OpenWindow,
@@ -1043,6 +1044,7 @@ fn attach_task_menu(
             TaskAction::Pin,
         ),
         ("Rename…", TaskAction::Rename),
+        ("Continue Session…", TaskAction::ContinueSession),
         ("Share Task", TaskAction::ShareTask),
     ]];
     let mut window_group = vec![("Open in a separate window", TaskAction::OpenWindow)];

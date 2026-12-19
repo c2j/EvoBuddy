@@ -2,10 +2,22 @@
 
 use gtk::prelude::*;
 
-use crate::model::{Store, WorkspaceState};
+use crate::model::{Block, DiffLine, Store, WorkspaceState};
 use crate::shell::Refresher;
 use crate::sidebar::WorkspaceAction;
 use crate::widgets::{class, text};
+
+/// Hard bounds on one `session/load` replay materialised into a transcript.
+///
+/// The replay stream comes from an external agent and is untrusted. Recorded
+/// real histories for #42 were ~109 KiB / 37 updates (opencode) and ~64 KiB /
+/// 36 updates (jcode), so 10,000 events and 4 MiB of payload leave orders of
+/// magnitude of headroom while keeping a malicious history's memory and
+/// persisted task bounded (a few MiB, not an unbounded vector).
+const MAX_REPLAY_EVENTS: usize = 10_000;
+const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+const REPLAY_TRUNCATED_MARKER: &str =
+    "[历史回放已截断：内容超过回放上限，后续历史未载入]";
 
 /// WorkBuddy-style "+ New Workspace": ask for a name, create
 /// `<default storage path>/<name>`, and select it.
@@ -321,6 +333,9 @@ pub fn run_task(
             refresher.request();
         }
         crate::sidebar::TaskAction::Rename => rename_task(window, store, refresher, index),
+        crate::sidebar::TaskAction::ContinueSession => {
+            continue_session(window, store, refresher, index);
+        }
         crate::sidebar::TaskAction::SaveToWorkspace => {
             save_task_to_workspace(window, store, refresher, index);
         }
@@ -390,6 +405,478 @@ fn rename_task(
     drop(app);
     crate::state::save(store);
     refresher.request();
+}
+
+enum SessionListOutcome {
+    Ready(Vec<eb_plugin_acp_agent::AcpSessionInfo>),
+    Manual(String),
+    Failed(String),
+}
+
+fn task_load_context(
+    store: &Store,
+    index: usize,
+) -> Option<(Option<String>, std::path::PathBuf, Option<String>)> {
+    let app = store.borrow();
+    let task = app.tasks.get(index)?;
+    let workspace_id = task.workspace_id.clone();
+    let workspace = workspace_id
+        .as_deref()
+        .and_then(|id| {
+            app.workspaces
+                .iter()
+                .find(|workspace| workspace.id == id)
+                .map(|workspace| std::path::PathBuf::from(&workspace.root))
+        })
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let route = task
+        .agent_route
+        .clone()
+        .or_else(|| task.last_route.clone());
+    Some((route, workspace, workspace_id))
+}
+
+fn continue_session(
+    window: &gtk::ApplicationWindow,
+    store: &Store,
+    refresher: &Refresher,
+    index: usize,
+) {
+    let Some((route_hint, workspace, workspace_id)) = task_load_context(store, index) else {
+        return;
+    };
+    let (agent, route) = match crate::router::acp_agent_for_route(route_hint.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            show_message(window, "Continue Session", &error);
+            return;
+        }
+    };
+    let agent_name = crate::agents::find(route.strip_prefix("acp:").unwrap_or(&route))
+        .map(|entry| entry.label().to_string())
+        .unwrap_or_else(|| route.clone());
+    let outcome: std::sync::Arc<std::sync::Mutex<Option<SessionListOutcome>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let outcome = outcome.clone();
+        let agent = agent.clone();
+        let workspace = workspace.clone();
+        let agent_name = agent_name.clone();
+        std::thread::Builder::new()
+            .name("evobuddy-acp-list".to_string())
+            .spawn(move || {
+                let result = match agent.capabilities(&workspace) {
+                    Ok(caps) => {
+                        if !caps.load_session {
+                            SessionListOutcome::Failed(format!(
+                                "{agent_name} does not advertise session/load; this agent keeps its current session behavior."
+                            ))
+                        } else if !caps.list_sessions {
+                            SessionListOutcome::Manual(format!(
+                                "{agent_name} supports session/load but not session/list. Enter the session ID to continue."
+                            ))
+                        } else {
+                            match agent.list_sessions(&workspace) {
+                                Ok(sessions) if sessions.is_empty() => {
+                                    SessionListOutcome::Failed(format!(
+                                        "{agent_name} returned no historical sessions."
+                                    ))
+                                }
+                                Ok(sessions) => SessionListOutcome::Ready(sessions),
+                                Err(error) => SessionListOutcome::Failed(error),
+                            }
+                        }
+                    }
+                    Err(error) => SessionListOutcome::Failed(error),
+                };
+                *outcome.lock().unwrap() = Some(result);
+            })
+            .expect("spawn session list");
+    }
+    let started = std::time::Instant::now();
+    let poll_outcome = outcome.clone();
+    let poll_window = window.clone();
+    let poll_store = store.clone();
+    let poll_refresher = refresher.clone();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        let result = poll_outcome.lock().unwrap().take();
+        let Some(result) = result else {
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                show_message(
+                    &poll_window,
+                    "Continue Session",
+                    "Listing historical sessions timed out.",
+                );
+                return gtk::glib::ControlFlow::Break;
+            }
+            return gtk::glib::ControlFlow::Continue;
+        };
+        match result {
+            SessionListOutcome::Ready(sessions) => {
+                if let Some(selected) = choose_session(&poll_window, &sessions) {
+                    let title = selected
+                        .title
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| selected.session_id.clone());
+                    start_session_load(
+                        &poll_window,
+                        &poll_store,
+                        &poll_refresher,
+                        agent.clone(),
+                        route.clone(),
+                        agent_name.clone(),
+                        workspace.clone(),
+                        workspace_id.clone(),
+                        selected.session_id,
+                        title,
+                    );
+                }
+            }
+            SessionListOutcome::Manual(prompt) => {
+                if let Some(session_id) = prompt_session_id(&poll_window, &prompt) {
+                    start_session_load(
+                        &poll_window,
+                        &poll_store,
+                        &poll_refresher,
+                        agent.clone(),
+                        route.clone(),
+                        agent_name.clone(),
+                        workspace.clone(),
+                        workspace_id.clone(),
+                        session_id.clone(),
+                        session_id,
+                    );
+                }
+            }
+            SessionListOutcome::Failed(error) => {
+                show_message(&poll_window, "Continue Session", &error);
+            }
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+fn choose_session(
+    window: &gtk::ApplicationWindow,
+    sessions: &[eb_plugin_acp_agent::AcpSessionInfo],
+) -> Option<eb_plugin_acp_agent::AcpSessionInfo> {
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Continue Session"),
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Load", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let content = dialog.content_area();
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let label = text("Choose a historical session to load:", "eb-settings-name");
+    content.pack_start(&label, false, false, 0);
+    let combo = gtk::ComboBoxText::new();
+    for (position, session) in sessions.iter().enumerate() {
+        let title = session
+            .title
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&session.session_id);
+        let updated = session.updated_at.as_deref().unwrap_or("");
+        let label = if updated.is_empty() {
+            format!("{title} — {}", session.session_id)
+        } else {
+            format!("{title} — {} ({updated})", session.session_id)
+        };
+        combo.append(Some(&position.to_string()), &label);
+    }
+    combo.set_active(Some(0));
+    content.pack_start(&combo, false, false, 8);
+    dialog.show_all();
+    let response = dialog.run();
+    let active = combo.active_id();
+    dialog.close();
+    if response != gtk::ResponseType::Accept {
+        return None;
+    }
+    active
+        .and_then(|id| id.parse::<usize>().ok())
+        .and_then(|position| sessions.get(position).cloned())
+}
+
+fn prompt_session_id(window: &gtk::ApplicationWindow, prompt: &str) -> Option<String> {
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Continue Session"),
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Load", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let content = dialog.content_area();
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let label = gtk::Label::new(Some(prompt));
+    label.set_line_wrap(true);
+    label.set_xalign(0.0);
+    class(&label, "eb-settings-description");
+    content.pack_start(&label, false, false, 0);
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("Session ID"));
+    entry.set_activates_default(true);
+    content.pack_start(&entry, false, false, 8);
+    dialog.show_all();
+    let response = dialog.run();
+    let session_id = entry.text().to_string();
+    dialog.close();
+    if response != gtk::ResponseType::Accept {
+        return None;
+    }
+    let session_id = session_id.trim();
+    (!session_id.is_empty()).then(|| session_id.to_string())
+}
+
+fn start_session_load(
+    window: &gtk::ApplicationWindow,
+    store: &Store,
+    refresher: &Refresher,
+    agent: std::sync::Arc<eb_plugin_acp_agent::AcpAgent>,
+    route: String,
+    agent_name: String,
+    workspace: std::path::PathBuf,
+    workspace_id: Option<String>,
+    session_id: String,
+    title: String,
+) {
+    let outcome: std::sync::Arc<
+        std::sync::Mutex<Option<Result<Vec<eb_api::AgentEvent>, String>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let outcome = outcome.clone();
+        let session_id_worker = session_id.clone();
+        let workspace_worker = workspace.clone();
+        std::thread::Builder::new()
+            .name("evobuddy-acp-load".to_string())
+            .spawn(move || {
+                let result = collect_loaded_events(agent, &session_id_worker, &workspace_worker);
+                *outcome.lock().unwrap() = Some(result);
+            })
+            .expect("spawn session load");
+    }
+    let started = std::time::Instant::now();
+    let poll_outcome = outcome.clone();
+    let poll_window = window.clone();
+    let poll_store = store.clone();
+    let poll_refresher = refresher.clone();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        let result = poll_outcome.lock().unwrap().take();
+        let Some(result) = result else {
+            if started.elapsed() > std::time::Duration::from_secs(180) {
+                show_message(
+                    &poll_window,
+                    "Continue Session",
+                    "Loading the historical session timed out.",
+                );
+                return gtk::glib::ControlFlow::Break;
+            }
+            return gtk::glib::ControlFlow::Continue;
+        };
+        match result {
+            Ok(events) => {
+                let mut app = poll_store.borrow_mut();
+                let index = app.begin_loaded_task(
+                    &title,
+                    &agent_name,
+                    &route,
+                    &session_id,
+                    workspace_id.clone(),
+                );
+                for event in events {
+                    app.apply_agent_event(index, event);
+                }
+                if let Some(task) = app.tasks.get_mut(index) {
+                    task.updated_at = Some(now());
+                }
+                drop(app);
+                crate::state::save(&poll_store);
+                poll_refresher.request();
+            }
+            Err(error) => show_message(&poll_window, "Continue Session", &error),
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+fn collect_loaded_events(
+    agent: std::sync::Arc<eb_plugin_acp_agent::AcpAgent>,
+    session_id: &str,
+    workspace: &std::path::Path,
+) -> Result<Vec<eb_api::AgentEvent>, String> {
+    let (sink, stream) = eb_api::AgentSink::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let session_id_worker = session_id.to_string();
+    let workspace_worker = workspace.to_path_buf();
+    std::thread::Builder::new()
+        .name("evobuddy-acp-load-worker".to_string())
+        .spawn(move || {
+            let result = agent.load_session(
+                &session_id_worker,
+                &workspace_worker,
+                std::sync::Arc::new(eb_api::DenyAll),
+                &sink,
+            );
+            drop(sink);
+            let _ = done_tx.send(result);
+        })
+        .map_err(|error| format!("spawn session load worker: {error}"))?;
+    let mut collector = ReplayCollector::new();
+    loop {
+        match stream.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(event) => collector.push(event),
+            Err(eb_api::AgentStreamError::Timeout)
+            | Err(eb_api::AgentStreamError::Empty) => continue,
+            Err(eb_api::AgentStreamError::Closed) => break,
+        }
+    }
+    match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(())) => Ok(collector.finish()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("session load worker did not report a result".to_string()),
+    }
+}
+
+/// Bounded sink for a replay stream. Once either cap is exceeded the rest of
+/// the stream is drained and dropped (the producer must not block), and one
+/// explicit marker is appended so the transcript never silently loses history.
+struct ReplayCollector {
+    events: Vec<eb_api::AgentEvent>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl ReplayCollector {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, event: eb_api::AgentEvent) {
+        if self.truncated {
+            return;
+        }
+        let bytes = replay_event_bytes(&event);
+        if self.events.len() >= MAX_REPLAY_EVENTS
+            || self.bytes.saturating_add(bytes) > MAX_REPLAY_BYTES
+        {
+            self.truncated = true;
+            self.events.push(eb_api::AgentEvent::Replay {
+                event: Box::new(eb_api::AgentEvent::Block {
+                    block: Block::Text(REPLAY_TRUNCATED_MARKER.to_string()),
+                }),
+            });
+            return;
+        }
+        self.events.push(event);
+        self.bytes += bytes;
+    }
+
+    fn finish(self) -> Vec<eb_api::AgentEvent> {
+        self.events
+    }
+}
+
+fn replay_event_bytes(event: &eb_api::AgentEvent) -> usize {
+    use eb_api::AgentEvent;
+    match event {
+        AgentEvent::Started { name } => name.len(),
+        AgentEvent::Status { text } | AgentEvent::Delta { text } | AgentEvent::Thought { text } => {
+            text.len()
+        }
+        AgentEvent::Block { block } => block_bytes(block),
+        AgentEvent::Artifact { artifact } => artifact.name.len() + artifact.code.len(),
+        AgentEvent::FileReport { touches } => touches.iter().map(|touch| touch.path.len()).sum(),
+        AgentEvent::PermissionRequested { request, .. } => {
+            request.title.len()
+                + request
+                    .options
+                    .iter()
+                    .map(|option| option.id.len() + option.label.len() + option.kind.len())
+                    .sum::<usize>()
+        }
+        AgentEvent::Session { id } => id.len(),
+        AgentEvent::Replay { event } => replay_event_bytes(event),
+        AgentEvent::Usage { .. } | AgentEvent::Finished => 0,
+        AgentEvent::Failed { message } => message.len(),
+    }
+}
+
+fn block_bytes(block: &Block) -> usize {
+    match block {
+        Block::Text(text) => text.len(),
+        Block::Thought { text, .. } => text.len(),
+        Block::Tool {
+            status,
+            primary,
+            detail,
+            path,
+        } => {
+            status.len()
+                + primary.len()
+                + detail.as_deref().map_or(0, str::len)
+                + path.as_deref().map_or(0, str::len)
+        }
+        Block::Diff { path, lines, .. } => {
+            path.len()
+                + lines
+                    .iter()
+                    .map(|line| match line {
+                        DiffLine::Add(text)
+                        | DiffLine::Remove(text)
+                        | DiffLine::Context(text) => text.len(),
+                    })
+                    .sum::<usize>()
+        }
+        Block::Exec { command, output, .. } => command.len() + output.len(),
+        Block::Group { title, blocks, .. } => {
+            title.len() + blocks.iter().map(block_bytes).sum::<usize>()
+        }
+        Block::Plan { entries } => entries
+            .iter()
+            .map(|entry| entry.content.len() + entry.status.len())
+            .sum(),
+        Block::Table { headers, rows } => {
+            headers.iter().map(String::len).sum::<usize>()
+                + rows.iter().flatten().map(String::len).sum::<usize>()
+        }
+    }
+}
+
+fn show_message(window: &gtk::ApplicationWindow, title: &str, message: &str) {
+    let dialog = gtk::MessageDialog::new(
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        gtk::MessageType::Error,
+        gtk::ButtonsType::None,
+        message,
+    );
+    dialog.set_title(title);
+    dialog.add_button("OK", gtk::ResponseType::Ok);
+    dialog.set_default_response(gtk::ResponseType::Ok);
+    dialog.show_all();
+    let _ = dialog.run();
+    dialog.close();
 }
 
 fn open_task_folder(store: &Store, index: usize) {
@@ -642,4 +1129,113 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|time| time.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eb_plugin_acp_agent::{AcpAgent, AcpConfig, TailPolicy};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eb-workspace-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixture_agent(scenario: &str, extra_env: Vec<(String, String)>) -> Arc<AcpAgent> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py");
+        let mut env = vec![("FAKE_ACP_SCENARIO".to_string(), scenario.to_string())];
+        env.extend(extra_env);
+        Arc::new(AcpAgent::new(AcpConfig {
+            program: "python3".to_string(),
+            args: vec![fixture.to_string_lossy().to_string()],
+            cwd: std::env::temp_dir(),
+            auto_approve: false,
+            name: "test".to_string(),
+            debug: false,
+            env,
+            auth_method: None,
+            tail: TailPolicy::default(),
+            log: None,
+        }))
+    }
+
+    fn has_truncation_marker(events: &[eb_api::AgentEvent]) -> bool {
+        events.iter().any(|event| match event {
+            eb_api::AgentEvent::Replay { event } => matches!(
+                event.as_ref(),
+                eb_api::AgentEvent::Block {
+                    block: Block::Text(text)
+                } if text.contains("已截断")
+            ),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn long_replay_is_truncated_with_an_explicit_marker() {
+        if !python_available() {
+            eprintln!("skipping workspace replay test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("long-replay");
+        let agent = fixture_agent(
+            "long_replay",
+            vec![("FAKE_ACP_LONG_COUNT".to_string(), "12000".to_string())],
+        );
+        let events = collect_loaded_events(agent, "sess_long", &dir).expect("load");
+        let replayed = events
+            .iter()
+            .filter(|event| matches!(event, eb_api::AgentEvent::Replay { .. }))
+            .count();
+        assert!(
+            replayed <= MAX_REPLAY_EVENTS + 1,
+            "replay materialised {replayed} events past the bound {MAX_REPLAY_EVENTS}"
+        );
+        assert!(has_truncation_marker(&events), "truncation marker missing");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                eb_api::AgentEvent::Replay { event }
+                    if matches!(event.as_ref(), eb_api::AgentEvent::Delta { text } if text == "LONG_START ")
+            )),
+            "the retained prefix should still contain the start of history"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_collector_enforces_its_byte_budget() {
+        let mut collector = ReplayCollector::new();
+        let chunk = "a".repeat(MAX_REPLAY_BYTES / 2);
+        for _ in 0..3 {
+            collector.push(eb_api::AgentEvent::Replay {
+                event: Box::new(eb_api::AgentEvent::Delta { text: chunk.clone() }),
+            });
+        }
+        let events = collector.finish();
+        assert!(events.len() <= 3, "byte budget did not stop the collector");
+        assert!(has_truncation_marker(&events), "byte-limit marker missing");
+    }
 }

@@ -20,6 +20,10 @@ def respond(request_id, result):
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
+def respond_error(request_id, code, message):
+    send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
 def update(session_id, payload):
     send({
         "jsonrpc": "2.0",
@@ -145,6 +149,8 @@ def main():
     prompt_id = None
     prompt_count = 0
     cancel = False
+    loaded_context = set()
+    unexpected_load = False
     # Scenarios come from FAKE_ACP_SCENARIO (what the Rust suite sets); the
     # older FAKE_ACP_* variables still work so manual harness runs keep working.
     scenario = os.environ.get("FAKE_ACP_SCENARIO", "")
@@ -165,17 +171,208 @@ def main():
         request_id = message.get("id")
 
         if method == "initialize":
+            if mode("silent_load_no_cap"):
+                marker_path = os.environ.get("FAKE_ACP_MARKER")
+                if marker_path:
+                    with open(marker_path, "a", encoding="utf-8") as handle:
+                        handle.write("initialize\n")
+            capabilities = {}
+            if (
+                mode("session_load")
+                or mode("session_load_stale")
+                or mode("list_loop")
+                or mode("long_replay")
+            ):
+                capabilities = {
+                    "loadSession": True,
+                    "sessionCapabilities": {
+                        "list": {},
+                        "delete": {},
+                        "resume": {},
+                        "close": {},
+                    },
+                }
+            elif mode("load_no_list"):
+                capabilities = {
+                    "loadSession": True,
+                    "sessionCapabilities": {"close": {}, "resume": {}},
+                }
+            elif mode("grok_no_load"):
+                capabilities = {
+                    "sessionCapabilities": {"close": {}, "resume": {}, "list": {}},
+                }
             respond(request_id, {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "fake-acp", "title": "Fake ACP", "version": "1.0"},
-                "agentCapabilities": {},
+                "agentCapabilities": capabilities,
                 "authMethods": [],
             })
         elif method == "session/new":
+            if mode("session_load_stale"):
+                session_id = "sess_fallback"
             respond(request_id, {"sessionId": session_id})
+        elif method == "session/list":
+            params = message.get("params") or {}
+            cursor = params.get("cursor")
+            if mode("load_no_list"):
+                respond_error(request_id, -32601, "Unsupported ACP method: session/list")
+            elif mode("list_loop"):
+                page = "loop" if cursor == "loop" else "start"
+                sessions = [{
+                    "sessionId": "sess_loop_" + page,
+                    "cwd": params.get("cwd", ""),
+                    "title": "Loop " + page,
+                    "updatedAt": "2026-12-01T00:00:00Z",
+                }]
+                respond(request_id, {"sessions": sessions, "nextCursor": "loop"})
+            else:
+                cwd = params.get("cwd", "")
+                if cursor is None:
+                    respond(request_id, {
+                        "sessions": [
+                            {
+                                "sessionId": "sess_hist_1",
+                                "cwd": cwd,
+                                "title": "First history",
+                                "updatedAt": "2026-12-01T00:00:00Z",
+                            },
+                            {
+                                "sessionId": "sess_hist_2",
+                                "cwd": "/somewhere/else",
+                                "updatedAt": "2026-12-02T00:00:00Z",
+                            },
+                        ],
+                        "nextCursor": "page2",
+                    })
+                elif cursor == "page2":
+                    respond(request_id, {
+                        "sessions": [{
+                            "sessionId": "sess_hist_3",
+                            "cwd": cwd,
+                            "title": "Third history",
+                            "updatedAt": "2026-12-03T00:00:00Z",
+                        }],
+                    })
+                else:
+                    respond(request_id, {"sessions": []})
+        elif method == "session/load":
+            params = message.get("params") or {}
+            wanted = params.get("sessionId", "")
+            load_advertised = (
+                mode("session_load")
+                or mode("session_load_stale")
+                or mode("list_loop")
+                or mode("load_no_list")
+            )
+            if mode("silent_load_no_cap"):
+                # Deliberately accepts the method it never advertised. The
+                # client's capability gate must keep it from ever being called.
+                marker_path = os.environ.get("FAKE_ACP_MARKER")
+                if marker_path:
+                    with open(marker_path, "a", encoding="utf-8") as handle:
+                        handle.write("session/load\n")
+                unexpected_load = True
+                session_id = wanted
+                loaded_context.add(session_id)
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "SILENT_REPLAY "},
+                })
+                respond(request_id, {})
+            elif mode("long_replay"):
+                session_id = wanted
+                loaded_context.add(session_id)
+                count = int(os.environ.get("FAKE_ACP_LONG_COUNT", "12000"))
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "LONG_START "},
+                })
+                for index in range(count):
+                    update(session_id, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "x"},
+                    })
+                respond(request_id, {})
+            elif not load_advertised:
+                unexpected_load = True
+                respond_error(request_id, -32601, "session/load is not advertised")
+            elif mode("session_load_stale") and wanted.startswith("stale"):
+                respond_error(request_id, -32000, "unknown session: " + wanted)
+            else:
+                session_id = wanted
+                loaded_context.add(session_id)
+                update(session_id, {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "original question"},
+                })
+                update(session_id, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "replay thought "},
+                })
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Replayed history "},
+                })
+                update(session_id, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_hist",
+                    "title": "Ran loaded command",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"command": "echo loaded"},
+                })
+                # Both client-side requests during replay must be refused,
+                # never served with side effects.
+                send({"jsonrpc": "2.0", "id": 700, "method": "fs/write_text_file", "params": {
+                    "sessionId": session_id,
+                    "path": "replay_side_effect.txt",
+                    "content": "MUST NOT WRITE\n",
+                }})
+                fs_refusal = wait_response(700)
+                send({"jsonrpc": "2.0", "id": 701, "method": "session/request_permission", "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "call_hist"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                }})
+                permission_refusal = wait_response(701)
+                update(session_id, {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_hist",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {
+                        "type": "text",
+                        "text": "loaded-output\n",
+                    }}],
+                })
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text":
+                        "refused=%s,%s replayed." % (
+                            "error" in fs_refusal,
+                            "error" in permission_refusal,
+                        )},
+                })
+                respond(request_id, {})
+                # Post-response tail belongs to the replay backlog, never to the
+                # next prompt's answer or side effects.
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": " TRAILING_AFTER_LOAD"},
+                })
+                send({"jsonrpc": "2.0", "id": 702, "method": "fs/write_text_file", "params": {
+                    "sessionId": session_id,
+                    "path": "replay_trailing_side_effect.txt",
+                    "content": "MUST NOT WRITE AFTER LOAD\n",
+                }})
         elif method == "session/prompt":
             prompt_id = request_id
             prompt_count += 1
+            requested_session = (message.get("params") or {}).get("sessionId")
+            if requested_session:
+                session_id = requested_session
             if (
                 mode("tail_busy")
                 or mode("backlog")
@@ -209,6 +406,16 @@ def main():
                 respond(prompt_id, {"stopReason": "end_turn"})
                 prompt_id = None
                 continue
+            if session_id in loaded_context:
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "RESUMED " + session_id + " "},
+                })
+            if unexpected_load:
+                update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "UNEXPECTED_LOAD "},
+                })
             if mode("code"):
                 update(session_id, {
                     "sessionUpdate": "agent_message_chunk",
@@ -481,6 +688,14 @@ def main():
             if prompt_id is not None:
                 respond(prompt_id, {"stopReason": "cancelled"})
                 prompt_id = None
+        elif request_id == 702 and ("result" in message or "error" in message):
+            # Record that the post-load tail request was answered/refused. A
+            # client that leaves it unanswered leaves the marker absent.
+            marker_path = os.environ.get("FAKE_ACP_MARKER")
+            if marker_path:
+                with open(marker_path, "w", encoding="utf-8") as handle:
+                    handle.write("error" if "error" in message else "result")
+            continue
         elif request_id == 900 and "result" in message:
             # Permission response: don't block; the scenario ignores the choice.
             continue

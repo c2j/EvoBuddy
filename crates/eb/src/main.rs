@@ -873,6 +873,7 @@ fn build_ui(application: &gtk::Application) {
                     },
                 ],
                 session_id: None,
+                acp_session_id: None,
                 workspace_id: None,
                 usage: None,
             });

@@ -467,6 +467,26 @@ pub fn set_custom(config: CustomConfig) -> Result<(), String> {
     }
 }
 
+/// The cached ACP agent for a task route (or the configured ACP agent when
+/// `route` is `None` and the default route is ACP). Returns the agent and its
+/// canonical `acp:<id>` route.
+pub fn acp_agent_for_route(
+    route: Option<&str>,
+) -> Result<(Arc<AcpAgent>, String), String> {
+    let router = router().ok_or("agent router is not installed yet")?;
+    let config = router.config();
+    let entry = match route {
+        Some(route) => acp_route_entry(route)
+            .ok_or_else(|| format!("{route} is not an ACP agent route"))?,
+        None if config.default == DefaultRoute::Acp => agents::find(&config.acp)
+            .filter(|entry| entry.selectable())
+            .unwrap_or_else(agents::default_entry),
+        None => return Err("current agent route is not an ACP agent".into()),
+    };
+    let canonical = format!("acp:{}", entry.id());
+    Ok((router.acp_source(entry), canonical))
+}
+
 pub fn current() -> RouterConfig {
     router().map(|router| router.config()).unwrap_or_else(load)
 }

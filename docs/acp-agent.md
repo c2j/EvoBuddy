@@ -365,8 +365,17 @@ JSON-RPC 生命周期：
   被 provider 故障挡住（`EVOBUDDY_ACP_LOG` 抓一条成功轮即可判定）。因此这条路径留了
   两层兜底：`idle` 后先等 `tail.first` 再落终态，探针里一旦来了正文就交回
   `tail.quiet`（40s）窗口；最坏情况退回"和修复前一样长"，不会更短。
-- 不支持 `session/load`/`session/list`/`session/resume`；一次 app 运行一个活动
-  session，重启后由 agent 自己持久化。
+- 续接历史会话仅在 `initialize` 声明能力时开放：`loadSession` 存在才发送
+  `session/load`，`sessionCapabilities.list` 存在才发送 `session/list`；无
+  `loadSession` 的 agent（如 grok）保持原行为，不会收到这两个方法。
+  任务菜单「Continue Session…」显式载入历史会话时，回放更新经 `map_update` 包装为
+  `AgentEvent::Replay`，只写入转录，不触发文件/权限/审计副作用；重启或切换
+  workspace 的自动续接会丢弃回放（`Discard`），失败则回退新建 session。
+  **jcode 限制**：jcode 声明 `loadSession` 但未实现 `session/list`（返回
+  `-32601`），因此 UI 不伪造列表，改为手动输入 session ID；也不解析 jcode
+  私有的本地会话文件。`session/resume`/`session/delete`/`session/close` 未接；
+  同一 agent 路由仍只有一个活动 ACP session 槽位，多个任务共享该槽位时会按任务
+  记录的 session ID 重新 `session/load`。
 - 只发送 text prompt；图片/resource/embedded context 还没接。
 - 工具块的进度更新只在完成时落成 Block；进行中主要靠状态行。
 - 没有客户端 fs/terminal 能力，agent 必须用自己的工具访问工作区。
