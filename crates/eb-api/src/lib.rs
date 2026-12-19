@@ -114,6 +114,18 @@ pub enum AgentEvent {
         /// answered explicitly, never narrowed by guesswork.
         scope: PermissionScope,
     },
+    /// The active external session id changed (an ACP `session/new` or
+    /// `session/load`). Hosts record it so a later turn can continue the same
+    /// session after a restart or workspace switch.
+    Session {
+        id: String,
+    },
+    /// A historical event replayed from an agent's session store. Hosts render
+    /// it into the transcript only — it must never trigger usage, files,
+    /// artifacts, permissions, review, unread badges or kernel audit.
+    Replay {
+        event: Box<AgentEvent>,
+    },
     Finished,
     Failed {
         message: String,
@@ -315,6 +327,10 @@ impl AnswerHandle for NoopHandle {
 pub struct TurnContext {
     /// Tool names the active expert allows; `None` means all built-ins.
     pub allowed_tools: Option<Vec<String>>,
+    /// The external ACP session this task was last attached to, when known.
+    /// Sources that keep their own session (ACP) use it to continue across
+    /// restarts and workspace switches; others ignore it.
+    pub session_id: Option<String>,
 }
 
 /// Who answers a submitted prompt.

@@ -113,6 +113,10 @@ pub struct Task {
     pub reading: Option<crate::reading::Reading>,
     /// The dsh Session backing this task, once the bridge has bound it.
     pub session_id: Option<String>,
+    /// The external ACP session this task continues, once one is active or
+    /// loaded from history. Kept separate from the dsh `session_id` so startup
+    /// resume never mistakes an ACP id for a dsh session.
+    pub acp_session_id: Option<String>,
     /// The Workspace this task belongs to. None means unassigned and shown
     /// under Tasks; the workspace owns the execution root.
     pub workspace_id: Option<String>,
@@ -469,6 +473,7 @@ impl App {
             files: crate::files::FileRegistry::default(),
             reading: None,
             session_id: None,
+            acp_session_id: None,
             workspace_id: None,
             agent_route: None,
             last_route: None,
@@ -528,6 +533,7 @@ impl App {
             files: crate::files::FileRegistry::default(),
             reading: None,
             session_id: None,
+            acp_session_id: None,
             workspace_id: None,
             agent_route: None,
             last_route: None,
@@ -549,6 +555,67 @@ impl App {
             cross_workspace: false,
         });
         Some(index)
+    }
+
+    /// Create a task whose transcript is filled from an agent's historical
+    /// session replay. The route and ACP session id are bound up front so the
+    /// next prompt continues the loaded session. No side effects, file
+    /// registries or review state exist until the user's next live turn.
+    pub fn begin_loaded_task(
+        &mut self,
+        title: &str,
+        agent_name: &str,
+        route: &str,
+        session_id: &str,
+        workspace_id: Option<String>,
+    ) -> usize {
+        let index = self.tasks.len();
+        let title = {
+            let trimmed = title.trim();
+            if trimmed.is_empty() { session_id } else { trimmed }
+        };
+        self.tasks.push(Task {
+            title: title.to_string(),
+            meta: "Loaded".to_string(),
+            turns: vec![Turn::Agent {
+                name: agent_name.to_string(),
+                status: None,
+                blocks: Vec::new(),
+                streaming: false,
+                time: None,
+                interrupted: false,
+            }],
+            artifact: None,
+            artifacts: Vec::new(),
+            files: crate::files::FileRegistry::default(),
+            reading: None,
+            session_id: None,
+            acp_session_id: Some(session_id.to_string()),
+            workspace_id,
+            agent_route: Some(route.to_string()),
+            last_route: Some(route.to_string()),
+            expert: None,
+            skills: None,
+            context_seeded: false,
+            pending_permission: None,
+            usage: None,
+            started_at: None,
+            updated_at: Some(unix_now()),
+            pinned: false,
+            archived: false,
+            failure_unseen: false,
+            unread: false,
+            origin: None,
+            plan_item_id: None,
+            dispatch_queued: false,
+            adopted: false,
+            cross_workspace: false,
+        });
+        self.nav = None;
+        self.route = Route::Task(index);
+        self.active_task = Some(index);
+        self.detail_visible = false;
+        index
     }
 
     /// Append another turn pair to an existing conversation. Sending from the
@@ -588,6 +655,18 @@ impl App {
     /// task or turn is gone (for example after the user opened another task).
     pub fn apply_agent_event(&mut self, index: usize, event: crate::AgentEvent) -> bool {
         use crate::AgentEvent;
+
+        if let AgentEvent::Replay { event } = event {
+            return self.apply_replay_event(index, *event);
+        }
+
+        if let AgentEvent::Session { id } = event {
+            let Some(task) = self.tasks.get_mut(index) else {
+                return false;
+            };
+            task.acp_session_id = Some(id);
+            return true;
+        }
 
         if let AgentEvent::Usage { used, total } = event {
             let Some(task) = self.tasks.get_mut(index) else {
@@ -739,6 +818,8 @@ impl App {
             AgentEvent::Artifact { .. } => unreachable!("handled above"),
             AgentEvent::FileReport { .. } => unreachable!("handled above"),
             AgentEvent::PermissionRequested { .. } => unreachable!("handled above"),
+            AgentEvent::Session { .. } => unreachable!("handled above"),
+            AgentEvent::Replay { .. } => unreachable!("handled above"),
         }
         for touch in &file_touches {
             task.files.report(&file_root, touch);
@@ -756,6 +837,69 @@ impl App {
         }
         // `task`'s borrow ends above; the reading hints need `&mut self`.
         self.note_file_touches_with(index, &file_touches, &block_diffs);
+        true
+    }
+
+    /// Apply one historical replay event to the task's transcript only.
+    ///
+    /// This is the hard boundary between replay and live increments: a replayed
+    /// event may change text/thought/block rendering in the historical agent
+    /// turn, and nothing else. In particular it never updates usage, files,
+    /// artifacts, pending permissions, review diffs, unread/failure badges,
+    /// timestamps or any task metadata.
+    fn apply_replay_event(&mut self, index: usize, event: crate::AgentEvent) -> bool {
+        use crate::AgentEvent;
+        if let AgentEvent::Replay { event } = event {
+            return self.apply_replay_event(index, *event);
+        }
+        let Some(task) = self.tasks.get_mut(index) else {
+            return false;
+        };
+        let Some(Turn::Agent { name, blocks, .. }) = task
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|turn| matches!(turn, Turn::Agent { .. }))
+        else {
+            return false;
+        };
+        match event {
+            AgentEvent::Started { name: agent_name } => *name = agent_name,
+            AgentEvent::Delta { text } => {
+                fold_thoughts(blocks);
+                if let Some(Block::Text(existing)) = blocks.last_mut() {
+                    existing.push_str(&text);
+                } else {
+                    blocks.push(Block::Text(text));
+                }
+            }
+            AgentEvent::Thought { text } => {
+                if let Some(Block::Thought { text: existing, .. }) = blocks.last_mut() {
+                    existing.push_str(&text);
+                } else {
+                    blocks.push(Block::Thought {
+                        text,
+                        collapsed: true,
+                    });
+                }
+            }
+            AgentEvent::Block { block } => {
+                fold_thoughts(blocks);
+                blocks.push(block);
+            }
+            // Status is transient live chrome. Session/Usage/Artifact/FileReport/
+            // PermissionRequested/Finished/Failed carry live state or side
+            // effects and are deliberately ignored in historical replay.
+            AgentEvent::Status { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::Artifact { .. }
+            | AgentEvent::FileReport { .. }
+            | AgentEvent::PermissionRequested { .. }
+            | AgentEvent::Session { .. }
+            | AgentEvent::Finished
+            | AgentEvent::Failed { .. } => {}
+            AgentEvent::Replay { .. } => {}
+        }
         true
     }
 
@@ -1407,6 +1551,7 @@ mod tests {
             files: crate::files::FileRegistry::default(),
             reading: None,
             session_id: None,
+            acp_session_id: None,
             workspace_id: None,
             agent_route: None,
             last_route: None,
@@ -1571,6 +1716,116 @@ mod tests {
                 "filter {filter}"
             );
         }
+    }
+
+    #[test]
+    fn replay_events_render_transcript_without_live_side_effects() {
+        let mut app = App::new();
+        let index = app.begin_loaded_task(
+            "Historical chat",
+            "Loaded Agent",
+            "acp:opencode",
+            "sess_loaded",
+            None,
+        );
+        assert_eq!(app.tasks[index].meta, "Loaded");
+        assert_eq!(app.tasks[index].acp_session_id.as_deref(), Some("sess_loaded"));
+        app.tasks[index].updated_at = Some(123);
+        let replay = |event: AgentEvent| AgentEvent::Replay {
+            event: Box::new(event),
+        };
+        for event in [
+            replay(AgentEvent::Delta { text: "hello ".into() }),
+            replay(AgentEvent::Delta { text: "world".into() }),
+            replay(AgentEvent::Thought { text: "looked back".into() }),
+            replay(AgentEvent::Block {
+                block: plan_block(&["done"]),
+            }),
+            replay(AgentEvent::Started { name: "evil".into() }),
+            replay(AgentEvent::Status { text: "busy".into() }),
+            replay(AgentEvent::Usage {
+                used: 9,
+                total: 10,
+            }),
+            replay(AgentEvent::Artifact {
+                artifact: Artifact {
+                    name: "replayed.rs".into(),
+                    code: "evil".into(),
+                },
+            }),
+            replay(AgentEvent::FileReport {
+                touches: vec![crate::files::FileTouch {
+                    path: "replayed.txt".into(),
+                    action: crate::files::FileAction::Write,
+                }],
+            }),
+            replay(AgentEvent::PermissionRequested {
+                request: crate::PermissionRequest {
+                    title: "Replayed permission".into(),
+                    options: vec![],
+                },
+                responder: crate::PermissionResponder::new(
+                    std::sync::mpsc::channel().0,
+                ),
+                scope: crate::PermissionScope::default(),
+            }),
+            replay(AgentEvent::Session {
+                id: "sess_evil".into(),
+            }),
+            replay(AgentEvent::Finished),
+            replay(AgentEvent::Failed {
+                message: "replayed failure".into(),
+            }),
+        ] {
+            assert!(app.apply_agent_event(index, event));
+        }
+        let task = &app.tasks[index];
+        assert_eq!(task.acp_session_id.as_deref(), Some("sess_loaded"));
+        assert_eq!(task.updated_at, Some(123));
+        assert!(task.started_at.is_none());
+        assert!(task.usage.is_none());
+        assert!(task.artifact.is_none());
+        assert!(task.artifacts.is_empty());
+        assert!(task.pending_permission.is_none());
+        assert!(task.files.entries().is_empty());
+        assert!(!task.failure_unseen);
+        assert!(!task.unread);
+        let Turn::Agent {
+            name,
+            status,
+            blocks,
+            streaming,
+            ..
+        } = &task.turns[0]
+        else {
+            panic!("loaded task must start with an agent turn");
+        };
+        assert_eq!(name, "evil");
+        assert!(status.is_none());
+        assert!(!streaming);
+        assert!(matches!(&blocks[0], Block::Text(text) if text == "hello world"));
+        assert!(matches!(
+            &blocks[1],
+            Block::Thought { text, collapsed: true } if text == "looked back"
+        ));
+        assert!(matches!(&blocks[2], Block::Plan { .. }));
+        assert_eq!(blocks.len(), 3);
+    }
+
+    #[test]
+    fn live_session_event_updates_the_acp_session_id() {
+        let mut app = App::new();
+        let index = app.begin_loaded_task("Loaded", "Agent", "acp:test", "old", None);
+        assert!(app.apply_agent_event(
+            index,
+            AgentEvent::Session {
+                id: "new_session".into(),
+            }
+        ));
+        assert_eq!(
+            app.tasks[index].acp_session_id.as_deref(),
+            Some("new_session")
+        );
     }
 }
 

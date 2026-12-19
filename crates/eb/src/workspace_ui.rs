@@ -321,6 +321,9 @@ pub fn run_task(
             refresher.request();
         }
         crate::sidebar::TaskAction::Rename => rename_task(window, store, refresher, index),
+        crate::sidebar::TaskAction::ContinueSession => {
+            continue_session(window, store, refresher, index);
+        }
         crate::sidebar::TaskAction::SaveToWorkspace => {
             save_task_to_workspace(window, store, refresher, index);
         }
@@ -390,6 +393,369 @@ fn rename_task(
     drop(app);
     crate::state::save(store);
     refresher.request();
+}
+
+enum SessionListOutcome {
+    Ready(Vec<eb_plugin_acp_agent::AcpSessionInfo>),
+    Manual(String),
+    Failed(String),
+}
+
+fn task_load_context(
+    store: &Store,
+    index: usize,
+) -> Option<(Option<String>, std::path::PathBuf, Option<String>)> {
+    let app = store.borrow();
+    let task = app.tasks.get(index)?;
+    let workspace_id = task.workspace_id.clone();
+    let workspace = workspace_id
+        .as_deref()
+        .and_then(|id| {
+            app.workspaces
+                .iter()
+                .find(|workspace| workspace.id == id)
+                .map(|workspace| std::path::PathBuf::from(&workspace.root))
+        })
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let route = task
+        .agent_route
+        .clone()
+        .or_else(|| task.last_route.clone());
+    Some((route, workspace, workspace_id))
+}
+
+fn continue_session(
+    window: &gtk::ApplicationWindow,
+    store: &Store,
+    refresher: &Refresher,
+    index: usize,
+) {
+    let Some((route_hint, workspace, workspace_id)) = task_load_context(store, index) else {
+        return;
+    };
+    let (agent, route) = match crate::router::acp_agent_for_route(route_hint.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            show_message(window, "Continue Session", &error);
+            return;
+        }
+    };
+    let agent_name = crate::agents::find(route.strip_prefix("acp:").unwrap_or(&route))
+        .map(|entry| entry.label().to_string())
+        .unwrap_or_else(|| route.clone());
+    let outcome: std::sync::Arc<std::sync::Mutex<Option<SessionListOutcome>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let outcome = outcome.clone();
+        let agent = agent.clone();
+        let workspace = workspace.clone();
+        let agent_name = agent_name.clone();
+        std::thread::Builder::new()
+            .name("evobuddy-acp-list".to_string())
+            .spawn(move || {
+                let result = match agent.capabilities(&workspace) {
+                    Ok(caps) => {
+                        if !caps.load_session {
+                            SessionListOutcome::Failed(format!(
+                                "{agent_name} does not advertise session/load; this agent keeps its current session behavior."
+                            ))
+                        } else if !caps.list_sessions {
+                            SessionListOutcome::Manual(format!(
+                                "{agent_name} supports session/load but not session/list. Enter the session ID to continue."
+                            ))
+                        } else {
+                            match agent.list_sessions(&workspace) {
+                                Ok(sessions) if sessions.is_empty() => {
+                                    SessionListOutcome::Failed(format!(
+                                        "{agent_name} returned no historical sessions."
+                                    ))
+                                }
+                                Ok(sessions) => SessionListOutcome::Ready(sessions),
+                                Err(error) => SessionListOutcome::Failed(error),
+                            }
+                        }
+                    }
+                    Err(error) => SessionListOutcome::Failed(error),
+                };
+                *outcome.lock().unwrap() = Some(result);
+            })
+            .expect("spawn session list");
+    }
+    let started = std::time::Instant::now();
+    let poll_outcome = outcome.clone();
+    let poll_window = window.clone();
+    let poll_store = store.clone();
+    let poll_refresher = refresher.clone();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        let result = poll_outcome.lock().unwrap().take();
+        let Some(result) = result else {
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                show_message(
+                    &poll_window,
+                    "Continue Session",
+                    "Listing historical sessions timed out.",
+                );
+                return gtk::glib::ControlFlow::Break;
+            }
+            return gtk::glib::ControlFlow::Continue;
+        };
+        match result {
+            SessionListOutcome::Ready(sessions) => {
+                if let Some(selected) = choose_session(&poll_window, &sessions) {
+                    let title = selected
+                        .title
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| selected.session_id.clone());
+                    start_session_load(
+                        &poll_window,
+                        &poll_store,
+                        &poll_refresher,
+                        agent.clone(),
+                        route.clone(),
+                        agent_name.clone(),
+                        workspace.clone(),
+                        workspace_id.clone(),
+                        selected.session_id,
+                        title,
+                    );
+                }
+            }
+            SessionListOutcome::Manual(prompt) => {
+                if let Some(session_id) = prompt_session_id(&poll_window, &prompt) {
+                    start_session_load(
+                        &poll_window,
+                        &poll_store,
+                        &poll_refresher,
+                        agent.clone(),
+                        route.clone(),
+                        agent_name.clone(),
+                        workspace.clone(),
+                        workspace_id.clone(),
+                        session_id.clone(),
+                        session_id,
+                    );
+                }
+            }
+            SessionListOutcome::Failed(error) => {
+                show_message(&poll_window, "Continue Session", &error);
+            }
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+fn choose_session(
+    window: &gtk::ApplicationWindow,
+    sessions: &[eb_plugin_acp_agent::AcpSessionInfo],
+) -> Option<eb_plugin_acp_agent::AcpSessionInfo> {
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Continue Session"),
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Load", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let content = dialog.content_area();
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let label = text("Choose a historical session to load:", "eb-settings-name");
+    content.pack_start(&label, false, false, 0);
+    let combo = gtk::ComboBoxText::new();
+    for (position, session) in sessions.iter().enumerate() {
+        let title = session
+            .title
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&session.session_id);
+        let updated = session.updated_at.as_deref().unwrap_or("");
+        let label = if updated.is_empty() {
+            format!("{title} — {}", session.session_id)
+        } else {
+            format!("{title} — {} ({updated})", session.session_id)
+        };
+        combo.append(Some(&position.to_string()), &label);
+    }
+    combo.set_active(Some(0));
+    content.pack_start(&combo, false, false, 8);
+    dialog.show_all();
+    let response = dialog.run();
+    let active = combo.active_id();
+    dialog.close();
+    if response != gtk::ResponseType::Accept {
+        return None;
+    }
+    active
+        .and_then(|id| id.parse::<usize>().ok())
+        .and_then(|position| sessions.get(position).cloned())
+}
+
+fn prompt_session_id(window: &gtk::ApplicationWindow, prompt: &str) -> Option<String> {
+    let dialog = gtk::Dialog::with_buttons(
+        Some("Continue Session"),
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Load", gtk::ResponseType::Accept),
+        ],
+    );
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let content = dialog.content_area();
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let label = gtk::Label::new(Some(prompt));
+    label.set_line_wrap(true);
+    label.set_xalign(0.0);
+    class(&label, "eb-settings-description");
+    content.pack_start(&label, false, false, 0);
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("Session ID"));
+    entry.set_activates_default(true);
+    content.pack_start(&entry, false, false, 8);
+    dialog.show_all();
+    let response = dialog.run();
+    let session_id = entry.text().to_string();
+    dialog.close();
+    if response != gtk::ResponseType::Accept {
+        return None;
+    }
+    let session_id = session_id.trim();
+    (!session_id.is_empty()).then(|| session_id.to_string())
+}
+
+fn start_session_load(
+    window: &gtk::ApplicationWindow,
+    store: &Store,
+    refresher: &Refresher,
+    agent: std::sync::Arc<eb_plugin_acp_agent::AcpAgent>,
+    route: String,
+    agent_name: String,
+    workspace: std::path::PathBuf,
+    workspace_id: Option<String>,
+    session_id: String,
+    title: String,
+) {
+    let outcome: std::sync::Arc<
+        std::sync::Mutex<Option<Result<Vec<eb_api::AgentEvent>, String>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let outcome = outcome.clone();
+        let session_id_worker = session_id.clone();
+        let workspace_worker = workspace.clone();
+        std::thread::Builder::new()
+            .name("evobuddy-acp-load".to_string())
+            .spawn(move || {
+                let result = collect_loaded_events(agent, &session_id_worker, &workspace_worker);
+                *outcome.lock().unwrap() = Some(result);
+            })
+            .expect("spawn session load");
+    }
+    let started = std::time::Instant::now();
+    let poll_outcome = outcome.clone();
+    let poll_window = window.clone();
+    let poll_store = store.clone();
+    let poll_refresher = refresher.clone();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        let result = poll_outcome.lock().unwrap().take();
+        let Some(result) = result else {
+            if started.elapsed() > std::time::Duration::from_secs(180) {
+                show_message(
+                    &poll_window,
+                    "Continue Session",
+                    "Loading the historical session timed out.",
+                );
+                return gtk::glib::ControlFlow::Break;
+            }
+            return gtk::glib::ControlFlow::Continue;
+        };
+        match result {
+            Ok(events) => {
+                let mut app = poll_store.borrow_mut();
+                let index = app.begin_loaded_task(
+                    &title,
+                    &agent_name,
+                    &route,
+                    &session_id,
+                    workspace_id.clone(),
+                );
+                for event in events {
+                    app.apply_agent_event(index, event);
+                }
+                if let Some(task) = app.tasks.get_mut(index) {
+                    task.updated_at = Some(now());
+                }
+                drop(app);
+                crate::state::save(&poll_store);
+                poll_refresher.request();
+            }
+            Err(error) => show_message(&poll_window, "Continue Session", &error),
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+fn collect_loaded_events(
+    agent: std::sync::Arc<eb_plugin_acp_agent::AcpAgent>,
+    session_id: &str,
+    workspace: &std::path::Path,
+) -> Result<Vec<eb_api::AgentEvent>, String> {
+    let (sink, stream) = eb_api::AgentSink::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let session_id_worker = session_id.to_string();
+    let workspace_worker = workspace.to_path_buf();
+    std::thread::Builder::new()
+        .name("evobuddy-acp-load-worker".to_string())
+        .spawn(move || {
+            let result = agent.load_session(
+                &session_id_worker,
+                &workspace_worker,
+                std::sync::Arc::new(eb_api::DenyAll),
+                &sink,
+            );
+            drop(sink);
+            let _ = done_tx.send(result);
+        })
+        .map_err(|error| format!("spawn session load worker: {error}"))?;
+    let mut events = Vec::new();
+    loop {
+        match stream.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(event) => events.push(event),
+            Err(eb_api::AgentStreamError::Timeout)
+            | Err(eb_api::AgentStreamError::Empty) => continue,
+            Err(eb_api::AgentStreamError::Closed) => break,
+        }
+    }
+    match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(())) => Ok(events),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("session load worker did not report a result".to_string()),
+    }
+}
+
+fn show_message(window: &gtk::ApplicationWindow, title: &str, message: &str) {
+    let dialog = gtk::MessageDialog::new(
+        Some(window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        gtk::MessageType::Error,
+        gtk::ButtonsType::None,
+        message,
+    );
+    dialog.set_title(title);
+    dialog.add_button("OK", gtk::ResponseType::Ok);
+    dialog.set_default_response(gtk::ResponseType::Ok);
+    dialog.show_all();
+    let _ = dialog.run();
+    dialog.close();
 }
 
 fn open_task_folder(store: &Store, index: usize) {

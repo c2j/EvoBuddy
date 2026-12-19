@@ -39,6 +39,7 @@ fn task_json(task: &Task) -> serde_json::Value {
     serde_json::json!({
         "title": task.title,
         "session_id": task.session_id,
+        "acp_session_id": task.acp_session_id,
         "workspace_id": task.workspace_id,
         "agent_route": task.agent_route,
         "last_route": task.last_route,
@@ -206,6 +207,7 @@ fn load_from_paths(task_path: &Path, workspaces_path: &Path) -> Loaded {
             continue;
         };
         let session_id = value["session_id"].as_str().map(str::to_string);
+        let acp_session_id = value["acp_session_id"].as_str().map(str::to_string);
         let mut workspace_id = value["workspace_id"].as_str().map(str::to_string);
         let updated_at = value["updated_at"]
             .as_u64()
@@ -253,6 +255,7 @@ fn load_from_paths(task_path: &Path, workspaces_path: &Path) -> Loaded {
             files: eb_api::files::FileRegistry::default(),
             reading: None,
             session_id,
+            acp_session_id,
             workspace_id,
             agent_route: value["agent_route"].as_str().map(str::to_string),
             last_route: value["last_route"].as_str().map(str::to_string),
@@ -597,6 +600,54 @@ mod tests {
             unrelated[0].turns.last(),
             Some(Turn::Agent { interrupted: true, .. })
         ));
+    }
+
+    /// The ACP session id used to continue/load a session must survive a
+    /// restart; a task saved before the field existed still loads as `None`.
+    #[test]
+    fn acp_session_id_round_trips_through_state_save_and_load() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("EB_STATE", value),
+                    None => std::env::remove_var("EB_STATE"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("EB_STATE"));
+        let dir = std::env::temp_dir().join(format!(
+            "eb-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_path = dir.join("tasks.json");
+        std::env::set_var("EB_STATE", &task_path);
+        let mut app = crate::model::App::new();
+        let index = app.begin_task("continue me").unwrap();
+        app.tasks[index].acp_session_id = Some("sess_persisted".into());
+        let store = std::rc::Rc::new(std::cell::RefCell::new(app));
+        save(&store);
+        drop(store);
+        let loaded = load();
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(loaded.tasks[0].acp_session_id.as_deref(), Some("sess_persisted"));
+        let written = std::fs::read_to_string(&task_path).unwrap();
+        assert!(written.contains("\"acp_session_id\": \"sess_persisted\""), "{written}");
+
+        // A legacy `tasks.json` without the key has no session to continue.
+        std::fs::write(
+            &task_path,
+            r#"[{"title":"legacy","turns":[]}]"#,
+        )
+        .unwrap();
+        let legacy = load();
+        assert_eq!(legacy.tasks.len(), 1);
+        assert_eq!(legacy.tasks[0].acp_session_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Transcripts saved before `collapsed` existed, and ones saved mid-stream,

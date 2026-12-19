@@ -724,9 +724,16 @@ impl Runner {
                 None => (None, Vec::new()),
             }
         };
+        let acp_session_id = self
+            .store
+            .borrow()
+            .tasks
+            .get(task)
+            .and_then(|task_ref| task_ref.acp_session_id.clone());
         let turn_context = eb_api::TurnContext {
             allowed_tools: crate::catalog::allowed_tools(expert.as_deref())
                 .map(|names| names.iter().map(|name| name.to_string()).collect()),
+            session_id: acp_session_id,
         };
 
         let agent_text = crate::catalog::prompt_for_context(&text, expert.as_deref(), &skills);
@@ -1850,6 +1857,7 @@ mod tests {
             files: eb_api::files::FileRegistry::default(),
             reading: None,
             session_id: None,
+            acp_session_id: None,
             workspace_id: None,
             agent_route: Some("acp:grok".into()),
             last_route: Some("acp:opencode".into()),

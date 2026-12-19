@@ -20,7 +20,7 @@
 //! The plugin is selected by the host when `EVOBUDDY_ACP_COMMAND` is set;
 //! otherwise the demo agent remains the answer source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -207,6 +207,57 @@ pub struct AcpProbe {
     pub capabilities: Value,
 }
 
+impl AcpProbe {
+    /// The session capabilities parsed from the raw `initialize` answer.
+    pub fn acp_capabilities(&self) -> AcpCapabilities {
+        AcpCapabilities::parse(&self.capabilities)
+    }
+}
+
+/// The session capabilities parsed from `initialize`'s `agentCapabilities`.
+///
+/// Only advertised capabilities are true: an agent that does not send
+/// `sessionCapabilities.list` (or `loadSession`) must never receive that
+/// method from this plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpCapabilities {
+    pub load_session: bool,
+    pub list_sessions: bool,
+    pub delete_sessions: bool,
+    pub resume_session: bool,
+    pub close_session: bool,
+}
+
+impl AcpCapabilities {
+    pub fn parse(capabilities: &Value) -> Self {
+        let flag = |value: Option<&Value>| match value {
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(Value::Object(_)) => true,
+            _ => false,
+        };
+        let sessions = capabilities.get("sessionCapabilities");
+        AcpCapabilities {
+            load_session: capabilities
+                .get("loadSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            list_sessions: sessions.is_some_and(|value| flag(value.get("list"))),
+            delete_sessions: sessions.is_some_and(|value| flag(value.get("delete"))),
+            resume_session: sessions.is_some_and(|value| flag(value.get("resume"))),
+            close_session: sessions.is_some_and(|value| flag(value.get("close"))),
+        }
+    }
+}
+
+/// One historical session returned by `session/list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpSessionInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AcpAgent {
     config: Arc<AcpConfig>,
@@ -250,6 +301,83 @@ impl AcpAgent {
         Ok(probe)
     }
 
+    /// Run only `initialize` (no `session/new`) and report the parsed session
+    /// capabilities.
+    pub fn capabilities(&self, workspace: &std::path::Path) -> Result<AcpCapabilities, String> {
+        let session = AcpSession::connect(&self.config, Arc::new(DenyAll), workspace)?;
+        Ok(session.caps.clone())
+    }
+
+    /// List historical sessions. Requires `sessionCapabilities.list`; agents
+    /// without it get an error before any `session/list` request is written.
+    pub fn list_sessions(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<Vec<AcpSessionInfo>, String> {
+        let mut session = AcpSession::connect(&self.config, Arc::new(DenyAll), workspace)?;
+        if !session.caps.list_sessions {
+            return Err("agent does not advertise session/list".to_string());
+        }
+        session.list_sessions()
+    }
+
+    /// Load a historical session and emit its replay transcript into `sink`
+    /// as [`AgentEvent::Replay`] events. No kernel audit or turn side effects
+    /// happen here; the replay updates map through `map_update`.
+    pub fn load_session(
+        &self,
+        session_id: &str,
+        workspace: &std::path::Path,
+        permissions: Arc<dyn PermissionPrompter>,
+        sink: &AgentSink,
+    ) -> Result<(), String> {
+        let mut slot = lock(&self.session);
+        let mut session = AcpSession::connect(&self.config, permissions, workspace)?;
+        if !session.caps.load_session {
+            return Err("agent does not advertise loadSession".to_string());
+        }
+        session.load_session(session_id, Phase::Replay(sink))?;
+        {
+            let mut cancel = lock(&self.cancel);
+            cancel.stdin = Some(session.stdin.clone());
+            cancel.session_id = Some(session.session_id.clone());
+            cancel.pid = Some(session.child.id());
+        }
+        *slot = Some(session);
+        Ok(())
+    }
+
+    /// Connect at `workspace`, load `desired` when the agent supports it, or
+    /// start a new session. Loading failures fall back to a fresh session.
+    fn connect_desired(
+        config: &AcpConfig,
+        permissions: Arc<dyn PermissionPrompter>,
+        workspace: &std::path::Path,
+        desired: Option<&str>,
+    ) -> Result<AcpSession, String> {
+        let mut session = AcpSession::connect(config, permissions.clone(), workspace)?;
+        if let Some(id) = desired.filter(|id| !id.is_empty()) {
+            if session.caps.load_session {
+                match session.load_session(id, Phase::Discard) {
+                    Ok(()) => return Ok(session),
+                    Err(error) => {
+                        if config.debug {
+                            eprintln!(
+                                "acp: session/load {id} failed ({error}); starting a new session"
+                            );
+                        }
+                        drop(session);
+                        let mut fresh = AcpSession::connect(config, permissions, workspace)?;
+                        fresh.new_session(config)?;
+                        return Ok(fresh);
+                    }
+                }
+            }
+        }
+        session.new_session(config)?;
+        Ok(session)
+    }
+
     fn run(
         &self,
         prompt: String,
@@ -257,6 +385,7 @@ impl AcpAgent {
         cancelled: Arc<AtomicBool>,
         permissions: Arc<dyn PermissionPrompter>,
         workspace: std::path::PathBuf,
+        session_hint: Option<String>,
     ) {
         // The external agent may take seconds to boot (opencode/dsh load their
         // own runtime). Acknowledge immediately so the composer switches to its
@@ -278,16 +407,35 @@ impl AcpAgent {
             .as_mut()
             .and_then(|session| session.child.try_wait().ok().flatten())
             .is_some();
-        if exited || slot.as_ref().is_some_and(|session| session.cwd != workspace) {
+        if exited {
             // A previous turn can leave a dead child (agent crash or a stale
             // session); relaunch rather than writing into a closed pipe.
             *slot = None;
         }
+        let desired = session_hint.filter(|id| !id.is_empty());
+        let mut resume_id: Option<String> = None;
+        if let Some(session) = slot.as_ref() {
+            if session.cwd != workspace {
+                if session.caps.load_session {
+                    resume_id = desired.clone().or_else(|| Some(session.session_id.clone()));
+                }
+                *slot = None;
+            } else if session.caps.load_session {
+                if let Some(want) = desired.as_ref() {
+                    if &session.session_id != want {
+                        resume_id = Some(want.clone());
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let created = slot.is_none();
         if slot.is_none() {
             if self.config.debug {
                 eprintln!("acp: launching {}", self.config.program);
             }
-            match AcpSession::launch(&self.config, permissions.clone(), &workspace) {
+            let hint = resume_id.as_deref().or(desired.as_deref());
+            match Self::connect_desired(&self.config, permissions.clone(), &workspace, hint) {
                 Ok(session) => {
                     let mut cancel = lock(&self.cancel);
                     cancel.stdin = Some(session.stdin.clone());
@@ -312,6 +460,11 @@ impl AcpAgent {
             .is_err()
         {
             return;
+        }
+        if created && session.caps.load_session {
+            let _ = sink.send(AgentEvent::Session {
+                id: session.session_id.clone(),
+            });
         }
         let _ = sink.send(AgentEvent::Status {
             text: "Thinking".to_string(),
@@ -398,16 +551,14 @@ impl EbPlugin for AcpAgent {
     }
 }
 
-impl AnswerSource for AcpAgent {
-    fn start(&self, prompt: &str, sink: AgentSink) -> Box<dyn AnswerHandle> {
-        self.start_with_permissions(prompt, sink, Arc::new(DenyAll))
-    }
-
-    fn start_with_permissions(
+impl AcpAgent {
+    fn spawn_run(
         &self,
         prompt: &str,
         sink: AgentSink,
         permissions: Arc<dyn PermissionPrompter>,
+        cwd: std::path::PathBuf,
+        session_id: Option<String>,
     ) -> Box<dyn AnswerHandle> {
         if self.config.debug || std::env::var_os("EB_DEBUG").is_some() {
             eprintln!(
@@ -423,12 +574,34 @@ impl AnswerSource for AcpAgent {
         };
         let agent = self.clone();
         let prompt = prompt.to_string();
-        let cwd = self.config.cwd.clone();
         std::thread::Builder::new()
             .name("evobuddy-acp".to_string())
-            .spawn(move || agent.run(prompt, sink, cancelled, permissions, cwd))
+            .spawn(move || {
+                agent.run(prompt, sink, cancelled, permissions, cwd, session_id)
+            })
             .expect("spawn ACP worker");
         Box::new(handle)
+    }
+}
+
+impl AnswerSource for AcpAgent {
+    fn start(&self, prompt: &str, sink: AgentSink) -> Box<dyn AnswerHandle> {
+        self.start_with_permissions(prompt, sink, Arc::new(DenyAll))
+    }
+
+    fn start_with_permissions(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        permissions: Arc<dyn PermissionPrompter>,
+    ) -> Box<dyn AnswerHandle> {
+        self.spawn_run(
+            prompt,
+            sink,
+            permissions,
+            self.config.cwd.clone(),
+            None,
+        )
     }
 
     fn start_in(
@@ -439,18 +612,20 @@ impl AnswerSource for AcpAgent {
         workspace: Option<std::path::PathBuf>,
     ) -> Box<dyn AnswerHandle> {
         let cwd = workspace.unwrap_or_else(|| self.config.cwd.clone());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let handle = AcpHandle {
-            cancelled: cancelled.clone(),
-            cancel: self.cancel.clone(),
-        };
-        let agent = self.clone();
-        let prompt = prompt.to_string();
-        std::thread::Builder::new()
-            .name("evobuddy-acp".to_string())
-            .spawn(move || agent.run(prompt, sink, cancelled, permissions, cwd))
-            .expect("spawn ACP worker");
-        Box::new(handle)
+        self.spawn_run(prompt, sink, permissions, cwd, None)
+    }
+
+    fn start_in_context(
+        &self,
+        prompt: &str,
+        sink: AgentSink,
+        permissions: Arc<dyn PermissionPrompter>,
+        workspace: Option<std::path::PathBuf>,
+        _route: Option<&str>,
+        context: eb_api::TurnContext,
+    ) -> Box<dyn AnswerHandle> {
+        let cwd = workspace.unwrap_or_else(|| self.config.cwd.clone());
+        self.spawn_run(prompt, sink, permissions, cwd, context.session_id)
     }
 }
 
@@ -578,6 +753,33 @@ fn mcp_servers() -> Vec<Value> {
     read_mcp_servers(&root)
 }
 
+/// Where mapped session updates go.
+///
+/// `Replay` wraps every event in [`AgentEvent::Replay`] so the host can render
+/// history without side effects; `Discard` is used for automatic continuation
+/// where the transcript already exists.
+#[derive(Clone, Copy)]
+enum Phase<'a> {
+    Live(&'a AgentSink),
+    Replay(&'a AgentSink),
+    Discard,
+}
+
+impl Phase<'_> {
+    fn emit(self, event: AgentEvent) -> Result<(), String> {
+        match self {
+            Phase::Live(sink) => send(sink, event),
+            Phase::Replay(sink) => send(
+                sink,
+                AgentEvent::Replay {
+                    event: Box::new(event),
+                },
+            ),
+            Phase::Discard => Ok(()),
+        }
+    }
+}
+
 struct AcpSession {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -589,9 +791,10 @@ struct AcpSession {
     session_id: String,
     cwd: std::path::PathBuf,
     agent_name: String,
-    /// What `initialize` answered under `agentCapabilities`, kept only so
-    /// [`AcpAgent::probe`] can report it.
+    /// What `initialize` answered under `agentCapabilities`.
     capabilities: Value,
+    /// Parsed session capabilities from the same handshake.
+    caps: AcpCapabilities,
     auto_approve: bool,
     permissions: Arc<dyn PermissionPrompter>,
     debug: bool,
@@ -604,6 +807,9 @@ struct AcpSession {
     /// Agent-spawned terminals from the `terminal/*` client methods, keyed by
     /// the numeric id this side assigned.
     terminals: HashMap<u64, Terminal>,
+    /// After `session/load` answers, queued client requests belong to the
+    /// replay's tail and must be refused rather than executed with side effects.
+    refuse_backlog_requests: bool,
 }
 
 /// One agent-spawned terminal from ACP's `terminal/*` client methods.
@@ -654,6 +860,17 @@ impl AcpSession {
         permissions: Arc<dyn PermissionPrompter>,
         cwd: &std::path::Path,
     ) -> Result<Self, String> {
+        let mut session = Self::connect(config, permissions, cwd)?;
+        session.new_session(config)?;
+        Ok(session)
+    }
+
+    /// Spawn and run only the `initialize` (plus optional auth) handshake.
+    fn connect(
+        config: &AcpConfig,
+        permissions: Arc<dyn PermissionPrompter>,
+        cwd: &std::path::Path,
+    ) -> Result<Self, String> {
         let mut command = Command::new(&config.program);
         command
             .args(&config.args)
@@ -695,11 +912,13 @@ impl AcpSession {
             cwd: cwd.to_path_buf(),
             agent_name: config.name.clone(),
             capabilities: Value::Null,
+            caps: AcpCapabilities::default(),
             auto_approve: config.auto_approve,
             permissions,
             debug: config.debug,
             activity: None,
             terminals: HashMap::new(),
+            refuse_backlog_requests: false,
         };
 
         if config.debug {
@@ -741,10 +960,14 @@ impl AcpSession {
         }
         session.capabilities = serde_json::to_value(&init_response.agent_capabilities)
             .unwrap_or(Value::Null);
+        session.caps = AcpCapabilities::parse(&session.capabilities);
+        Ok(session)
+    }
 
-        let cwd = cwd.to_string_lossy();
+    fn new_session(&mut self, config: &AcpConfig) -> Result<String, String> {
+        let cwd = self.cwd.to_string_lossy().to_string();
         let servers = mcp_servers();
-        let cwd_path = PathBuf::from(&*cwd);
+        let cwd_path = self.cwd.clone();
         if config.debug {
             eprintln!("acp: session/new with {} MCP server(s)", servers.len());
         }
@@ -756,20 +979,22 @@ impl AcpSession {
             Some(typed) => {
                 let mut new_session_request = acp::NewSessionRequest::new(cwd_path.clone());
                 new_session_request.mcp_servers = typed;
-                match session.typed_request("session/new", new_session_request) {
+                match self.typed_request("session/new", new_session_request) {
                     Ok(value) => value,
-                    Err(error) if !servers.is_empty() => retry_session_new(&mut session, &cwd_path, &error, config.debug)?,
+                    Err(error) if !servers.is_empty() => {
+                        retry_session_new(self, &cwd_path, &error, config.debug)?
+                    }
                     Err(error) => return Err(error),
                 }
             }
             None => {
-                let value = match session.request(
+                let value = match self.request(
                     "session/new",
                     json!({ "cwd": cwd, "mcpServers": servers }),
                 ) {
                     Ok(value) => value,
                     Err(error) if !servers.is_empty() => {
-                        retry_session_new_raw(&mut session, &cwd, &error, config.debug)?
+                        retry_session_new_raw(self, &cwd, &error, config.debug)?
                     }
                     Err(error) => return Err(error),
                 };
@@ -778,11 +1003,11 @@ impl AcpSession {
             }
         };
         let session_id = new_session.session_id.0.to_string();
-        if session.debug {
+        if self.debug {
             eprintln!("acp: session ready: {session_id}");
         }
-        session.session_id = session_id;
-        Ok(session)
+        self.session_id = session_id.clone();
+        Ok(session_id)
     }
 
     fn prompt(
@@ -865,7 +1090,7 @@ impl AcpSession {
                         .unwrap_or("end_turn")
                         .to_string(),
                 };
-                flush_tool_group(sink, &mut pending_tools).map_err(PromptError::Message)?;
+                flush_tool_group(Phase::Live(sink), &mut pending_tools).map_err(PromptError::Message)?;
                 if stop == "cancelled" {
                     return Err(PromptError::Cancelled);
                 }
@@ -884,7 +1109,7 @@ impl AcpSession {
                 continue;
             }
             if is_update_notification(method) {
-                map_update(&message["params"]["update"], sink, &mut tools, &mut pending_tools)
+                map_update(&message["params"]["update"], Phase::Live(sink), &mut tools, &mut pending_tools)
                     .map_err(PromptError::Message)?;
             }
         }
@@ -1011,7 +1236,7 @@ impl AcpSession {
                     }
                     continue;
                 }
-                map_update(update, sink, tools, pending_tools)
+                map_update(update, Phase::Live(sink), tools, pending_tools)
                     .map_err(PromptError::Message)?;
             }
         }
@@ -1033,9 +1258,25 @@ impl AcpSession {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_policy(method, params, false)
+    }
+
+    /// A request that never performs client-side effects: requests from the
+    /// agent are answered with a JSON-RPC error instead of being served.
+    fn request_readonly(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_policy(method, params, true)
+    }
+
+    fn request_with_policy(
+        &mut self,
+        method: &str,
+        params: Value,
+        readonly: bool,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        self.write(&json!({            "jsonrpc": "2.0",
+        self.write(&json!({
+            "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
@@ -1062,7 +1303,169 @@ impl AcpSession {
                 return Ok(message.get("result").cloned().unwrap_or(Value::Null));
             }
             if message.get("method").is_some() && message.get("id").is_some() {
-                self.respond_request(&message)?;
+                if readonly {
+                    self.refuse_request(&message, method)?;
+                } else {
+                    self.respond_request(&message)?;
+                }
+            }
+        }
+    }
+
+    fn refuse_request(&mut self, message: &Value, context: &str) -> Result<(), String> {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if self.debug {
+            eprintln!("acp: refusing client request {method} during {context}");
+        }
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": format!("client method {method} is not allowed during {context}")
+            }
+        }))
+    }
+
+    fn list_sessions(&mut self) -> Result<Vec<AcpSessionInfo>, String> {
+        if !self.caps.list_sessions {
+            return Err("agent does not advertise session/list".to_string());
+        }
+        let mut sessions = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_cursors = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let mut params = json!({ "cwd": self.cwd.to_string_lossy() });
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let value = self.request_readonly("session/list", params)?;
+            let items = value
+                .get("sessions")
+                .and_then(Value::as_array)
+                .ok_or("session/list: response missing sessions array")?;
+            for item in items {
+                let Some(session_id) = item
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                if !seen_ids.insert(session_id.to_string()) {
+                    continue;
+                }
+                sessions.push(AcpSessionInfo {
+                    session_id: session_id.to_string(),
+                    cwd: item
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    updated_at: item
+                        .get("updatedAt")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                });
+                if sessions.len() >= 1000 {
+                    return Err("session/list returned more than 1000 sessions".to_string());
+                }
+            }
+            let next = value
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string);
+            match next {
+                None => return Ok(sessions),
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err("session/list returned a repeating cursor".to_string());
+                    }
+                    cursor = Some(next);
+                }
+            }
+        }
+        Err("session/list exceeded 50 pages".to_string())
+    }
+
+    /// Send `session/load` and map the replay updates that arrive before the
+    /// response. Requests from the agent are refused, never served.
+    fn load_session(&mut self, session_id: &str, phase: Phase<'_>) -> Result<(), String> {
+        if !self.caps.load_session {
+            return Err("agent does not advertise loadSession".to_string());
+        }
+        if session_id.is_empty() {
+            return Err("session/load: session id is empty".to_string());
+        }
+        self.session_id = session_id.to_string();
+        let id = self.next_id;
+        self.next_id += 1;
+        let cwd = self.cwd.to_string_lossy().to_string();
+        if self.debug {
+            eprintln!("acp: session/load {session_id} cwd={cwd}");
+        }
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": session_id,
+                "cwd": cwd,
+                "mcpServers": mcp_servers()
+            }
+        }))?;
+        let mut deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut tools: HashMap<String, ToolState> = HashMap::new();
+        let mut pending_tools: Vec<Block> = Vec::new();
+        loop {
+            let message = match self.next(POLL) {
+                Received::Timeout => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "session/load timed out after {}s of silence",
+                            REQUEST_TIMEOUT.as_secs()
+                        ));
+                    }
+                    continue;
+                }
+                Received::Closed(error) => return Err(error),
+                Received::Message(message) => message,
+            };
+            deadline = Instant::now() + REQUEST_TIMEOUT;
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = message.get("error") {
+                    return Err(format!("session/load failed: {error}"));
+                }
+                flush_tool_group(phase, &mut pending_tools)?;
+                self.refuse_backlog_requests = true;
+                if self.debug {
+                    eprintln!("acp: session/load ready: {session_id}");
+                }
+                return Ok(());
+            }
+            if message.get("method").is_some() && message.get("id").is_some() {
+                self.refuse_request(&message, "session replay")?;
+                continue;
+            }
+            let Some(method) = message.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            if is_update_notification(method) {
+                if let Some(update) = message.pointer("/params/update") {
+                    map_update(update, phase, &mut tools, &mut pending_tools)?;
+                }
+            } else if method == ACTIVITY_METHOD {
+                self.note_activity(&message);
             }
         }
     }
@@ -1246,6 +1649,8 @@ impl AcpSession {
     fn discard_backlog(&mut self) {
         let mut dropped = 0usize;
         let mut answered = 0usize;
+        let mut refused = 0usize;
+        let refuse_requests = self.refuse_backlog_requests;
         loop {
             let message = match self.rx.try_recv() {
                 Ok(Ok(message)) => message,
@@ -1254,16 +1659,25 @@ impl AcpSession {
             };
             self.note_activity(&message);
             // Requests still have to be answered: an agent blocked on a call it
-            // made between turns would never get to this prompt.
+            // made between turns would never get to this prompt. After a load,
+            // queued requests belong to the replay's tail and are refused.
             if message.get("id").is_some() && message.get("method").is_some() {
-                let _ = self.respond_request(&message);
-                answered += 1;
+                if refuse_requests {
+                    let _ = self.refuse_request(&message, "session replay");
+                    refused += 1;
+                } else {
+                    let _ = self.respond_request(&message);
+                    answered += 1;
+                }
                 continue;
             }
             dropped += 1;
         }
-        if self.debug && dropped + answered > 0 {
-            eprintln!("acp: cleared the backlog: {dropped} message(s) dropped, {answered} answered");
+        self.refuse_backlog_requests = false;
+        if self.debug && dropped + answered + refused > 0 {
+            eprintln!(
+                "acp: cleared the backlog: {dropped} dropped, {answered} answered, {refused} refused"
+            );
         }
     }
 }
@@ -1715,7 +2129,7 @@ fn is_update_notification(method: &str) -> bool {
 
 fn map_update(
     update: &Value,
-    sink: &AgentSink,
+    phase: Phase<'_>,
     tools: &mut HashMap<String, ToolState>,
     pending_tools: &mut Vec<Block>,
 ) -> Result<(), String> {
@@ -1725,26 +2139,20 @@ fn map_update(
         .unwrap_or("");
     match kind {
         "agent_message_chunk" => {
-            flush_tool_group(sink, pending_tools)?;
+            flush_tool_group(phase, pending_tools)?;
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
-                send(
-                    sink,
-                    AgentEvent::Delta {
-                        text: text.to_string(),
-                    },
-                )?;
+                phase.emit(AgentEvent::Delta {
+                    text: text.to_string(),
+                })?;
             }
         }
         "agent_thought_chunk" => {
-            flush_tool_group(sink, pending_tools)?;
+            flush_tool_group(phase, pending_tools)?;
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
                 if !text.is_empty() {
-                    send(
-                        sink,
-                        AgentEvent::Thought {
-                            text: text.to_string(),
-                        },
-                    )?;
+                    phase.emit(AgentEvent::Thought {
+                        text: text.to_string(),
+                    })?;
                 }
             }
         }
@@ -1752,13 +2160,10 @@ fn map_update(
             let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
             let total = update.get("size").and_then(Value::as_u64).unwrap_or(0);
             if total > 0 {
-                send(
-                    sink,
-                    AgentEvent::Usage {
-                        used: used.min(u32::MAX as u64) as u32,
-                        total: total.min(u32::MAX as u64) as u32,
-                    },
-                )?;
+                phase.emit(AgentEvent::Usage {
+                    used: used.min(u32::MAX as u64) as u32,
+                    total: total.min(u32::MAX as u64) as u32,
+                })?;
             }
         }
         "plan" => {
@@ -1782,8 +2187,8 @@ fn map_update(
                 })
                 .unwrap_or_default();
             if !entries.is_empty() {
-                flush_tool_group(sink, pending_tools)?;
-                send(sink, AgentEvent::Block { block: Block::Plan { entries } })?;
+                flush_tool_group(phase, pending_tools)?;
+                phase.emit(AgentEvent::Block { block: Block::Plan { entries } })?;
             }
         }
         "tool_call" | "tool_call_update" => {
@@ -1799,12 +2204,9 @@ fn map_update(
             merge_tool(state, update);
             if kind == "tool_call" {
                 if !state.title.is_empty() {
-                    send(
-                        sink,
-                        AgentEvent::Status {
-                            text: state.title.clone(),
-                        },
-                    )?;
+                    phase.emit(AgentEvent::Status {
+                        text: state.title.clone(),
+                    })?;
                 }
             } else if matches!(state.status.as_str(), "completed" | "failed") {
                 emit_tool(state, pending_tools);
@@ -1826,7 +2228,7 @@ fn map_update(
                 } else {
                     format!("Retrying: {reason}")
                 };
-                send(sink, AgentEvent::Status { text })?;
+                phase.emit(AgentEvent::Status { text })?;
             }
         }
         _ => {}
@@ -1995,21 +2397,18 @@ fn title_path(title: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
-fn flush_tool_group(sink: &AgentSink, pending: &mut Vec<Block>) -> Result<(), String> {
+fn flush_tool_group(phase: Phase<'_>, pending: &mut Vec<Block>) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
     let blocks = std::mem::take(pending);
-    send(
-        sink,
-        AgentEvent::Block {
-            block: Block::Group {
-                title: "Completed".to_string(),
-                blocks,
-                collapsed: false,
-            },
+    phase.emit(AgentEvent::Block {
+        block: Block::Group {
+            title: "Completed".to_string(),
+            blocks,
+            collapsed: false,
         },
-    )
+    })
 }
 
 fn first_line(value: &str, max: usize) -> String {
@@ -2277,6 +2676,7 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    use eb_api::TurnContext;
     use std::time::Duration;
 
     struct AllowOnce;
@@ -2942,6 +3342,399 @@ mod integration_tests {
             [Block::Tool { path: None, .. }] => {}
             other => panic!("List rows must stay inert, got {other:?}"),
         }
+    }
+
+    fn temp_workspace(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eb-acp-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn replay_text(events: &[AgentEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Replay { event } => match event.as_ref() {
+                    AgentEvent::Delta { text } => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_capabilities_are_parsed_from_initialize() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("caps");
+        let loadable = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load"));
+        let probe = loadable.probe(&dir).expect("probe");
+        let caps = probe.acp_capabilities();
+        assert_eq!(
+            caps,
+            AcpCapabilities {
+                load_session: true,
+                list_sessions: true,
+                delete_sessions: true,
+                resume_session: true,
+                close_session: true,
+            }
+        );
+        assert_eq!(
+            loadable.capabilities(&dir).expect("initialize only"),
+            caps
+        );
+
+        let grok = AcpAgent::new(fixture_scenario(&fixture_config(), "grok_no_load"));
+        let caps = grok.probe(&dir).expect("probe").acp_capabilities();
+        assert!(!caps.load_session);
+        assert!(caps.list_sessions);
+        assert!(caps.resume_session);
+        assert!(caps.close_session);
+        assert!(!caps.delete_sessions);
+
+        let jcode_like = AcpAgent::new(fixture_scenario(&fixture_config(), "load_no_list"));
+        let caps = jcode_like.probe(&dir).expect("probe").acp_capabilities();
+        assert!(caps.load_session);
+        assert!(!caps.list_sessions);
+        assert!(caps.resume_session);
+        assert!(caps.close_session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_list_paginates_and_dedupes_while_checking_capability() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("list");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load"));
+        let sessions = agent.list_sessions(&dir).expect("list");
+        let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["sess_hist_1", "sess_hist_2", "sess_hist_3"]);
+        assert_eq!(sessions[0].cwd, dir.to_string_lossy());
+        assert_eq!(sessions[0].title.as_deref(), Some("First history"));
+        assert_eq!(sessions[0].updated_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(sessions[1].title, None);
+        assert_eq!(sessions[2].cwd, dir.to_string_lossy());
+
+        let jcode_like = AcpAgent::new(fixture_scenario(&fixture_config(), "load_no_list"));
+        let error = jcode_like
+            .list_sessions(&dir)
+            .expect_err("no list capability must fail before writing session/list");
+        assert!(error.contains("does not advertise session/list"), "{error}");
+
+        let looping = AcpAgent::new(fixture_scenario(&fixture_config(), "list_loop"));
+        let error = looping.list_sessions(&dir).expect_err("cursor loop must fail");
+        assert!(error.contains("repeating cursor"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_load_replays_through_map_update_and_refuses_side_effects() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("replay");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load"));
+        let (sink, stream) = AgentSink::channel();
+        agent
+            .load_session(
+                "sess_hist_1",
+                &dir,
+                Arc::new(AllowOnce),
+                &sink,
+            )
+            .expect("session/load should replay");
+        let mut replayed = Vec::new();
+        while let Ok(event) = stream.try_recv() {
+            replayed.push(event);
+        }
+        assert!(!replayed.is_empty(), "load emitted no replay events");
+        for event in &replayed {
+            assert!(
+                matches!(event, AgentEvent::Replay { .. }),
+                "explicit load must wrap every event in Replay: {event:?}"
+            );
+        }
+        let unwrapped: Vec<&AgentEvent> = replayed
+            .iter()
+            .map(|event| match event {
+                AgentEvent::Replay { event } => event.as_ref(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(unwrapped.iter().any(|event| matches!(
+            event,
+            AgentEvent::Thought { text } if text == "replay thought "
+        )));
+        assert!(unwrapped.iter().any(|event| matches!(
+            event,
+            AgentEvent::Delta { text } if text == "Replayed history "
+        )));
+        assert!(unwrapped.iter().any(|event| matches!(
+            event,
+            AgentEvent::Status { text } if text == "Ran loaded command"
+        )));
+        assert!(
+            unwrapped.iter().any(|event| matches!(
+                event,
+                AgentEvent::Block { block: Block::Group { blocks, .. } }
+                    if blocks.iter().any(|block| matches!(block, Block::Exec { command, output, .. }
+                        if command == "echo loaded" && output == "loaded-output\n"))
+            )),
+            "replay tool block missing: {unwrapped:?}"
+        );
+        assert!(
+            replay_text(&replayed).contains("refused=True,True replayed."),
+            "replay text: {:?}",
+            replay_text(&replayed)
+        );
+        assert!(
+            !unwrapped.iter().any(|event| matches!(event, AgentEvent::PermissionRequested { .. })),
+            "permission request during replay must be refused, not surfaced"
+        );
+        assert!(!dir.join("replay_side_effect.txt").exists());
+        // Let the post-response tail arrive; it must not be mapped into replay.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            matches!(stream.try_recv(), Err(eb_api::AgentStreamError::Empty)),
+            "post-response updates must not leak into the replay stream"
+        );
+
+        // Continuing in the loaded session reuses it live (plain events) and
+        // clears the trailing backlog update/request before the prompt.
+        std::thread::sleep(Duration::from_millis(150));
+        let (live_sink, live_stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "continue the conversation",
+            live_sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_hist_1".to_string()),
+            },
+        );
+        let events = collect_events(&live_stream);
+        assert!(
+            events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+            "live turn must not emit Replay events: {events:?}"
+        );
+        let text = deltas(&events);
+        assert!(text.contains("RESUMED sess_hist_1 "), "text: {text:?}");
+        assert!(!text.contains("TRAILING_AFTER_LOAD"), "text: {text:?}");
+        assert!(!text.contains("UNEXPECTED_LOAD"), "text: {text:?}");
+        assert!(!dir.join("replay_trailing_side_effect.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loadable_agent_without_list_can_load_by_manual_id() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("manual");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "load_no_list"));
+        let (sink, stream) = AgentSink::channel();
+        agent
+            .load_session("sess_manual", &dir, Arc::new(DenyAll), &sink)
+            .expect("manual session/load should work without session/list");
+        let mut events = Vec::new();
+        while let Ok(event) = stream.try_recv() {
+            events.push(event);
+        }
+        assert!(replay_text(&events).contains("Replayed history "));
+
+        let (live_sink, live_stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "next",
+            live_sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_manual".to_string()),
+            },
+        );
+        let events = collect_events(&live_stream);
+        assert!(deltas(&events).contains("RESUMED sess_manual "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_without_load_session_keeps_behavior_and_never_loads() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("grok-a");
+        let dir_b = temp_workspace("grok-b");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "grok_no_load"));
+        let (sink, stream) = AgentSink::channel();
+        let error = agent
+            .load_session("sess_hist_1", &dir_a, Arc::new(DenyAll), &sink)
+            .expect_err("no loadSession must refuse before writing session/load");
+        assert!(error.contains("does not advertise loadSession"), "{error}");
+        let _ = stream.try_recv();
+
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "hello",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_a.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_hist_1".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::Session { .. })),
+            "no-loadSession slot must not emit Session: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+            "live turn must stay plain: {events:?}"
+        );
+        let text = deltas(&events);
+        assert_eq!(text, "Hello from ACP.");
+        assert!(!text.contains("RESUMED"));
+        assert!(!text.contains("UNEXPECTED_LOAD"));
+
+        // Workspace switch: still relaunches with a new session, never load.
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "hello again",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir_b.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_hist_1".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(!events.iter().any(|event| matches!(event, AgentEvent::Session { .. })));
+        let text = deltas(&events);
+        assert_eq!(text, "Hello from ACP.");
+        assert!(!text.contains("UNEXPECTED_LOAD"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn workspace_switch_continues_loadable_session_without_replaying_it() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("switch-a");
+        let dir_b = temp_workspace("switch-b");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load"));
+        for dir in [&dir_a, &dir_b] {
+            let (sink, stream) = AgentSink::channel();
+            let _handle = agent.start_in_context(
+                "where were we",
+                sink,
+                Arc::new(DenyAll),
+                Some(dir.clone()),
+                Some("acp:test"),
+                TurnContext {
+                    allowed_tools: None,
+                    session_id: Some("sess_hist_ws".to_string()),
+                },
+            );
+            let events = collect_events(&stream);
+            assert!(
+                events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })),
+                "automatic continuation must discard replay: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::Session { id } if id == "sess_hist_ws"
+                )),
+                "continued session must be reported: {events:?}"
+            );
+            let text = deltas(&events);
+            assert!(text.contains("RESUMED sess_hist_ws "), "text: {text:?}");
+            assert!(!text.contains("Replayed history"), "text: {text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn restart_loads_session_and_stale_id_falls_back_to_new_session() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("restart");
+        let agent = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load"));
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            "hello again",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("sess_restart_1".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(deltas(&events).contains("RESUMED sess_restart_1 "));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Session { id } if id == "sess_restart_1"
+        )));
+        assert!(events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })));
+
+        let stale_agent = AcpAgent::new(fixture_scenario(&fixture_config(), "session_load_stale"));
+        let (sink, stream) = AgentSink::channel();
+        let _handle = stale_agent.start_in_context(
+            "hello fresh",
+            sink,
+            Arc::new(DenyAll),
+            Some(dir.clone()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: Some("stale_missing".to_string()),
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(events.iter().all(|event| !matches!(event, AgentEvent::Replay { .. })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Session { id } if id == "sess_fallback"
+        )));
+        let text = deltas(&events);
+        assert_eq!(text, "Hello from ACP.");
+        assert!(!text.contains("RESUMED"));
+        assert!(!text.contains("UNEXPECTED_LOAD"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

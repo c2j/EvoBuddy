@@ -636,6 +636,7 @@ fn submit_turn(
                 "route": request.route,
                 "allowed_tools": request.context.allowed_tools,
                 "plan_item_id": request.plan_item_id,
+                "session_id": request.context.session_id,
             }
         }),
     };
@@ -858,6 +859,11 @@ impl AgentFactory for HostFactory {
                     .filter_map(|name| name.as_str().map(str::to_string))
                     .collect::<Vec<_>>()
             });
+        let session_id = spec
+            .meta
+            .pointer("/eb/session_id")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
 
         // Registered before the first event so the pump can attribute every
         // event of this dispatch to its turn.
@@ -880,7 +886,7 @@ impl AgentFactory for HostFactory {
             prompter,
             Some(spec.workdir.clone()),
             route,
-            TurnContext { allowed_tools },
+            TurnContext { allowed_tools, session_id },
         )?;
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -983,6 +989,12 @@ fn forward_events(
                 let _ = decision;
             }
             Ok(event) => {
+                // Replay is transcript-only and must never enter the kernel's
+                // durable audit log. A live turn drops it rather than
+                // forwarding it; explicit history loading bypasses the bridge.
+                if matches!(event, AgentEvent::Replay { .. }) {
+                    continue;
+                }
                 let terminal = matches!(
                     event,
                     AgentEvent::Finished | AgentEvent::Failed { .. }
@@ -1043,6 +1055,7 @@ fn emit_agent_event(
         AgentEvent::Delta { text } => envelope("delta", json!({ "t": text })),
         AgentEvent::Thought { text } => envelope("thought", json!({ "t": text })),
         AgentEvent::Usage { used, total } => envelope("usage", json!({ "u": used, "n": total })),
+        AgentEvent::Session { id } => envelope("session", json!({ "id": id })),
         AgentEvent::Block { .. }
         | AgentEvent::Artifact { .. }
         | AgentEvent::FileReport { .. }
@@ -1058,8 +1071,9 @@ fn emit_agent_event(
             envelope(kind, json!({ "i": seq, "s": summary }))
         }
         // Terminal events never reach here: the forwarder turns them into a
-        // `Result` instead.
-        AgentEvent::Finished | AgentEvent::Failed { .. } => return,
+        // `Result` instead. Replay is dropped by the forwarder and must never
+        // be audited even if it reaches this function directly.
+        AgentEvent::Finished | AgentEvent::Failed { .. } | AgentEvent::Replay { .. } => return,
     };
     let _ = sink.emit(WorkerEvent::Status(detail));
 }
@@ -1556,6 +1570,13 @@ fn decode_envelope(shared: &Shared, dispatch: &DispatchId, detail: &str) -> Opti
         "status" => AgentEvent::Status { text: text() },
         "delta" => AgentEvent::Delta { text: text() },
         "thought" => AgentEvent::Thought { text: text() },
+        "session" => AgentEvent::Session {
+            id: value
+                .get("id")
+                .and_then(|id| id.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
         "usage" => AgentEvent::Usage {
             used: value.get("u").and_then(|used| used.as_u64()).unwrap_or(0) as u32,
             total: value.get("n").and_then(|total| total.as_u64()).unwrap_or(0) as u32,
@@ -1686,6 +1707,57 @@ mod tests {
 
     impl AnswerHandle for DeafHandle {
         fn cancel(&self) {}
+    }
+
+    /// Echoes the worker's session context and emits replay + live traffic, so a
+    /// test can prove replay never enters host events or the kernel audit log.
+    struct SessionEcho;
+
+
+    impl AnswerSource for SessionEcho {
+        fn start(&self, prompt: &str, sink: AgentSink) -> Box<dyn AnswerHandle> {
+            self.start_in_context(
+                prompt,
+                sink,
+                Arc::new(eb_api::DenyAll),
+                None,
+                None,
+                TurnContext::default(),
+            )
+        }
+
+        fn start_in_context(
+            &self,
+            _prompt: &str,
+            sink: AgentSink,
+            _permissions: Arc<dyn PermissionPrompter>,
+            _workspace: Option<PathBuf>,
+            _route: Option<&str>,
+            context: TurnContext,
+        ) -> Box<dyn AnswerHandle> {
+            std::thread::spawn(move || {
+                let _ = sink.send(AgentEvent::Session { id: "sess_live".into() });
+                let _ = sink.send(AgentEvent::Replay {
+                    event: Box::new(AgentEvent::Delta {
+                        text: "REPLAY_SHOULD_NOT_AUDIT".into(),
+                    }),
+                });
+                let _ = sink.send(AgentEvent::Replay {
+                    event: Box::new(AgentEvent::Failed {
+                        message: "replay failure must not settle".into(),
+                    }),
+                });
+                let _ = sink.send(AgentEvent::Replay {
+                    event: Box::new(AgentEvent::Session { id: "sess_replay".into() }),
+                });
+                let sid = context.session_id.unwrap_or_else(|| "missing".into());
+                let _ = sink.send(AgentEvent::Delta {
+                    text: format!("context={sid} LIVE_SHOULD_AUDIT"),
+                });
+                let _ = sink.send(AgentEvent::Finished);
+            });
+            Box::new(DeafHandle)
+        }
     }
 
     impl AnswerSource for Scripted {
@@ -1828,6 +1900,55 @@ mod tests {
         assert!(matches!(first.last(), Some(AgentEvent::Finished)), "{first:?}");
         let second = wait_for(&bridge, 2, "the second turn");
         assert!(matches!(second.last(), Some(AgentEvent::Finished)), "{second:?}");
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_events_are_dropped_and_session_context_reaches_the_worker() {
+        let dir = temp_dir("replay");
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let kernel_dir = dir.join("kernel");
+        let bridge = bridge(&kernel_dir, Arc::new(SessionEcho));
+        let mut request = request("hi", &workdir);
+        request.context.session_id = Some("sess_prop".into());
+        let token = bridge.submit(request);
+        let events = wait_for(&bridge, token, "the turn to settle");
+        assert!(
+            events.iter().any(|event| matches!(event, AgentEvent::Session { id } if id == "sess_live")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, AgentEvent::Delta { text } if text == "context=sess_prop LIVE_SHOULD_AUDIT")),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::Finished)), "{events:?}");
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::Replay { .. })),
+            "replay must never reach host events: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::Failed { .. })),
+            "a replayed Failed must not settle the turn: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::Session { id } if id == "sess_replay")),
+            "a replayed Session must not reach the host: {events:?}"
+        );
+        let log = std::fs::read_to_string(kernel_dir.join("events.jsonl")).unwrap_or_default();
+        assert!(
+            !log.contains("REPLAY_SHOULD_NOT_AUDIT"),
+            "replay must never enter the kernel audit log: {log}"
+        );
+        assert!(
+            !log.contains("replay failure must not settle"),
+            "replayed failures must never enter the audit log: {log}"
+        );
+        assert!(
+            log.contains("LIVE_SHOULD_AUDIT"),
+            "live worker events must still be audited: {log}"
+        );
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
