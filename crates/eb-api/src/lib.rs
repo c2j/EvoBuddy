@@ -33,6 +33,7 @@ pub mod reading;
 pub mod registry;
 pub mod review;
 pub mod rpc;
+pub mod schedule;
 pub mod structured;
 pub mod web;
 pub(crate) mod xml;

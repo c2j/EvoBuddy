@@ -62,6 +62,13 @@ impl Host {
         let process_supervisor = crate::process_supervisor::HostSupervisor::new();
         eb_api::process::provide_supervisor(&ctx, process_supervisor.clone())
             .expect("provide the process supervisor");
+        // The schedule service shares the host's existing state lock and
+        // persistence; plugins ask it to schedule instead of writing files.
+        eb_api::schedule::provide_schedule_service(
+            &ctx,
+            Arc::new(crate::schedule::HostScheduleService),
+        )
+        .expect("provide the schedule service");
         let builtins: Vec<Arc<dyn EbPlugin>> = vec![
             Arc::new(eb_plugin_nav::NavPlugin),
             Arc::new(eb_plugin_notices::NoticesPlugin),

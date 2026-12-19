@@ -125,6 +125,82 @@ pub fn with_state_lock<T>(f: impl FnOnce() -> T) -> Option<T> {
     Some(f())
 }
 
+/// The host-side [`ScheduleService`]: validates an intent, writes it under the
+/// state lock, and reports which step failed instead of swallowing it.
+pub struct HostScheduleService;
+
+impl eb_api::schedule::ScheduleService for HostScheduleService {
+    fn schedule(
+        &self,
+        intent: eb_api::schedule::ScheduleIntent,
+    ) -> Result<eb_api::schedule::PlanId, eb_api::schedule::ScheduleError> {
+        schedule_intent(intent)
+    }
+}
+
+fn schedule_intent(
+    intent: eb_api::schedule::ScheduleIntent,
+) -> Result<eb_api::schedule::PlanId, eb_api::schedule::ScheduleError> {
+    use eb_api::schedule::{PlanId, ScheduleError, ScheduleIntent};
+
+    let ScheduleIntent::Once {
+        title,
+        prompt,
+        delay_secs,
+        scope,
+    } = &intent;
+    if title.trim().is_empty() {
+        return Err(ScheduleError::InvalidRequest(
+            "title must not be empty".into(),
+        ));
+    }
+    if prompt.trim().is_empty() {
+        return Err(ScheduleError::InvalidRequest(
+            "prompt must not be empty".into(),
+        ));
+    }
+    if *delay_secs == 0 {
+        return Err(ScheduleError::InvalidRequest(
+            "delay_secs must be greater than zero".into(),
+        ));
+    }
+    let ScheduleIntent::Once {
+        title,
+        prompt,
+        delay_secs,
+        scope,
+    } = intent;
+    let _lock = LockGuard::acquire_with(true).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            ScheduleError::LockContention
+        } else {
+            ScheduleError::PersistenceFailed(format!("could not lock schedule files: {error}"))
+        }
+    })?;
+    let mut jobs = load_jobs_strict().map_err(ScheduleError::PersistenceFailed)?;
+    let id = fresh_id("job");
+    let due = unix_now().saturating_add(delay_secs);
+    jobs.push(Job {
+        id: id.clone(),
+        kind: "once".into(),
+        title,
+        prompt,
+        due_at: due,
+        scope: scope.as_str().to_string(),
+        daily_minutes: 0,
+        interval_hours: 0,
+        periodic: None,
+        paused: false,
+        next_run_at: 0,
+        force: false,
+        deadline_minutes: 45,
+        template: String::new(),
+        suggest: Vec::new(),
+    });
+    save_jobs(&jobs).map_err(ScheduleError::PersistenceFailed)?;
+    Ok(PlanId::new(id))
+}
+
 #[cfg(unix)]
 fn lock_exclusive(file: &std::fs::File, nonblock: bool) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -745,7 +821,7 @@ pub fn add_once(title: &str, prompt: &str, delay_secs: u64, scope: &str) {
         template: String::new(),
         suggest: Vec::new(),
     });
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
 }
 
 pub fn add_plan(title: &str, daily_minutes: u32, suggest: &[String]) {
@@ -772,7 +848,7 @@ pub fn add_plan(title: &str, daily_minutes: u32, suggest: &[String]) {
         template: DEFAULT_TEMPLATE.to_string(),
         suggest: suggest.to_vec(),
     });
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
 }
 
 /// A recurring prompt schedule beyond daily/interval: which days, weeks,
@@ -887,7 +963,7 @@ pub fn add_interval(title: &str, prompt: &str, hours: u32, scope: &str) {
         template: String::new(),
         suggest: Vec::new(),
     });
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
 }
 
 /// A one-shot prompt at the next occurrence of `minutes` past local midnight.
@@ -934,7 +1010,7 @@ pub fn add_plan_full(
         },
         suggest: suggest.to_vec(),
     });
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
 }
 
 /// A recurring prompt on a weekly/biweekly/monthly/yearly grid.
@@ -965,7 +1041,7 @@ pub fn add_periodic(title: &str, prompt: &str, periodic: &Periodic, scope: &str)
         template: String::new(),
         suggest: Vec::new(),
     });
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
 }
 
 /// Pause or resume a job. Paused jobs stay on the page but every claim
@@ -979,7 +1055,7 @@ pub fn set_paused(index: usize, paused: bool) -> bool {
         return false;
     };
     job.paused = paused;
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
     true
 }
 
@@ -990,7 +1066,7 @@ pub fn remove_at(index: usize) {
     let mut jobs = load_jobs();
     if index < jobs.len() {
         jobs.remove(index);
-        save_jobs(&jobs);
+        save_jobs_logged(&jobs);
     }
 }
 
@@ -1014,7 +1090,7 @@ pub fn run_now(index: usize) -> bool {
     } else {
         job.due_at = 0;
     }
-    save_jobs(&jobs);
+    save_jobs_logged(&jobs);
     true
 }
 
@@ -1186,7 +1262,7 @@ pub fn update_job_template(job_id: &str, template: &str) {
         .find(|job| job.kind == "plan" && job.id == job_id)
     {
         job.template = template.to_string();
-        save_jobs(&jobs);
+        save_jobs_logged(&jobs);
     }
 }
 
@@ -1368,7 +1444,7 @@ fn claim_once(now: u64) -> Vec<Tick> {
                 || job.due_at != u64::MAX
         })
         .collect();
-    save_jobs(&keep);
+    save_jobs_logged(&keep);
     due
 }
 
@@ -1431,7 +1507,7 @@ fn generate_due(now: u64, offset: i32, snaps: &[TaskSnap]) -> Vec<Tick> {
         changed = true;
     }
     if changed {
-        save_jobs(&jobs);
+        save_jobs_logged(&jobs);
     }
     events
 }
@@ -1731,13 +1807,19 @@ fn fresh_id(prefix: &str) -> String {
 }
 
 fn load_jobs() -> Vec<Job> {
-    let Ok(text) = std::fs::read_to_string(jobs_path()) else {
-        return Vec::new();
-    };
-    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
-        return Vec::new();
-    };
-    values.into_iter().map(parse_job).collect()
+    load_jobs_strict().unwrap_or_default()
+}
+
+fn load_jobs_strict() -> Result<Vec<Job>, String> {
+    match std::fs::read_to_string(jobs_path()) {
+        Ok(text) => {
+            let values = serde_json::from_str::<Vec<serde_json::Value>>(&text)
+                .map_err(|error| format!("{} is not valid JSON: {error}", jobs_path().display()))?;
+            Ok(values.into_iter().map(parse_job).collect())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("could not read {}: {error}", jobs_path().display())),
+    }
 }
 
 fn parse_job(value: serde_json::Value) -> Job {
@@ -1776,9 +1858,18 @@ fn parse_job(value: serde_json::Value) -> Job {
     }
 }
 
-fn save_jobs(jobs: &[Job]) {
+fn save_jobs(jobs: &[Job]) -> Result<(), String> {
     let values: Vec<serde_json::Value> = jobs.iter().map(job_json).collect();
-    write_atomic(&jobs_path(), &values);
+    let bytes = serde_json::to_vec_pretty(&values)
+        .map_err(|error| format!("{}: {error}", jobs_path().display()))?;
+    crate::state::write_atomic(&jobs_path(), &bytes)
+        .map_err(|error| format!("{}: {error}", jobs_path().display()))
+}
+
+fn save_jobs_logged(jobs: &[Job]) {
+    if let Err(error) = save_jobs(jobs) {
+        eprintln!("scheduler: could not save schedule jobs: {error}");
+    }
 }
 
 fn job_json(job: &Job) -> serde_json::Value {
@@ -1841,27 +1932,28 @@ fn load_plans() -> Vec<PlanRun> {
 fn save_plans(plans: &[PlanRun]) {
     // `&plans` keeps the slice behind a sized reference. `plans` alone is
     // `&[PlanRun]`, which the `impl Serialize` bound treats as unsized.
-    write_atomic(&plans_path(), &plans);
-}
-
-fn write_atomic(path: &Path, value: &impl Serialize) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let bytes = serde_json::to_vec_pretty(value).unwrap_or_else(|_| b"[]".to_vec());
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_err() {
-        return;
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::rename(&tmp, path);
+    let bytes = match serde_json::to_vec_pretty(&plans) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("scheduler: could not serialize plans: {error}");
+            return;
+        }
+    };
+    if let Err(error) = crate::state::write_atomic(&plans_path(), &bytes) {
+        eprintln!(
+            "scheduler: could not save {}: {error}",
+            plans_path().display()
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use eb_api::schedule::{ScheduleError, ScheduleIntent, ScheduleScope, ScheduleService};
+    use eb_api::EbPlugin;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3103,6 +3195,290 @@ mod tests {
             assert!(item.workspace_id.is_none());
             assert!(item.workspace_name.is_empty());
         }
+    }
+
+    struct FixtureSchedulePage {
+        service: Mutex<Option<Arc<dyn ScheduleService>>>,
+    }
+
+    impl eb_api::EbPlugin for FixtureSchedulePage {
+        fn id(&self) -> &'static str {
+            "schedule-page-fixture"
+        }
+
+        fn mount(&self, ui: &eb_api::Ui) -> Result<(), eb_api::CordisError> {
+            let service = eb_api::schedule::schedule_service(ui.ctx).ok_or_else(|| {
+                eb_api::CordisError::ServiceNotFound("ScheduleService".into())
+            })?;
+            *self.service.lock().unwrap() = Some(service);
+            Ok(())
+        }
+    }
+
+    struct FixtureAdapter {
+        page: Arc<FixtureSchedulePage>,
+        contribs: Arc<Mutex<eb_api::contrib::Contribs>>,
+    }
+
+    impl rutis::Plugin for FixtureAdapter {
+        fn name(&self) -> &str {
+            self.page.id()
+        }
+
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::BoxFuture<'a, Result<rutis::Effect, eb_api::CordisError>> {
+            Box::pin(async move {
+                let ui = eb_api::Ui {
+                    ctx,
+                    contribs: &self.contribs,
+                };
+                self.page.mount(&ui)?;
+                Ok(rutis::Effect::Done)
+            })
+        }
+    }
+
+    fn fixture_intent(title: &str) -> ScheduleIntent {
+        ScheduleIntent::Once {
+            title: title.into(),
+            prompt: "Summarize yesterday's build".into(),
+            delay_secs: 3600,
+            scope: ScheduleScope::Task,
+        }
+    }
+
+    #[test]
+    fn plugin_page_fixture_schedules_a_delayed_once_plan_that_scheduled_reads_back() {
+        let dir = temp_dir("schedule-service-fixture");
+        let _guard = DirGuard::push(dir.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let ctx = rutis::Ctx::root_with(runtime.handle().clone());
+        assert!(
+            eb_api::schedule::schedule_service(&ctx).is_none(),
+            "the service is absent until the host provides it"
+        );
+        eb_api::schedule::provide_schedule_service(&ctx, Arc::new(HostScheduleService)).unwrap();
+        let page = Arc::new(FixtureSchedulePage {
+            service: Mutex::new(None),
+        });
+        let contribs = Arc::new(Mutex::new(eb_api::contrib::Contribs::default()));
+        let fiber = ctx.plugin(FixtureAdapter {
+            page: page.clone(),
+            contribs,
+        });
+        runtime.block_on(async {
+            fiber.await.expect("fixture plugin page mounts");
+        });
+        let service = page
+            .service
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("fixture page received ScheduleService from the rutis service table");
+        let before = unix_now();
+        let id = service
+            .schedule(ScheduleIntent::Once {
+                title: "Plugin follow-up".into(),
+                prompt: "Summarize yesterday's build".into(),
+                delay_secs: 3600,
+                scope: ScheduleScope::Task,
+            })
+            .expect("the delayed once plan persists");
+        let after = unix_now();
+
+        // The Scheduled page reads `rows()` on every manual open; nothing is
+        // cached in the plugin or in the service.
+        let rows = rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id.as_str());
+        assert_eq!(rows[0].title, "Plugin follow-up");
+        assert_eq!(rows[0].prompt, "Summarize yesterday's build");
+        assert!(!rows[0].paused);
+        assert!(
+            rows[0].when.starts_with("in "),
+            "a delayed job must show its countdown, got {}",
+            rows[0].when
+        );
+        let listed = crate::catalog::scheduled();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "Plugin follow-up");
+        assert_eq!(listed[0].1, "Summarize yesterday's build");
+        assert!(listed[0].2.starts_with("in "));
+
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("scheduled.json")).unwrap(),
+        )
+        .unwrap();
+        let job = persisted
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == id.as_str())
+            .expect("returned PlanId matches the persisted row");
+        assert!(job.get("kind").is_none(), "once rows keep the legacy shape");
+        assert_eq!(job["title"], "Plugin follow-up");
+        assert_eq!(job["prompt"], "Summarize yesterday's build");
+        assert_eq!(job["scope"], "task");
+        let due_at = job["due_at"].as_u64().unwrap();
+        assert!(
+            (before + 3600..=after + 3600).contains(&due_at),
+            "due_at {due_at} outside [{}, {}]",
+            before + 3600,
+            after + 3600
+        );
+
+        let reloaded = load_jobs();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].id, id.as_str());
+        assert_eq!(reloaded[0].kind, "once");
+    }
+
+    #[test]
+    fn schedule_service_reports_lock_contention_instead_of_success() {
+        let dir = temp_dir("schedule-service-lock");
+        let _guard = DirGuard::push(dir.clone());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_dir = dir.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = DirGuard::push(holder_dir);
+            let lock = LockGuard::acquire().expect("hold the schedule state lock");
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(lock);
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the holder acquired the lock");
+        let result = HostScheduleService.schedule(fixture_intent("Busy lock"));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert_eq!(result, Err(ScheduleError::LockContention));
+        assert!(
+            !dir.join("scheduled.json").exists(),
+            "a busy lock must not write a plan"
+        );
+    }
+
+    #[test]
+    fn schedule_service_reports_persistence_failure_when_the_state_cannot_be_written() {
+        let dir = temp_dir("schedule-service-write-fail");
+        let _guard = DirGuard::push(dir.clone());
+        std::fs::create_dir_all(dir.join("scheduled.json")).unwrap();
+        std::fs::write(dir.join("scheduled.json").join("occupied"), b"keep").unwrap();
+        let result = HostScheduleService.schedule(fixture_intent("Write fail"));
+        assert!(
+            matches!(result, Err(ScheduleError::PersistenceFailed(_))),
+            "got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("scheduled.json").join("occupied")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedule_service_does_not_return_ok_when_the_atomic_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("schedule-service-atomic-fail");
+        let _guard = DirGuard::push(dir.clone());
+        std::fs::write(
+            dir.join("scheduled.json"),
+            serde_json::json!([{
+                "id": "job-existing",
+                "kind": "once",
+                "title": "Existing",
+                "prompt": "Keep me",
+                "due_at": unix_now() + 7200
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("schedule.lock"), b"").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = HostScheduleService.schedule(fixture_intent("Atomic fail"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(result, Err(ScheduleError::PersistenceFailed(_))),
+            "a failed save must not be reported as scheduled, got {result:?}"
+        );
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("scheduled.json")).unwrap(),
+        )
+        .unwrap();
+        let jobs = persisted.as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "the previous schedule must stay intact");
+        assert_eq!(jobs[0]["id"], "job-existing");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name != "scheduled.json" && name != "schedule.lock")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a failed atomic write left files behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn schedule_service_refuses_to_overwrite_corrupt_state() {
+        let dir = temp_dir("schedule-service-corrupt");
+        let _guard = DirGuard::push(dir.clone());
+        std::fs::write(dir.join("scheduled.json"), b"{not json").unwrap();
+        let result = HostScheduleService.schedule(fixture_intent("Corrupt state"));
+        assert!(
+            matches!(result, Err(ScheduleError::PersistenceFailed(_))),
+            "got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("scheduled.json")).unwrap(),
+            b"{not json"
+        );
+    }
+
+    #[test]
+    fn schedule_service_validates_intent_before_touching_state() {
+        let dir = temp_dir("schedule-service-validation");
+        let _guard = DirGuard::push(dir.clone());
+        for intent in [
+            ScheduleIntent::Once {
+                title: "   ".into(),
+                prompt: "valid prompt".into(),
+                delay_secs: 60,
+                scope: ScheduleScope::Task,
+            },
+            ScheduleIntent::Once {
+                title: "Valid title".into(),
+                prompt: "\n\t".into(),
+                delay_secs: 60,
+                scope: ScheduleScope::Task,
+            },
+            ScheduleIntent::Once {
+                title: "Valid title".into(),
+                prompt: "valid prompt".into(),
+                delay_secs: 0,
+                scope: ScheduleScope::Task,
+            },
+        ] {
+            let error = HostScheduleService.schedule(intent).unwrap_err();
+            assert!(
+                matches!(error, ScheduleError::InvalidRequest(_)),
+                "got {error:?}"
+            );
+        }
+        assert!(!dir.join("scheduled.json").exists());
+        assert!(
+            !dir.join("schedule.lock").exists(),
+            "validation failures must not touch the lock or state file"
+        );
     }
 
 }
