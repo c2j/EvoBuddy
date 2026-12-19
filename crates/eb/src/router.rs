@@ -64,14 +64,9 @@ pub struct RouterConfig {
 
 impl Default for RouterConfig {
     fn default() -> Self {
-        let env_agent = std::env::var("EVOBUDDY_ACP_AGENT").ok();
-        let acp = env_agent
-            .as_deref()
-            .and_then(agents::find)
-            .filter(|entry| entry.selectable())
-            .unwrap_or_else(agents::default_entry)
-            .id()
-            .to_string();
+        // Same precedence as `agents::selected`: EVOBUDDY_ACP_AGENT, then
+        // ~/.evobuddy/acp.json, then the first manifest entry.
+        let acp = agents::selected().id().to_string();
         let default = if std::env::var("EB_AGENT").ok().as_deref() == Some("demo")
             || crate::selftest::requested()
         {
@@ -520,14 +515,12 @@ pub fn label() -> String {
 mod tests {
     use super::*;
 
-    static HOME_LOCK: Mutex<()> = Mutex::new(());
-
     /// The exact restart scenario from the field: router.json is saved
     /// without api_key (it lives in credentials.json), and load() must
     /// restore the custom model and re-attach the key.
     #[test]
     fn custom_config_survives_a_restart() {
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = crate::agents::home_test_lock();
         let temp = std::env::temp_dir().join(format!("eb-router-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(temp.join(".evobuddy")).unwrap();
@@ -563,7 +556,7 @@ mod tests {
     fn router_save_writes_private_credentials() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = crate::agents::home_test_lock();
         let temp = std::env::temp_dir().join(format!(
             "eb-router-credentials-{}-{}",
             std::process::id(),
@@ -598,7 +591,7 @@ mod tests {
 
     #[test]
     fn router_save_propagates_credentials_write_failure() {
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = crate::agents::home_test_lock();
         let temp = std::env::temp_dir().join(format!(
             "eb-router-credential-fail-{}-{}",
             std::process::id(),
@@ -672,6 +665,130 @@ mod tests {
         assert_eq!(route_label(Some("acp:pi")), "ACP · pi");
         assert_eq!(menu_index(Some("acp:gone")), 0);
     }
+
+    struct HomeAgentReset {
+        home: Option<std::ffi::OsString>,
+        agent: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for HomeAgentReset {
+        fn drop(&mut self) {
+            match &self.home {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.agent {
+                Some(agent) => std::env::set_var("EVOBUDDY_ACP_AGENT", agent),
+                None => std::env::remove_var("EVOBUDDY_ACP_AGENT"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_acp_slot_from_acp_json_selects_and_completes_a_fixture_turn() {
+        use std::process::{Command, Stdio};
+
+        if !Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("skipping custom ACP integration test: python3 not available");
+            return;
+        }
+        let _guard = crate::agents::home_test_lock();
+        let temp = std::env::temp_dir().join(format!(
+            "eb-router-custom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join(".evobuddy")).unwrap();
+        let _reset = HomeAgentReset {
+            home: std::env::var_os("HOME"),
+            agent: std::env::var_os("EVOBUDDY_ACP_AGENT"),
+        };
+        std::env::set_var("HOME", &temp);
+        std::env::remove_var("EVOBUDDY_ACP_AGENT");
+
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/eb-plugin-acp-agent/tests/fixtures/fake_acp.py")
+            .canonicalize()
+            .expect("fake ACP fixture");
+        let entry = crate::agents::save_custom(
+            fixture.to_str().unwrap(),
+            r#"["--custom"]"#,
+            "Fixture Custom",
+        )
+        .unwrap();
+        crate::agents::save(entry).unwrap();
+        // Simulate a restart: selection comes from acp.json, not the env var.
+        std::env::remove_var("EVOBUDDY_ACP_AGENT");
+
+        let outcome = (|| -> Result<String, String> {
+            let config = load();
+            if config.default != DefaultRoute::Acp || config.acp != "custom" {
+                return Err(format!(
+                    "custom selection did not survive restart: {:?} {:?}",
+                    config.default, config.acp
+                ));
+            }
+            let entry = agents::find(&config.acp).ok_or("custom entry missing")?;
+            if entry.label() != "Fixture Custom" {
+                return Err(format!("unexpected label {}", entry.label()));
+            }
+            if entry.args() != ["--custom"] {
+                return Err(format!("unexpected args {:?}", entry.args()));
+            }
+            if !entry.installed() {
+                return Err("custom fixture command should be installed".into());
+            }
+            let rows = menu_rows();
+            if !rows
+                .iter()
+                .any(|row| row.route == "acp:custom" && row.label == "ACP · Fixture Custom")
+            {
+                return Err("custom row missing from route menu".into());
+            }
+            if route_label(Some("acp:custom")) != "ACP · Fixture Custom"
+                || menu_index(Some("acp:custom")) == 0
+            {
+                return Err("custom route label/index not wired".into());
+            }
+            let acp = AcpAgent::new(acp_config(entry));
+            let (sink, stream) = AgentSink::channel();
+            let _handle = acp.start("hello custom", sink);
+            let mut deltas = String::new();
+            loop {
+                match stream.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(eb_api::AgentEvent::Delta { text }) => deltas.push_str(&text),
+                    Ok(eb_api::AgentEvent::Finished) => break,
+                    Ok(eb_api::AgentEvent::Failed { message }) => {
+                        return Err(format!("fixture turn failed: {message}"));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "fixture stream ended early: {error:?} (deltas {deltas:?})"
+                        ));
+                    }
+                }
+            }
+            if !deltas.contains("Hello from ACP.") {
+                return Err(format!("unexpected fixture answer {deltas:?}"));
+            }
+            Ok(deltas)
+        })();
+        let _ = std::fs::remove_dir_all(&temp);
+        outcome.unwrap();
+    }
 }
 
 fn acp_route_entry(route: &str) -> Option<&'static AgentEntry> {
@@ -692,18 +809,32 @@ struct MenuRow {
 }
 
 fn menu_rows() -> &'static [MenuRow] {
-    static ROWS: OnceLock<Vec<MenuRow>> = OnceLock::new();
-    ROWS.get_or_init(|| {
-        agents::all()
+    static ROWS: OnceLock<Mutex<Option<(usize, &'static [MenuRow])>>> = OnceLock::new();
+    let entries = agents::all();
+    // `all()` returns a stable leaked slice until the custom ACP config
+    // changes; rebuilding on a pointer change lets Settings introduce a custom
+    // slot without restarting the process.
+    let key = entries.as_ptr() as usize;
+    let cache = ROWS.get_or_init(|| Mutex::new(None));
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_key, rows)) = *cache {
+        if cached_key == key {
+            return rows;
+        }
+    }
+    let rows: &'static [MenuRow] = Box::leak(
+        entries
             .iter()
             .filter(|entry| entry.selectable())
             .map(|entry| MenuRow {
                 route: leak(&format!("acp:{}", entry.id())),
                 label: leak(&format!("ACP · {}", entry.label())),
             })
-            .collect()
-    })
-    .as_slice()
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    *cache = Some((key, rows));
+    rows
 }
 
 /// `Contribs::menus` holds `&'static str`, so the labels outlive the table

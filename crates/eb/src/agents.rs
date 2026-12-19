@@ -22,12 +22,27 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use eb_plugin_acp_agent::AcpConfig;
 use serde::Deserialize;
 
 const BUILTIN: &str = include_str!("../data/agents.json");
 const EXPERIMENTAL_ENV: &str = "EVOBUDDY_ACP_EXPERIMENTAL";
+
+/// Reserved manifest id for the `~/.evobuddy/acp.json` custom slot.
+pub const CUSTOM_ID: &str = "custom";
+
+/// The custom ACP command configured in `~/.evobuddy/acp.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomAcpConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    /// The argument text as the settings form shows it; a JSON array is
+    /// rendered as JSON so [`AcpConfig::parse_args`] round-trips it exactly.
+    pub args_text: String,
+    pub name: String,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentEntry {
@@ -162,6 +177,11 @@ impl AgentEntry {
     }
 
     pub fn installed(&self) -> bool {
+        // A custom command is user-supplied: there is no manifest identity to
+        // cross-check, so "installed" is just "this executable file exists".
+        if self.id == CUSTOM_ID {
+            return self.commands.iter().any(|candidate| resolve(candidate).is_some());
+        }
         self.commands.iter().any(|candidate| resolve(candidate).is_some())
             && self.requires.iter().all(|name| resolve(name).is_some())
             && self.self_present()
@@ -363,9 +383,32 @@ fn valid_id(id: &str) -> bool {
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
-/// The routable agents, in menu order.
+/// The routable agents, in menu order. A configured custom ACP slot is
+/// appended (or replaces a user entry with the reserved id) at the end.
 pub fn all() -> &'static [AgentEntry] {
-    merged()
+    static ALL: OnceLock<Mutex<Option<(Option<usize>, &'static [AgentEntry])>>> = OnceLock::new();
+    let custom = custom_entry();
+    let key = custom.map(|entry| entry as *const AgentEntry as usize);
+    let cache = ALL.get_or_init(|| Mutex::new(None));
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_key, entries)) = *cache {
+        if cached_key == key {
+            return entries;
+        }
+    }
+    let entries: &'static [AgentEntry] = match custom {
+        None => merged(),
+        Some(custom) => {
+            let mut entries = merged().to_vec();
+            match entries.iter_mut().find(|entry| entry.id == CUSTOM_ID) {
+                Some(slot) => *slot = custom.clone(),
+                None => entries.push(custom.clone()),
+            }
+            Box::leak(entries.into_boxed_slice())
+        }
+    };
+    *cache = Some((key, entries));
+    entries
 }
 
 /// Manifest entries that cannot be routed yet: the candidates whose ACP entry
@@ -377,7 +420,10 @@ pub fn candidates() -> &'static [AgentEntry] {
         builtin()
             .candidates
             .iter()
-            .filter(|candidate| merged().iter().all(|known| known.id != candidate.id))
+            .filter(|candidate| {
+                !merged().iter().any(|known| known.id == candidate.id)
+                    && !(candidate.id == CUSTOM_ID && custom_entry().is_some())
+            })
             .cloned()
             .collect()
     })
@@ -385,6 +431,11 @@ pub fn candidates() -> &'static [AgentEntry] {
 }
 
 pub fn find(id: &str) -> Option<&'static AgentEntry> {
+    if id == CUSTOM_ID {
+        if let Some(custom) = custom_entry() {
+            return Some(custom);
+        }
+    }
     all().iter().find(|entry| entry.id == id)
 }
 
@@ -416,6 +467,229 @@ fn config_path() -> PathBuf {
         .join(".evobuddy/acp.json")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CustomFileState {
+    Missing,
+    Absent,
+    Invalid(String),
+    Configured(CustomAcpConfig),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomKey {
+    path: PathBuf,
+    state: CustomFileState,
+}
+
+#[derive(Default)]
+struct CustomCache {
+    key: Option<CustomKey>,
+    entry: Option<&'static AgentEntry>,
+}
+
+fn custom_from_value(value: &serde_json::Value) -> Result<Option<CustomAcpConfig>, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "acp.json must contain a JSON object".to_string())?;
+    let block = if let Some(block) = object.get("custom") {
+        block
+    } else if object.contains_key("command") {
+        // Also accept the flat shape so a hand-written acp.json works.
+        value
+    } else if object.get("agent").and_then(serde_json::Value::as_str) == Some(CUSTOM_ID) {
+        return Err("custom ACP agent is selected but no command is configured".into());
+    } else {
+        return Ok(None);
+    };
+    let block = block
+        .as_object()
+        .ok_or_else(|| "custom ACP config must be an object".to_string())?;
+    let command = block
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| "custom ACP config needs a non-empty command".to_string())?;
+    let (args, args_text) = match block.get("args") {
+        None | Some(serde_json::Value::Null) => (Vec::new(), String::new()),
+        Some(serde_json::Value::String(raw)) => (AcpConfig::parse_args(raw), raw.trim().to_string()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut args = Vec::with_capacity(items.len());
+            for item in items {
+                args.push(
+                    item.as_str()
+                        .ok_or_else(|| "custom ACP args must be strings".to_string())?
+                        .to_string(),
+                );
+            }
+            let text = serde_json::to_string(&args).map_err(|error| error.to_string())?;
+            (args, text)
+        }
+        Some(_) => {
+            return Err("custom ACP args must be a string or an array of strings".into());
+        }
+    };
+    let name = match block.get("name") {
+        None | Some(serde_json::Value::Null) => "Custom ACP agent".to_string(),
+        Some(serde_json::Value::String(name)) if !name.trim().is_empty() => name.trim().to_string(),
+        Some(serde_json::Value::String(_)) => "Custom ACP agent".to_string(),
+        Some(_) => return Err("custom ACP name must be a string".into()),
+    };
+    Ok(Some(CustomAcpConfig {
+        command: command.to_string(),
+        args,
+        args_text,
+        name,
+    }))
+}
+
+fn read_acp_value(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .map(Some)
+            .map_err(|error| format!("bad json: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn read_custom_config() -> Result<Option<CustomAcpConfig>, String> {
+    match read_acp_value(&config_path())? {
+        Some(value) => custom_from_value(&value),
+        None => Ok(None),
+    }
+}
+
+/// The saved custom ACP configuration, read from `~/.evobuddy/acp.json`
+/// without rewriting it. A malformed file is reported as an error and leaves
+/// the saved configuration untouched.
+pub fn custom_config() -> Result<Option<CustomAcpConfig>, String> {
+    read_custom_config()
+}
+
+fn custom_entry_from(config: &CustomAcpConfig) -> AgentEntry {
+    AgentEntry {
+        id: CUSTOM_ID.into(),
+        label: config.name.clone(),
+        description: format!(
+            "Custom ACP agent configured in {}",
+            shorten_home(&config_path())
+        ),
+        commands: vec![config.command.clone()],
+        args: config.args.clone(),
+        env: BTreeMap::new(),
+        requires: Vec::new(),
+        home: Vec::new(),
+        min_version: None,
+        hint: None,
+        experimental: false,
+        source: Source {
+            kind: "custom".into(),
+            id: None,
+        },
+    }
+}
+
+fn custom_entry() -> Option<&'static AgentEntry> {
+    static CUSTOM: OnceLock<Mutex<CustomCache>> = OnceLock::new();
+    let path = config_path();
+    let (state, config) = match read_acp_value(&path) {
+        Ok(None) => (CustomFileState::Missing, None),
+        Ok(Some(value)) => match custom_from_value(&value) {
+            Ok(Some(config)) => (
+                CustomFileState::Configured(config.clone()),
+                Some(config),
+            ),
+            Ok(None) => (CustomFileState::Absent, None),
+            Err(error) => (CustomFileState::Invalid(error), None),
+        },
+        Err(error) => (CustomFileState::Invalid(error), None),
+    };
+    let key = CustomKey { path, state };
+    let cache = CUSTOM.get_or_init(|| Mutex::new(CustomCache::default()));
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.key.as_ref() != Some(&key) {
+        cache.entry = config
+            .as_ref()
+            .map(|config| -> &'static AgentEntry { Box::leak(Box::new(custom_entry_from(config))) });
+        cache.key = Some(key);
+    }
+    cache.entry
+}
+
+fn acp_object_for_write(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "{} is not valid JSON ({error}); refusing to overwrite it",
+                    path.display()
+                )
+            })?;
+            match value {
+                serde_json::Value::Object(object) => Ok(object),
+                _ => Err(format!(
+                    "{} must contain a JSON object; refusing to overwrite it",
+                    path.display()
+                )),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::Map::new())
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn write_acp_object(
+    path: &Path,
+    object: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let root = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let value = serde_json::Value::Object(object);
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&value).unwrap_or_default(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Save the custom ACP slot into `~/.evobuddy/acp.json` without dropping the
+/// selection or any other members. Returns the freshly built manifest entry;
+/// the caller can then select it through [`save`].
+pub fn save_custom(
+    command: &str,
+    args_text: &str,
+    name: &str,
+) -> Result<&'static AgentEntry, String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("executable path is required".into());
+    }
+    let name = name.trim();
+    let name = if name.is_empty() {
+        "Custom ACP agent"
+    } else {
+        name
+    };
+    let path = config_path();
+    let mut object = acp_object_for_write(&path)?;
+    object.insert(
+        "custom".into(),
+        serde_json::json!({
+            "command": command,
+            "args": args_text.trim(),
+            "name": name,
+        }),
+    );
+    write_acp_object(&path, object)?;
+    custom_entry().ok_or_else(|| "custom ACP config was not accepted".to_string())
+}
+
 pub fn selected() -> &'static AgentEntry {
     if let Ok(value) = std::env::var("EVOBUDDY_ACP_AGENT") {
         if let Some(entry) = find(&value).filter(|entry| entry.selectable()) {
@@ -443,17 +717,13 @@ pub fn save(entry: &AgentEntry) -> Result<(), String> {
             entry.label()
         ));
     }
-    let root = config_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let value = serde_json::json!({ "agent": entry.id() });
-    std::fs::write(
-        config_path(),
-        serde_json::to_string_pretty(&value).unwrap_or_default(),
-    )
-    .map_err(|error| error.to_string())?;
+    let path = config_path();
+    let mut object = acp_object_for_write(&path)?;
+    object.insert(
+        "agent".into(),
+        serde_json::Value::String(entry.id().to_string()),
+    );
+    write_acp_object(&path, object)?;
     std::env::set_var("EVOBUDDY_ACP_AGENT", entry.id());
     Ok(())
 }
@@ -467,6 +737,12 @@ pub fn external_env() -> Vec<(String, String)> {
         Ok(value) => vec![("LD_LIBRARY_PATH".to_string(), value)],
         Err(_) => Vec::new(),
     }
+}
+
+#[cfg(test)]
+pub fn home_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -785,5 +1061,218 @@ mod tests {
             r#"{"id":"x","label":"x","description":"d","commands":["x"],"args":[],"source":{"kind":"user"},"future":1}"#
         )
         .is_ok());
+    }
+    struct EnvGuard {
+        name: &'static str,
+        value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn remove(name: &'static str) -> Self {
+            let guard = Self {
+                name,
+                value: std::env::var_os(name),
+            };
+            std::env::remove_var(name);
+            guard
+        }
+
+        fn set(name: &'static str, value: &str) -> Self {
+            let guard = Self {
+                name,
+                value: std::env::var_os(name),
+            };
+            std::env::set_var(name, value);
+            guard
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.value {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn custom_acp_config_parses_nested_and_flat_shapes() {
+        let nested = serde_json::json!({
+            "agent": "custom",
+            "custom": { "command": " /bin/echo ", "args": "--x [1]", "name": " Mine " }
+        });
+        let config = custom_from_value(&nested).unwrap().unwrap();
+        assert_eq!(config.command, "/bin/echo");
+        assert_eq!(config.args, ["--x", "[1]"]);
+        assert_eq!(config.args_text, "--x [1]");
+        assert_eq!(config.name, "Mine");
+
+        let array = serde_json::json!({
+            "custom": { "command": "/bin/echo", "args": ["a b", "c"], "name": "" }
+        });
+        let config = custom_from_value(&array).unwrap().unwrap();
+        assert_eq!(config.args, ["a b", "c"]);
+        assert_eq!(
+            AcpConfig::parse_args(&config.args_text),
+            ["a b", "c"],
+            "array args must round-trip through the form text"
+        );
+        assert_eq!(config.name, "Custom ACP agent");
+
+        let flat = serde_json::json!({
+            "agent": "custom",
+            "command": "/bin/echo",
+            "args": "one two",
+            "name": "Flat"
+        });
+        let config = custom_from_value(&flat).unwrap().unwrap();
+        assert_eq!(config.command, "/bin/echo");
+        assert_eq!(config.args, ["one", "two"]);
+        assert_eq!(config.name, "Flat");
+
+        assert!(custom_from_value(&serde_json::json!({"agent": "custom"})).is_err());
+        assert!(custom_from_value(&serde_json::json!({"custom": {"command": ""}})).is_err());
+        assert!(custom_from_value(&serde_json::json!({"custom": {"command": "/x", "args": 5}})).is_err());
+        assert!(custom_from_value(&serde_json::json!({"custom": {"command": "/x", "name": 5}})).is_err());
+        assert!(custom_from_value(&serde_json::json!({"agent": "opencode"})).unwrap().is_none());
+    }
+
+    #[test]
+    fn custom_config_writes_preserve_other_acp_json_members() {
+        let _guard = home_test_lock();
+        let _agent = EnvGuard::remove("EVOBUDDY_ACP_AGENT");
+        let temp = scratch("custom-save");
+        let root = temp.join(".evobuddy");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("acp.json");
+        std::fs::write(
+            &path,
+            r#"{"agent":"opencode","custom":{"command":"/old","args":"x","name":"Old"},"extra":{"keep":1}}"#,
+        )
+        .unwrap();
+        let program = temp.join("fake-agent");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        let _home = EnvGuard::set("HOME", temp.to_str().unwrap());
+
+        let entry = save_custom(
+            program.to_str().unwrap(),
+            r#"["--stdio","-x"]"#,
+            "My Agent",
+        )
+        .unwrap();
+        assert_eq!(entry.id(), CUSTOM_ID);
+        assert_eq!(entry.label(), "My Agent");
+        assert_eq!(entry.args(), ["--stdio", "-x"]);
+        assert_eq!(entry.source_label(), "custom");
+        assert!(entry.installed());
+        assert!(entry.verified());
+        save(entry).unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["agent"], "custom");
+        assert_eq!(stored["custom"]["command"], program.to_str().unwrap());
+        assert_eq!(stored["custom"]["args"], r#"["--stdio","-x"]"#);
+        assert_eq!(stored["custom"]["name"], "My Agent");
+        assert_eq!(stored["extra"]["keep"], 1);
+
+        assert_eq!(selected().id(), "custom");
+        assert_eq!(find("custom").unwrap().label(), "My Agent");
+        assert!(all().iter().any(|entry| entry.id() == "custom"));
+
+        // EVOBUDDY_ACP_AGENT keeps overriding the saved file.
+        std::env::set_var("EVOBUDDY_ACP_AGENT", "opencode");
+        assert_eq!(selected().id(), "opencode");
+        std::env::remove_var("EVOBUDDY_ACP_AGENT");
+        assert_eq!(selected().id(), "custom");
+
+        drop(_home);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn custom_slot_is_installed_only_when_its_executable_file_exists() {
+        let _guard = home_test_lock();
+        let _agent = EnvGuard::remove("EVOBUDDY_ACP_AGENT");
+        let temp = scratch("custom-installed");
+        std::fs::create_dir_all(temp.join(".evobuddy")).unwrap();
+        let _home = EnvGuard::set("HOME", temp.to_str().unwrap());
+        let missing = temp.join("not-yet-there");
+        let entry = save_custom(missing.to_str().unwrap(), "", "Missing").unwrap();
+        assert!(entry.requires().is_empty());
+        assert!(entry.home().is_empty());
+        assert!(!entry.installed());
+        assert!(!entry.verified());
+
+        std::fs::write(&missing, "#!/bin/sh\n").unwrap();
+        assert!(entry.installed());
+        assert!(entry.verified());
+
+        drop(_home);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn corrupt_custom_config_falls_back_without_clearing_acp_json() {
+        let _guard = home_test_lock();
+        let _agent = EnvGuard::remove("EVOBUDDY_ACP_AGENT");
+        let temp = scratch("custom-corrupt");
+        std::fs::create_dir_all(temp.join(".evobuddy")).unwrap();
+        let path = temp.join(".evobuddy/acp.json");
+        let _home = EnvGuard::set("HOME", temp.to_str().unwrap());
+
+        for broken in [
+            r#"{"agent":"custom","custom":{"command":123}}"#,
+            r#"{"agent":"custom"}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(custom_config().is_err(), "{broken} should be rejected");
+            assert_eq!(selected().id(), default_entry().id(), "{broken}");
+            assert!(find("custom").is_none(), "{broken}");
+            assert!(!all().iter().any(|entry| entry.id() == "custom"), "{broken}");
+            // Selecting another slot updates "agent" but keeps the failed
+            // custom block untouched instead of silently clearing it.
+            save(default_entry()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(stored["agent"], default_entry().id());
+            if let Some(custom) = serde_json::from_str::<serde_json::Value>(broken)
+                .unwrap()
+                .get("custom")
+                .cloned()
+            {
+                assert_eq!(stored["custom"], custom, "{broken}");
+            }
+            std::env::remove_var("EVOBUDDY_ACP_AGENT");
+        }
+
+        let unreadable = "not json at all";
+        std::fs::write(&path, unreadable).unwrap();
+        assert!(custom_config().is_err());
+        assert_eq!(selected().id(), default_entry().id());
+        assert!(find("custom").is_none());
+        let save_error = save(default_entry()).unwrap_err();
+        assert!(
+            save_error.contains("refusing to overwrite"),
+            "unexpected selection save error: {save_error}"
+        );
+        let custom_error = save_custom("/bin/sh", "", "Saved").unwrap_err();
+        assert!(
+            custom_error.contains("refusing to overwrite"),
+            "unexpected custom save error: {custom_error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            unreadable,
+            "a failed write must leave acp.json exactly as it was"
+        );
+
+        std::fs::write(&path, r#"{"agent":"opencode"}"#).unwrap();
+        assert!(custom_config().unwrap().is_none());
+        assert!(find("custom").is_none());
+
+        drop(_home);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

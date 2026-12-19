@@ -31,6 +31,14 @@ EOF
 EvoBuddy never downloads, installs or upgrades an agent: an entry that does not
 resolve shows as "not found" together with its `hint`.
 
+The **Custom ACP agent** form at the bottom of the page (Executable, Arguments,
+Display name) writes the reserved `custom` slot to `~/.evobuddy/acp.json`
+(`custom.command` / `custom.args` / `custom.name`) and selects it with
+**Save & Use**. The custom slot only checks that the executable is a file; other
+members of `acp.json` are preserved, and a corrupt custom block falls back to
+the default slot without clearing the file. See `docs/acp-agent.md` → 自定义 ACP
+槽.
+
 **Rescan this machine** (top of the ACP list) re-runs the local scan and redraws
 the table in place. The scan is pure `stat` — no process is spawned, nothing is
 downloaded, nothing is written — and it looks wider than `PATH` (nvm, fnm,

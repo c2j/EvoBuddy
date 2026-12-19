@@ -164,7 +164,7 @@ impl AcpConfig {
         }
         let args = std::env::var("EVOBUDDY_ACP_ARGS")
             .ok()
-            .map(|raw| parse_args(&raw))
+            .map(|raw| AcpConfig::parse_args(&raw))
             .unwrap_or_default();
         let cwd = std::env::var("EVOBUDDY_ACP_CWD")
             .ok()
@@ -204,16 +204,25 @@ impl AcpConfig {
 }
 
 fn parse_args(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('[') {
-        if let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) {
-            return values;
+    AcpConfig::parse_args(raw)
+}
+
+impl AcpConfig {
+    /// Parse an argument string exactly like `EVOBUDDY_ACP_ARGS`: a JSON array
+    /// of strings is taken verbatim, anything else is split on whitespace.
+    /// Shared with the host's custom ACP slot so both paths parse the same way.
+    pub fn parse_args(raw: &str) -> Vec<String> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') {
+            if let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) {
+                return values;
+            }
         }
+        trimmed
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect()
     }
-    trimmed
-        .split_whitespace()
-        .map(ToString::to_string)
-        .collect()
 }
 
 /// What an agent answered during an [`AcpAgent::probe`] handshake.

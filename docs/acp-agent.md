@@ -94,6 +94,35 @@ EVOBUDDY_ACP_AGENT=fake-acp cargo run
 EvoBuddy **不下载、不安装、不升级**任何 agent：清单里没有兜底安装命令，槽位
 不可用时 Settings 只显示 `hint`，探针以 1 退出。
 
+## 自定义 ACP 槽（`~/.evobuddy/acp.json`）
+
+Settings → Agent presets → **Custom ACP agent** 可以直接填可执行文件路径、参数和
+显示名；也可以手写 `~/.evobuddy/acp.json`：
+
+```json
+{
+  "agent": "custom",
+  "custom": {
+    "command": "/usr/local/bin/my-acp",
+    "args": ["--stdio"],
+    "name": "My ACP"
+  }
+}
+```
+
+- 固定 id 为 `custom`（路由 `acp:custom`），排在现有清单条目之后；同 id 的
+  `agents.d` 条目会被它覆盖。也接受顶层平铺的 `command` / `args` / `name`。
+- `args` 可以是字符串（与 `EVOBUDDY_ACP_ARGS` 相同的解析：JSON 数组原样使用，
+  否则按空白切分）或字符串数组。`name` 为空时显示 `Custom ACP agent`。
+- `installed()` 对自定义槽只做 `is_file()` 解析检查（绝对/`~` 路径或 `PATH`），
+  不检查 `home` / `requires`；可执行文件不存在时不会出现在可选行里。
+- 保存选择（Settings 单选框 / `Save & Use`）会保留 `acp.json` 里的 `custom`
+  块和其他键；顶层 JSON 损坏时拒绝覆盖。`custom` 块解析失败时自定义槽不参与
+  路由并回退到默认槽，原文件不会被静默清空。
+- 优先级不变：`EVOBUDDY_ACP_AGENT` > `acp.json` 的 `agent` > 清单首项；已有四个
+  槽和行为不受影响，`EVOBUDDY_ACP_AUTO_APPROVE` / `_AUTH_METHOD` / `_DEBUG` /
+  `_TAIL_*` / `_LOG` 照常生效。
+
 ## 本机扫描（Settings → Agent presets → Rescan this machine）
 
 `crates/eb/src/agent_scan.rs` 扫本机有哪些 agent：**纯 `stat`，不 spawn 任何进程、
