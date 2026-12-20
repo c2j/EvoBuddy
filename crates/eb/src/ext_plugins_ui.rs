@@ -182,6 +182,20 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     fill_host_invoke_registry(container);
 }
 
+/// Capability authorization-scope note required by EvoPlugin-Spec PR#10
+/// before any reserved mutation method can open.
+fn capability_scope_annotation(capability: &str) -> Option<&'static str> {
+    match capability {
+        "schedule.write" => Some(
+            "授权范围标注：schedule.write 尚未加入宿主能力目录；能力目录激活时既有预声明批准须 fail-closed 强制重审（不得自动授权）",
+        ),
+        "secrets.own" => Some(
+            "授权范围标注：secrets.own 与只读方法 secrets.list/secrets.get 共用能力；同能力新增写方法不改变批准指纹，owner 须先裁定「保留并明确披露/重审」或「拆分能力（如 secrets.write）」，落地前保持未开放",
+        ),
+        _ => None,
+    }
+}
+
 /// One registry row's display lines, pure so probes can assert the labels
 /// without a GTK display. `mutation=true` rows stay visibly not open: their
 /// approval surface has not landed, so no execution is offered.
@@ -206,13 +220,19 @@ pub(crate) fn host_invoke_entry_lines(
                 .to_string(),
         )
     };
-    vec![
+    let mut lines = vec![
         format!("{}.{}", row.entry.service, row.entry.method),
         effect.to_string(),
         capability,
         approval,
         availability,
-    ]
+    ];
+    if row.entry.mutation && !row.open {
+        if let Some(scope) = capability_scope_annotation(row.entry.capability) {
+            lines.push(scope.to_string());
+        }
+    }
+    lines
 }
 
 fn fill_host_invoke_registry(container: &gtk::Box) {
@@ -695,12 +715,30 @@ mod tests {
 
     #[test]
     fn registry_view_shows_mutation_entries_as_not_open() {
+        const SPEC_CANDIDATES: &[(&str, &str, &str)] = &[
+            ("schedule", "schedule", "schedule.write"),
+            ("secrets", "put", "secrets.own"),
+            ("secrets", "delete", "secrets.own"),
+            ("secrets", "clear", "secrets.own"),
+        ];
         let rows = eb_plugin_ext_loader::host_invoke_registry();
         let mutation_rows: Vec<_> = rows.iter().filter(|row| row.entry.mutation).collect();
-        assert!(
-            !mutation_rows.is_empty(),
-            "mutation=true entry must be visible in the registry view"
+        assert_eq!(
+            mutation_rows.len(),
+            SPEC_CANDIDATES.len(),
+            "all four Spec PR#10 mutation candidates must be visible in the registry view"
         );
+        let actual: Vec<_> = mutation_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.entry.service,
+                    row.entry.method,
+                    row.entry.capability,
+                )
+            })
+            .collect();
+        assert_eq!(actual, SPEC_CANDIDATES);
         for row in mutation_rows {
             assert!(!row.open, "mutation entry must stay not open");
             assert_eq!(row.status(), "not_registered");
@@ -716,6 +754,25 @@ mod tests {
                     && joined.contains("EvoPlugin-Spec#2 阶段二 RPC 落地"),
                 "{joined}"
             );
+            match row.entry.capability {
+                "schedule.write" => {
+                    assert!(
+                        joined.contains("授权范围标注：schedule.write")
+                            && joined.contains("fail-closed 强制重审"),
+                        "{joined}"
+                    );
+                }
+                "secrets.own" => {
+                    assert!(
+                        joined.contains("授权范围标注：secrets.own")
+                            && joined.contains("secrets.list/secrets.get")
+                            && joined.contains("不改变批准指纹")
+                            && joined.contains("拆分能力（如 secrets.write）"),
+                        "secrets rows must disclose the shared capability scope: {joined}"
+                    );
+                }
+                other => panic!("unexpected mutation capability {other}"),
+            }
         }
         let open_rows: Vec<_> = rows.iter().filter(|row| row.open).collect();
         assert!(!open_rows.is_empty(), "first-batch read entries stay open");
@@ -730,32 +787,52 @@ mod tests {
 
     #[test]
     fn registry_display_audit_is_metadata_only() {
+        const SPEC_CANDIDATES: &[(&str, &str, &str, bool)] = &[
+            ("schedule", "schedule", "schedule.write", false),
+            ("secrets", "put", "secrets.own", true),
+            ("secrets", "delete", "secrets.own", true),
+            ("secrets", "clear", "secrets.own", true),
+        ];
         let audit = eb_plugin_ext_loader::host_invoke_registry_audit();
         assert_eq!(audit["event"], json!("plugin.host_invoke_registry_displayed"));
         let entries = audit["entries"].as_array().expect("entries array");
-        let mutation = entries
+        let mutation: Vec<_> = entries
             .iter()
-            .find(|entry| entry["mutation"] == json!(true))
-            .expect("mutation row in display audit");
-        assert_eq!(mutation["status"], json!("not_registered"));
-        assert_eq!(mutation["open"], json!(false));
-        assert_eq!(mutation["capability"], json!("schedule.write"));
-        assert_eq!(mutation["method"], json!("schedule"));
-        assert!(
-            mutation.as_object().unwrap().keys().all(|key| {
-                matches!(
-                    key.as_str(),
-                    "service"
-                        | "method"
-                        | "capability"
-                        | "mutation"
-                        | "idempotent"
-                        | "since"
-                        | "open"
-                        | "status"
-                )
-            }),
-            "display audit must stay metadata-only: {mutation}"
-        );
+            .filter(|entry| entry["mutation"] == json!(true))
+            .collect();
+        assert_eq!(mutation.len(), SPEC_CANDIDATES.len());
+        for (entry, &(service, method, capability, idempotent)) in
+            mutation.iter().zip(SPEC_CANDIDATES)
+        {
+            assert_eq!(entry["service"], json!(service));
+            assert_eq!(entry["method"], json!(method));
+            assert_eq!(entry["capability"], json!(capability));
+            assert_eq!(entry["idempotent"], json!(idempotent));
+            assert_eq!(entry["since"], json!("0.7.42"));
+            assert_eq!(entry["status"], json!("not_registered"));
+            assert_eq!(entry["open"], json!(false));
+            assert!(
+                entry.as_object().unwrap().keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "service"
+                            | "method"
+                            | "capability"
+                            | "mutation"
+                            | "idempotent"
+                            | "since"
+                            | "open"
+                            | "status"
+                    )
+                }),
+                "display audit must stay metadata-only: {entry}"
+            );
+        }
+        let open: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["open"] == json!(true))
+            .collect();
+        assert!(!open.is_empty());
+        assert!(open.iter().all(|entry| entry["mutation"] == json!(false)));
     }
 }

@@ -1674,6 +1674,89 @@ mod tests {
     }
 
     #[test]
+    fn all_spec_mutation_candidates_are_rejected_and_audited_per_entry() {
+        const SPEC_CANDIDATES: &[(&str, &str, &str, bool)] = &[
+            ("schedule", "schedule", "schedule.write", false),
+            ("secrets", "put", "secrets.own", true),
+            ("secrets", "delete", "secrets.own", true),
+            ("secrets", "clear", "secrets.own", true),
+        ];
+        assert_eq!(HOST_INVOKE_MUTATION_METHODS.len(), SPEC_CANDIDATES.len());
+        for (index, &(service, method, capability, idempotent)) in
+            SPEC_CANDIDATES.iter().enumerate()
+        {
+            let request_id = 210 + index as u64;
+            let host = StubHost::new();
+            host.set_declared(&[capability]);
+            host.set_report(ApprovalReport::approved());
+            let executor = StubExecutor::ok();
+            let gate = HostInvokeGate::new(host.as_ref(), executor.as_ref());
+            let frame = invoke_frame(
+                json!(request_id),
+                service,
+                method,
+                json!({ "secret": "payload" }),
+            );
+            let response = gate.handle_frame("plugin-test", &frame).unwrap();
+            assert_eq!(response.get("jsonrpc").and_then(Value::as_str), Some("2.0"));
+            assert_eq!(response.get("id"), Some(&json!(request_id)));
+            let error = error_of(&response);
+            assert_eq!(error_code(&response), ERROR_METHOD_NOT_FOUND);
+            assert!(error.get("data").is_none(), "step 3 carries no data");
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                message.contains(&format!("{service}.{method}"))
+                    && message.contains("not_registered"),
+                "every reserved mutation candidate must reject with an explicit not_registered reason: {message}"
+            );
+            assert!(
+                !message.contains("payload"),
+                "rejection message must stay metadata-level: {message}"
+            );
+            assert_no_rejection_side_effects(&host, &executor);
+            assert_eq!(host.counts(), (1, 0, 0));
+
+            let entry = &HOST_INVOKE_MUTATION_METHODS[index];
+            assert_eq!(
+                (entry.service, entry.method, entry.capability, entry.idempotent),
+                (service, method, capability, idempotent)
+            );
+            let audit = unopened_mutation_audit("plugin-test", entry);
+            assert_eq!(audit["event"], json!("plugin.host_invoke_method_unopened"));
+            assert_eq!(audit["plugin"], json!("plugin-test"));
+            assert_eq!(audit["interface"], json!(INTERFACE));
+            assert_eq!(audit["service"], json!(service));
+            assert_eq!(audit["method"], json!(method));
+            assert_eq!(audit["capability"], json!(capability));
+            assert_eq!(audit["mutation"], json!(true));
+            assert_eq!(audit["idempotent"], json!(idempotent));
+            assert_eq!(audit["since"], json!("0.7.42"));
+            assert_eq!(audit["reason"], json!("not_registered"));
+            let object = audit.as_object().expect("audit object");
+            assert!(
+                object.keys().all(|key| matches!(
+                    key.as_str(),
+                    "event"
+                        | "plugin"
+                        | "interface"
+                        | "service"
+                        | "method"
+                        | "capability"
+                        | "mutation"
+                        | "idempotent"
+                        | "since"
+                        | "reason"
+                        | "at"
+                )),
+                "rejection audit must stay metadata-only: {audit}"
+            );
+            assert!(!object.contains_key("params"));
+            assert!(!object.contains_key("secret"));
+            assert!(!object.contains_key("value"));
+        }
+    }
+
+    #[test]
     fn unopened_mutation_audit_is_metadata_only() {
         let entry = &TEST_UNOPENED_MUTATIONS[0];
         let audit = unopened_mutation_audit("plugin-test", entry);

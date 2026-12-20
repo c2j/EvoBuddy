@@ -318,14 +318,40 @@ pub const HOST_INVOKE_METHODS: &[HostInvokeEntry] = &[
 /// phase. Callers must treat them as `not_registered` (protocol §6.7.1
 /// Bootstrap window / §6.7.3 step 3); once a method opens, `mutation` never
 /// exempts it from the approval gate (§6.7.2).
-pub const HOST_INVOKE_MUTATION_METHODS: &[HostInvokeEntry] = &[HostInvokeEntry {
-    service: "schedule",
-    method: "schedule",
-    capability: "schedule.write",
-    mutation: true,
-    idempotent: false,
-    since: "0.7.42",
-}];
+pub const HOST_INVOKE_MUTATION_METHODS: &[HostInvokeEntry] = &[
+    HostInvokeEntry {
+        service: "schedule",
+        method: "schedule",
+        capability: "schedule.write",
+        mutation: true,
+        idempotent: false,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "put",
+        capability: "secrets.own",
+        mutation: true,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "delete",
+        capability: "secrets.own",
+        mutation: true,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "clear",
+        capability: "secrets.own",
+        mutation: true,
+        idempotent: true,
+        since: "0.7.42",
+    },
+];
 
 #[cfg(test)]
 mod tests {
@@ -498,9 +524,43 @@ mod tests {
 
     #[test]
     fn mutation_entries_are_well_formed_and_not_open_for_execution() {
-        assert!(
-            !HOST_INVOKE_MUTATION_METHODS.is_empty(),
-            "registry preview needs at least one mutation=true entry"
+        const SPEC_PR10_CANDIDATES: &[HostInvokeEntry] = &[
+            HostInvokeEntry {
+                service: "schedule",
+                method: "schedule",
+                capability: "schedule.write",
+                mutation: true,
+                idempotent: false,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "put",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "delete",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "clear",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+        ];
+        assert_eq!(
+            HOST_INVOKE_MUTATION_METHODS, SPEC_PR10_CANDIDATES,
+            "reserved mutation=true entries must match EvoPlugin-Spec PR#10 exactly"
         );
         let open_keys: BTreeSet<(&str, &str)> =
             HOST_INVOKE_METHODS.iter().map(HostInvokeEntry::key).collect();
@@ -547,16 +607,6 @@ mod tests {
                 entry.since
             );
         }
-        assert!(
-            HOST_INVOKE_MUTATION_METHODS.iter().any(|entry| {
-                entry.service == "schedule"
-                    && entry.method == "schedule"
-                    && entry.capability == "schedule.write"
-                    && entry.mutation
-                    && !entry.idempotent
-            }),
-            "protocol §6.7.2 example entry must be present"
-        );
     }
 
     #[test]
