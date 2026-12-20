@@ -56,17 +56,12 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// What the host can do, announced in `system.init` and gated by the
 /// handshake result. Only capabilities that actually change behaviour are
-/// listed: `file.ref`, `host.action` and the phase-2 controlled `host.invoke`
-/// are enforced in this runtime, and `rpc.invoke` / `event.emit` are the two
-/// methods a plugin implements. The page's SSE channel is host-side and
+/// listed: `file.ref` and `host.action` are enforced in this runtime, and
+/// `rpc.invoke` / `event.emit` are the two methods a plugin implements.
+/// `host.invoke` is not negotiated here: its authorization is the six-step
+/// gate in [`crate::host_invoke`]. The page's SSE channel is host-side and
 /// unconditional (§3), so it is not here.
-pub const HOST_CAPABILITIES: &[&str] = &[
-    "rpc.invoke",
-    "event.emit",
-    "host.action",
-    "file.ref",
-    "host.invoke",
-];
+pub const HOST_CAPABILITIES: &[&str] = &["rpc.invoke", "event.emit", "host.action", "file.ref"];
 
 /// What stays available when the plugin speaks another protocol version: the
 /// two plugin-facing methods every version has always had. `system.init` and
@@ -158,7 +153,7 @@ fn degrade_reason(negotiated: &Negotiation) -> String {
         negotiated.capabilities.join(" / ")
     };
     format!(
-        "插件声明协议 {}，宿主只懂 {PROTOCOL_VERSION}；已降级为基线能力（{capabilities}），file.ref、host.action 与 host.invoke 停用",
+        "插件声明协议 {}，宿主只懂 {PROTOCOL_VERSION}；已降级为基线能力（{capabilities}），file.ref 与 host.action 停用",
         negotiated.protocol
     )
 }
@@ -660,6 +655,16 @@ impl PluginRuntime {
 
     fn dispatch(&self, message: Value) {
         let id = message.get("id").and_then(Value::as_u64);
+        // `host.invoke` frames are handled before file-reference inlining: the
+        // protocol rejects any `$eb_file` in params.params as `-32602`.
+        if crate::host_invoke::is_invoke_candidate(&message) {
+            if let Some(response) =
+                crate::handle_host_invoke_frame(&self.discovered.manifest.id, &message)
+            {
+                let _ = self.write_frame(&response);
+            }
+            return;
+        }
         // References are inlined before anything looks at the frame, so a
         // payload larger than MAX_FRAME still arrives intact.
         let message = match self.inline_references(message) {
@@ -674,42 +679,6 @@ impl PluginRuntime {
         if has_method && has_id {
             // A request *from* the plugin.
             let id = message.get("id").cloned().unwrap_or(Value::Null);
-            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-            if method == "host.invoke" {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                let response = if !self.capability_on("host.invoke") {
-                    Err(RpcFailure {
-                        code: -32000,
-                        message: "握手结果不含 host.invoke 能力，宿主拒绝受控调用".to_string(),
-                    })
-                } else {
-                    match params.get("capability").and_then(Value::as_str) {
-                        Some(capability) if !capability.is_empty() => crate::host_invoke(
-                            &self.discovered.manifest.id,
-                            capability,
-                            params.get("args").cloned().unwrap_or(Value::Null),
-                        ),
-                        _ => Err(RpcFailure {
-                            code: -32602,
-                            message: "host.invoke 需要非空的 capability 字符串".to_string(),
-                        }),
-                    }
-                };
-                let frame = match response {
-                    Ok(result) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result,
-                    }),
-                    Err(failure) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": failure.code, "message": failure.message },
-                    }),
-                };
-                let _ = self.write_frame(&frame);
-                return;
-            }
             // The protocol defines no other host-answered methods; refuse politely.
             let _ = self.write_frame(&json!({
                 "jsonrpc": "2.0",
@@ -1201,6 +1170,30 @@ mod tests {
 
     fn invoke(runtime: &PluginRuntime, cmd: &str) -> Result<Value, RpcFailure> {
         runtime.invoke(cmd, serde_json::json!({}))
+    }
+
+    struct IsolatedState {
+        base: std::path::PathBuf,
+    }
+
+    impl IsolatedState {
+        fn new(tag: &str) -> Self {
+            static SEQUENCES: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir().join(format!(
+                "eb-runtime-state-{tag}-{}-{}",
+                std::process::id(),
+                SEQUENCES.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            crate::test_reset_registry(base.join("plugin-state.json"));
+            Self { base }
+        }
+    }
+
+    impl Drop for IsolatedState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
     }
 
     /// These tests spawn real plugin processes; running them in parallel
@@ -1973,6 +1966,98 @@ mod tests {
             matches!(runtime.phase(), Phase::Ready),
             "a rejected action is not a protocol failure"
         );
+        finish(&runtime);
+    }
+
+    #[test]
+    fn host_invoke_is_not_a_negotiated_transport_capability() {
+        assert!(!HOST_CAPABILITIES.contains(&"host.invoke"));
+    }
+
+    #[test]
+    fn host_invoke_frame_is_handled_without_dead_and_falls_back_fail_closed() {
+        let _serial = SERIAL.lock().unwrap();
+        let _state = IsolatedState::new("fallback");
+        let (runtime, _sup) = fixture_runtime();
+        runtime.ensure_started().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink_capture = Arc::clone(&captured);
+        crate::set_event_sink(Arc::new(move |plugin, topic, payload| {
+            sink_capture
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), topic.to_string(), payload));
+        }));
+        runtime.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 777,
+            "method": "host.invoke",
+            "params": { "service": "schedule", "method": "list", "params": {} },
+        }));
+        assert!(matches!(runtime.phase(), Phase::Ready));
+        let record = crate::last_call_rejection("fixture-plugin").expect("fallback record");
+        assert_eq!(
+            record.reason,
+            crate::host_invoke::RejectionReason::Undeclared
+        );
+        assert_eq!(record.service.as_deref(), Some("schedule"));
+        assert_eq!(record.method.as_deref(), Some("list"));
+        assert_eq!(record.capability.as_deref(), Some("schedule.read"));
+        let events = captured.lock().unwrap();
+        let (plugin, topic, payload) = events
+            .iter()
+            .rev()
+            .find(|(_, topic, _)| topic == "plugin.call_rejected")
+            .expect("plugin.call_rejected event");
+        assert_eq!(plugin, "fixture-plugin");
+        assert_eq!(topic, "plugin.call_rejected");
+        assert_eq!(payload, &record.payload());
+        finish(&runtime);
+    }
+
+    #[test]
+    fn host_invoke_malformed_and_file_ref_frames_do_not_kill_the_plugin() {
+        let _serial = SERIAL.lock().unwrap();
+        let _state = IsolatedState::new("malformed");
+        let (runtime, _sup) = fixture_runtime();
+        runtime.ensure_started().unwrap();
+        runtime.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 778,
+            "method": "host.invoke",
+            "params": {
+                "service": "schedule",
+                "method": "list",
+                "params": { "blob": { "$eb_file": { "path": "/etc/hosts", "bytes": 1 } } },
+            },
+        }));
+        runtime.dispatch(json!({
+            "jsonrpc": "1.0",
+            "id": 779,
+            "method": "host.invoke",
+            "params": {},
+        }));
+        assert!(matches!(runtime.phase(), Phase::Ready));
+        finish(&runtime);
+    }
+
+    #[test]
+    fn host_invoke_is_not_gated_by_transport_capability_negotiation() {
+        let _serial = SERIAL.lock().unwrap();
+        let _state = IsolatedState::new("transport");
+        let (runtime, _sup) = fixture_runtime_from("ext-degraded");
+        runtime.ensure_started().unwrap();
+        assert!(matches!(runtime.phase(), Phase::Degraded(_)));
+        runtime.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 780,
+            "method": "host.invoke",
+            "params": { "service": "schedule", "method": "list", "params": {} },
+        }));
+        assert!(matches!(runtime.phase(), Phase::Degraded(_)));
+        let record = crate::last_call_rejection("degraded-plugin").expect("fallback record");
+        assert_eq!(record.reason, crate::host_invoke::RejectionReason::Undeclared);
+        assert_eq!(record.service.as_deref(), Some("schedule"));
         finish(&runtime);
     }
 }

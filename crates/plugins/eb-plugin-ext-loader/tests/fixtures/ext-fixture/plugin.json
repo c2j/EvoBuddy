@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "fixture-plugin",
   "version": "0.1.0",
-  "capabilities": ["fixture.action"],
+  "capabilities": ["fixture.action", "schedule.read"],
   "execution": "backend",
   "nav": { "glyph": "T", "label": "Fixture", "badge": "" },
   "workbench": {

@@ -243,6 +243,72 @@ pub fn manifest_keys_in(layer: ManifestLayer) -> impl Iterator<Item = &'static M
     MANIFEST_KEYS.iter().filter(move |key| key.layer == layer)
 }
 
+/// One host-controlled method callable by plugins through `host.invoke`.
+///
+/// The six-tuple is normative protocol data (EvoPlugin-Spec §6.7.2):
+/// `(service, method)` is the unique call key, `capability` is both the
+/// required manifest declaration and the host catalog entry, `mutation`
+/// separates read paths from write paths, `idempotent` has no default, and
+/// `since` is the host-version lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostInvokeEntry {
+    pub service: &'static str,
+    pub method: &'static str,
+    pub capability: &'static str,
+    pub mutation: bool,
+    pub idempotent: bool,
+    pub since: &'static str,
+}
+
+impl HostInvokeEntry {
+    pub fn key(&self) -> (&'static str, &'static str) {
+        (self.service, self.method)
+    }
+}
+
+/// Capabilities the host is able to enforce for `host.invoke`. A method whose
+/// capability is absent here is refused as `undeclared` even if a plugin
+/// declares it (EvoPlugin-Spec §6.5, §6.7.3 step 4).
+pub const HOST_CAPABILITY_CATALOG: &[&str] = &["schedule.read", "secrets.own"];
+
+/// Registered `host.invoke` methods. The first batch opens only read paths
+/// (`mutation = false`); mutation methods stay unregistered until the
+/// authorization surface lands.
+pub const HOST_INVOKE_METHODS: &[HostInvokeEntry] = &[
+    HostInvokeEntry {
+        service: "schedule",
+        method: "list",
+        capability: "schedule.read",
+        mutation: false,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "schedule",
+        method: "get",
+        capability: "schedule.read",
+        mutation: false,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "list",
+        capability: "secrets.own",
+        mutation: false,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "get",
+        capability: "secrets.own",
+        mutation: false,
+        idempotent: true,
+        since: "0.7.42",
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -358,6 +424,86 @@ mod tests {
                 key.since
             );
         }
+    }
+
+    #[test]
+    fn host_invoke_registry_is_unique_lexical_and_read_only() {
+        let mut keys = BTreeSet::new();
+        for entry in HOST_INVOKE_METHODS {
+            assert!(
+                valid_identifier(entry.service),
+                "invalid host.invoke service '{}'",
+                entry.service
+            );
+            assert!(
+                valid_identifier(entry.method),
+                "invalid host.invoke method '{}'",
+                entry.method
+            );
+            assert!(
+                keys.insert((entry.service, entry.method)),
+                "duplicate host.invoke method '{}.{}'",
+                entry.service, entry.method
+            );
+            assert!(
+                valid_capability(entry.capability),
+                "invalid host.invoke capability '{}'",
+                entry.capability
+            );
+            assert!(
+                HOST_CAPABILITY_CATALOG.contains(&entry.capability),
+                "host.invoke capability '{}' is not in the host catalog",
+                entry.capability
+            );
+            assert!(
+                !entry.mutation,
+                "first-batch host.invoke method '{}.{}' must remain a read path",
+                entry.service,
+                entry.method
+            );
+            assert!(
+                valid_since(entry.since),
+                "host.invoke method '{}.{}' has invalid Since '{}'",
+                entry.service,
+                entry.method,
+                entry.since
+            );
+        }
+    }
+
+    #[test]
+    fn host_invoke_entries_declare_the_current_tree_since() {
+        for entry in HOST_INVOKE_METHODS {
+            assert_eq!(entry.since, "0.7.42");
+        }
+    }
+
+    #[test]
+    fn host_capability_catalog_is_unique_and_lexical() {
+        let mut seen = BTreeSet::new();
+        for capability in HOST_CAPABILITY_CATALOG {
+            assert!(
+                valid_capability(capability),
+                "invalid host capability '{capability}'"
+            );
+            assert!(
+                seen.insert(*capability),
+                "duplicate host capability '{capability}'"
+            );
+        }
+    }
+
+    fn valid_identifier(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        (1..=64).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    }
+
+    fn valid_capability(value: &str) -> bool {
+        value.len() <= 64 && value.split('.').count() >= 2 && value.split('.').all(valid_identifier)
     }
 
     fn valid_since(since: &str) -> bool {

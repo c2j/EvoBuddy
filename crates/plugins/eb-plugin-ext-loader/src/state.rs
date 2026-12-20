@@ -40,6 +40,8 @@ pub struct ApprovalRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectionRecord {
     pub interface: String,
+    pub service: Option<String>,
+    pub method: Option<String>,
     pub capability: String,
     pub reason: String,
     pub code: i64,
@@ -163,6 +165,14 @@ pub fn load(path: &Path) -> Result<PersistedState, String> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
+                    service: record
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    method: record
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     capability: record
                         .get("capability")
                         .and_then(Value::as_str)
@@ -220,6 +230,8 @@ pub fn save(path: &Path, state: &PersistedState) -> Result<(), String> {
                 id.clone(),
                 json!({
                     "interface": record.interface,
+                    "service": record.service,
+                    "method": record.method,
                     "capability": record.capability,
                     "reason": record.reason,
                     "code": record.code,
@@ -371,6 +383,8 @@ mod tests {
             "demo".to_string(),
             RejectionRecord {
                 interface: "host.invoke".to_string(),
+                service: Some("schedule".to_string()),
+                method: Some("list".to_string()),
                 capability: "schedule.write".to_string(),
                 reason: "not_approved".to_string(),
                 code: -32000,
