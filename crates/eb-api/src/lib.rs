@@ -34,6 +34,7 @@ pub mod registry;
 pub mod review;
 pub mod rpc;
 pub mod schedule;
+pub mod secrets;
 pub mod structured;
 pub mod web;
 pub(crate) mod xml;
