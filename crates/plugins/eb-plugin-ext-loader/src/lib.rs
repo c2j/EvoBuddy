@@ -762,6 +762,72 @@ pub fn host_capabilities() -> Vec<String> {
     names
 }
 
+/// One `host.invoke` registry row as Settings → Plugins shows it: the open
+/// read methods from `HOST_INVOKE_METHODS` plus the reserved `mutation = true`
+/// entries that stay `not_registered` until their authorization surface lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostInvokeRegistryEntry {
+    pub entry: eb_api::registry::HostInvokeEntry,
+    /// `false` for reserved mutation entries: visible in the registry view
+    /// but refused by the gate at step 3 with reason `not_registered`.
+    pub open: bool,
+}
+
+impl HostInvokeRegistryEntry {
+    pub fn status(&self) -> &'static str {
+        if self.open {
+            "open"
+        } else {
+            "not_registered"
+        }
+    }
+}
+
+/// The full `host.invoke` registry for display: open entries first, then the
+/// reserved mutation entries. Pure data; never enables execution.
+pub fn host_invoke_registry() -> Vec<HostInvokeRegistryEntry> {
+    eb_api::registry::HOST_INVOKE_METHODS
+        .iter()
+        .map(|entry| HostInvokeRegistryEntry {
+            entry: *entry,
+            open: true,
+        })
+        .chain(
+            eb_api::registry::HOST_INVOKE_MUTATION_METHODS
+                .iter()
+                .map(|entry| HostInvokeRegistryEntry {
+                    entry: *entry,
+                    open: false,
+                }),
+        )
+        .collect()
+}
+
+/// Metadata-only audit payload for the Settings → Plugins registry display:
+/// service/method identity, capability, mutation/idempotent flags, Since and
+/// open status. No inner params or user content are recorded.
+pub fn host_invoke_registry_audit() -> Value {
+    let entries: Vec<Value> = host_invoke_registry()
+        .iter()
+        .map(|row| {
+            json!({
+                "service": row.entry.service,
+                "method": row.entry.method,
+                "capability": row.entry.capability,
+                "mutation": row.entry.mutation,
+                "idempotent": row.entry.idempotent,
+                "since": row.entry.since,
+                "open": row.open,
+                "status": row.status(),
+            })
+        })
+        .collect();
+    json!({
+        "event": "plugin.host_invoke_registry_displayed",
+        "entries": entries,
+    })
+}
+
 fn host_capability_handler(capability: &str) -> Option<HostCapabilityHandler> {
     host_capability_handlers()
         .lock()

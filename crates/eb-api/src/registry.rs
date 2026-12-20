@@ -272,8 +272,8 @@ impl HostInvokeEntry {
 pub const HOST_CAPABILITY_CATALOG: &[&str] = &["schedule.read", "secrets.own"];
 
 /// Registered `host.invoke` methods. The first batch opens only read paths
-/// (`mutation = false`); mutation methods stay unregistered until the
-/// authorization surface lands.
+/// (`mutation = false`); mutation methods stay out of this open table until
+/// the mutation authorization surface lands.
 pub const HOST_INVOKE_METHODS: &[HostInvokeEntry] = &[
     HostInvokeEntry {
         service: "schedule",
@@ -304,6 +304,50 @@ pub const HOST_INVOKE_METHODS: &[HostInvokeEntry] = &[
         method: "get",
         capability: "secrets.own",
         mutation: false,
+        idempotent: true,
+        since: "0.7.42",
+    },
+];
+
+/// Reserved `mutation = true` methods in the six-tuple registry format.
+///
+/// These entries are shown by Settings → Plugins (side-effect marker, required
+/// capability, approval state) and matched by the `host.invoke` gate's
+/// unopened-method branch, but they are deliberately absent from
+/// [`HOST_INVOKE_METHODS`]: no mutation method is open for execution in this
+/// phase. Callers must treat them as `not_registered` (protocol §6.7.1
+/// Bootstrap window / §6.7.3 step 3); once a method opens, `mutation` never
+/// exempts it from the approval gate (§6.7.2).
+pub const HOST_INVOKE_MUTATION_METHODS: &[HostInvokeEntry] = &[
+    HostInvokeEntry {
+        service: "schedule",
+        method: "schedule",
+        capability: "schedule.write",
+        mutation: true,
+        idempotent: false,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "put",
+        capability: "secrets.own",
+        mutation: true,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "delete",
+        capability: "secrets.own",
+        mutation: true,
+        idempotent: true,
+        since: "0.7.42",
+    },
+    HostInvokeEntry {
+        service: "secrets",
+        method: "clear",
+        capability: "secrets.own",
+        mutation: true,
         idempotent: true,
         since: "0.7.42",
     },
@@ -473,8 +517,95 @@ mod tests {
 
     #[test]
     fn host_invoke_entries_declare_the_current_tree_since() {
-        for entry in HOST_INVOKE_METHODS {
+        for entry in HOST_INVOKE_METHODS.iter().chain(HOST_INVOKE_MUTATION_METHODS) {
             assert_eq!(entry.since, "0.7.42");
+        }
+    }
+
+    #[test]
+    fn mutation_entries_are_well_formed_and_not_open_for_execution() {
+        const SPEC_PR10_CANDIDATES: &[HostInvokeEntry] = &[
+            HostInvokeEntry {
+                service: "schedule",
+                method: "schedule",
+                capability: "schedule.write",
+                mutation: true,
+                idempotent: false,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "put",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "delete",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+            HostInvokeEntry {
+                service: "secrets",
+                method: "clear",
+                capability: "secrets.own",
+                mutation: true,
+                idempotent: true,
+                since: "0.7.42",
+            },
+        ];
+        assert_eq!(
+            HOST_INVOKE_MUTATION_METHODS, SPEC_PR10_CANDIDATES,
+            "reserved mutation=true entries must match EvoPlugin-Spec PR#10 exactly"
+        );
+        let open_keys: BTreeSet<(&str, &str)> =
+            HOST_INVOKE_METHODS.iter().map(HostInvokeEntry::key).collect();
+        let mut keys = BTreeSet::new();
+        for entry in HOST_INVOKE_MUTATION_METHODS {
+            assert!(
+                valid_identifier(entry.service),
+                "invalid host.invoke service '{}'",
+                entry.service
+            );
+            assert!(
+                valid_identifier(entry.method),
+                "invalid host.invoke method '{}'",
+                entry.method
+            );
+            assert!(
+                keys.insert(entry.key()),
+                "duplicate mutation method '{}.{}'",
+                entry.service,
+                entry.method
+            );
+            assert!(
+                !open_keys.contains(&entry.key()),
+                "mutation method '{}.{}' must not be in the open execution table",
+                entry.service,
+                entry.method
+            );
+            assert!(
+                valid_capability(entry.capability),
+                "invalid host.invoke capability '{}'",
+                entry.capability
+            );
+            assert!(
+                entry.mutation,
+                "reserved method '{}.{}' must declare mutation = true",
+                entry.service,
+                entry.method
+            );
+            assert!(
+                valid_since(entry.since),
+                "host.invoke method '{}.{}' has invalid Since '{}'",
+                entry.service,
+                entry.method,
+                entry.since
+            );
         }
     }
 
