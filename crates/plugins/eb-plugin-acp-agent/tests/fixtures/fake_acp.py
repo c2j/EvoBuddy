@@ -158,6 +158,16 @@ def main():
     def mode(name):
         return scenario == name or os.environ.get("FAKE_ACP_" + name.upper()) == "1"
 
+    def log_session_marker(kind, servers=None):
+        marker_path = os.environ.get("FAKE_ACP_SESSION_MARKER")
+        if not marker_path:
+            return
+        line = kind
+        if servers is not None:
+            line += " servers=%d" % servers
+        with open(marker_path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
     tree_spawned = False
     tree_children = []
 
@@ -214,6 +224,7 @@ def main():
         request_id = message.get("id")
 
         if method == "initialize":
+            log_session_marker("initialize")
             if mode("silent_load_no_cap"):
                 marker_path = os.environ.get("FAKE_ACP_MARKER")
                 if marker_path:
@@ -257,6 +268,9 @@ def main():
                 "authMethods": [],
             })
         elif method == "session/new":
+            params = message.get("params") or {}
+            servers = params.get("mcpServers") or []
+            log_session_marker("session/new", len(servers) if isinstance(servers, list) else 0)
             if mode("session_load_stale"):
                 session_id = "sess_fallback"
             respond(request_id, {"sessionId": session_id})
@@ -417,6 +431,7 @@ def main():
                     "content": "MUST NOT WRITE AFTER LOAD\n",
                 }})
         elif method == "session/prompt":
+            log_session_marker("session/prompt")
             prompt_id = request_id
             prompt_count += 1
             requested_session = (message.get("params") or {}).get("sessionId")

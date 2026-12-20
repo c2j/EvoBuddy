@@ -4696,6 +4696,108 @@ mod integration_tests {
     }
 
     #[test]
+    fn connectors_are_injected_per_session_and_not_per_turn() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let ws_a = temp_workspace("connectors-a");
+        let ws_b = temp_workspace("connectors-b");
+        let connectors = temp_workspace("connectors-dir");
+        std::fs::write(
+            connectors.join("demo.json"),
+            r#"{"name":"demo","command":"true"}"#,
+        )
+        .unwrap();
+        let marker = std::env::temp_dir().join(format!(
+            "eb-connectors-session-{}-{}.marker",
+            std::process::id(),
+            "fake"
+        ));
+        let _ = std::fs::remove_file(&marker);
+
+        let mut config = fixture_scenario(&fixture_config(), "grok_no_load");
+        config
+            .env
+            .push(("FAKE_ACP_ECHO_PROMPT".to_string(), "1".to_string()));
+        config.env.push((
+            "FAKE_ACP_SESSION_MARKER".to_string(),
+            marker.to_string_lossy().to_string(),
+        ));
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("EB_CONNECTORS", value),
+                    None => std::env::remove_var("EB_CONNECTORS"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(std::env::var_os("EB_CONNECTORS"));
+        std::env::set_var("EB_CONNECTORS", &connectors);
+        let agent = AcpAgent::new(config);
+
+        let turn = |workspace: &std::path::Path, prompt: &str| {
+            let (sink, stream) = AgentSink::channel();
+            let _handle = agent.start_in_context(
+                prompt,
+                sink,
+                Arc::new(DenyAll),
+                Some(workspace.to_path_buf()),
+                Some("acp:test"),
+                TurnContext {
+                    allowed_tools: None,
+                    session_id: None,
+                    replay_transcript: None,
+                },
+            );
+            let events = collect_events(&stream);
+            assert!(matches!(events.last(), Some(AgentEvent::Finished)));
+            assert!(deltas(&events).contains(&format!("PROMPT[{prompt}]")));
+        };
+        turn(&ws_a, "one");
+        turn(&ws_a, "two");
+        let lines = |path: &std::path::Path| -> Vec<String> {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines(&marker),
+            vec![
+                "initialize",
+                "session/new servers=1",
+                "session/prompt",
+                "session/prompt",
+            ],
+            "reusing a live session must not re-send connectors"
+        );
+
+        // A different workspace rebuilds the session, so connectors are
+        // injected again into the new session.
+        turn(&ws_b, "three");
+        assert_eq!(
+            lines(&marker),
+            vec![
+                "initialize",
+                "session/new servers=1",
+                "session/prompt",
+                "session/prompt",
+                "initialize",
+                "session/new servers=1",
+                "session/prompt",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_a);
+        let _ = std::fs::remove_dir_all(&ws_b);
+        let _ = std::fs::remove_dir_all(&connectors);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
     fn restart_loads_session_and_stale_id_falls_back_to_new_session() {
         if !python_available() {
             eprintln!("skipping ACP integration test: python3 not available");

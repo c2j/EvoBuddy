@@ -98,9 +98,10 @@ The task state was written with a new workspace:
 
 ## Connector wiring
 
-`~/.evobuddy/connectors/*.json` is translated into ACP `mcpServers` at
-`session/new`. Both a single server object and a Claude-style
-`{"mcpServers": {...}}` wrapper are accepted; stdio uses
+`~/.evobuddy/connectors/*.json` is translated into ACP `mcpServers` per
+session (`session/new`, or `session/load` when resuming). Reusing a live session
+across turns does not re-send them. Both a single server object and a
+Claude-style `{"mcpServers": {...}}` wrapper are accepted; stdio uses
 `command`/`args`/`env`, remote uses `url`/`headers`.
 
 The Connectors screen also validates config (`args` array, `env` object, http(s)

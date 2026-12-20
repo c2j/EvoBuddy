@@ -4568,7 +4568,7 @@ fn fill_connectors(container: &gtk::Box, store: &Store, refresher: &Refresher, q
         }
     }
     let intro = gtk::Label::new(Some(
-        "Connect tools and data sources. Connectors are validated and passed to ACP agents as mcpServers.",
+        "Connect tools and data sources. Connectors are validated and passed to ACP agents as mcpServers when a session starts.",
     ));
     intro.set_xalign(0.0);
     intro.set_line_wrap(true);
@@ -4579,7 +4579,7 @@ fn fill_connectors(container: &gtk::Box, store: &Store, refresher: &Refresher, q
     let route = next_route(store);
     let acp = route.starts_with("acp:");
     let route_note = gtk::Label::new(Some(&if acp {
-        format!("Active route: {route} — connectors are sent on every turn.")
+        format!("Active route: {route} — connectors are injected per session.")
     } else {
         format!(
             "Connectors are ACP-only. The current route ({route}) does not receive them; switch to an ACP agent to use them."
