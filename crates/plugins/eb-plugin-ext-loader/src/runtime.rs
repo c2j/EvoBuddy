@@ -56,10 +56,17 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// What the host can do, announced in `system.init` and gated by the
 /// handshake result. Only capabilities that actually change behaviour are
-/// listed: `file.ref` and `host.action` are enforced in this runtime, and
-/// `rpc.invoke` / `event.emit` are the two methods a plugin implements. The
-/// page's SSE channel is host-side and unconditional (§3), so it is not here.
-pub const HOST_CAPABILITIES: &[&str] = &["rpc.invoke", "event.emit", "host.action", "file.ref"];
+/// listed: `file.ref`, `host.action` and the phase-2 controlled `host.invoke`
+/// are enforced in this runtime, and `rpc.invoke` / `event.emit` are the two
+/// methods a plugin implements. The page's SSE channel is host-side and
+/// unconditional (§3), so it is not here.
+pub const HOST_CAPABILITIES: &[&str] = &[
+    "rpc.invoke",
+    "event.emit",
+    "host.action",
+    "file.ref",
+    "host.invoke",
+];
 
 /// What stays available when the plugin speaks another protocol version: the
 /// two plugin-facing methods every version has always had. `system.init` and
@@ -151,7 +158,7 @@ fn degrade_reason(negotiated: &Negotiation) -> String {
         negotiated.capabilities.join(" / ")
     };
     format!(
-        "插件声明协议 {}，宿主只懂 {PROTOCOL_VERSION}；已降级为基线能力（{capabilities}），file.ref 与 host.action 停用",
+        "插件声明协议 {}，宿主只懂 {PROTOCOL_VERSION}；已降级为基线能力（{capabilities}），file.ref、host.action 与 host.invoke 停用",
         negotiated.protocol
     )
 }
@@ -665,9 +672,45 @@ impl PluginRuntime {
         let has_method = message.get("method").is_some();
         let has_id = message.get("id").is_some();
         if has_method && has_id {
-            // A request *from* the plugin. The protocol defines no
-            // host-answered methods; refuse politely.
+            // A request *from* the plugin.
             let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "host.invoke" {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let response = if !self.capability_on("host.invoke") {
+                    Err(RpcFailure {
+                        code: -32000,
+                        message: "握手结果不含 host.invoke 能力，宿主拒绝受控调用".to_string(),
+                    })
+                } else {
+                    match params.get("capability").and_then(Value::as_str) {
+                        Some(capability) if !capability.is_empty() => crate::host_invoke(
+                            &self.discovered.manifest.id,
+                            capability,
+                            params.get("args").cloned().unwrap_or(Value::Null),
+                        ),
+                        _ => Err(RpcFailure {
+                            code: -32602,
+                            message: "host.invoke 需要非空的 capability 字符串".to_string(),
+                        }),
+                    }
+                };
+                let frame = match response {
+                    Ok(result) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }),
+                    Err(failure) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": failure.code, "message": failure.message },
+                    }),
+                };
+                let _ = self.write_frame(&frame);
+                return;
+            }
+            // The protocol defines no other host-answered methods; refuse politely.
             let _ = self.write_frame(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1161,8 +1204,9 @@ mod tests {
     }
 
     /// These tests spawn real plugin processes; running them in parallel
-    /// makes process startup dominate the timing assertions. Serialize them.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// makes process startup dominate the timing assertions. Serialize them,
+    /// and serialize with the lib's global approval-state tests too.
+    use crate::TEST_SERIAL as SERIAL;
 
     #[test]
     fn a_version_mismatch_clips_the_declared_capabilities_to_the_baseline() {

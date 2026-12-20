@@ -27,8 +27,7 @@ impl PageState {
 
 const COL_NAME: i32 = 260;
 const COL_PHASE: i32 = 90;
-const COL_CAPS: i32 = 220;
-const COL_ACTIONS: i32 = 170;
+const COL_ACTIONS: i32 = 190;
 
 thread_local! {
     static SHELL_REPAINT: RefCell<Option<Refresher>> = const { RefCell::new(None) };
@@ -61,11 +60,23 @@ fn plugin_phase(phase: &eb_plugin_ext_loader::Phase) -> (&'static str, String) {
     }
 }
 
-/// What the page would draw right now, as one comparable string.
+/// What the page would draw right now, as one comparable string. Approval
+/// content hashing stays on explicit fills/rescans and status queries rather
+/// than running on every one-second watchdog tick.
 fn plugin_signature() -> String {
     let accepted = eb_plugin_ext_loader::list()
         .into_iter()
-        .map(|entry| format!("{}:{}:{:?}", entry.id, entry.enabled, entry.phase))
+        .map(|entry| {
+            format!(
+                "{}:{}:{:?}:{:?}:{}:{}",
+                entry.id,
+                entry.enabled,
+                entry.phase,
+                entry.declared_capabilities,
+                entry.execution,
+                entry.capabilities.len()
+            )
+        })
         .collect::<Vec<_>>()
         .join("|");
     let rejected = eb_plugin_ext_loader::rejected()
@@ -82,7 +93,7 @@ fn plugin_signature() -> String {
         })
         .collect::<Vec<_>>()
         .join("|");
-    format!("{accepted}#{rejected}")
+    format!("{accepted}#{rejected}#{:?}", eb_plugin_ext_loader::state_error())
 }
 
 /// A plugin's phase moves on its own — it starts when a workbench opens it and
@@ -169,6 +180,70 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     }
 }
 
+fn approval_state_label(state: &str) -> &'static str {
+    match state {
+        "approved" => "已批准",
+        "pending" => "待批准",
+        "revoked" => "已撤销",
+        "invalid" => "批准已失效（需重新批准）",
+        "unavailable" => "内容完整性不可用",
+        _ => "未知状态",
+    }
+}
+
+fn execution_label(execution: &str) -> String {
+    match execution {
+        "backend" => "执行档：backend（全权进程，声明不限制其实际权限）".to_string(),
+        "declarative" => "执行档：declarative（无 backend）".to_string(),
+        other => format!("执行档：{other}"),
+    }
+}
+
+fn declaration_diff(
+    status: &eb_plugin_ext_loader::ApprovalStatus,
+) -> Vec<String> {
+    let Some(approved_caps) = status.approved_capabilities.as_ref() else {
+        return Vec::new();
+    };
+    let mut parts = Vec::new();
+    let added: Vec<&str> = status
+        .capabilities
+        .iter()
+        .map(String::as_str)
+        .filter(|cap| !approved_caps.iter().any(|known| known == cap))
+        .collect();
+    if !added.is_empty() {
+        parts.push(format!("新增 {}", added.join(" / ")));
+    }
+    let removed: Vec<&str> = approved_caps
+        .iter()
+        .map(String::as_str)
+        .filter(|cap| !status.capabilities.iter().any(|known| known == cap))
+        .collect();
+    if !removed.is_empty() {
+        parts.push(format!("移除 {}", removed.join(" / ")));
+    }
+    if status
+        .approved_execution
+        .as_deref()
+        .is_some_and(|approved| approved != status.execution)
+    {
+        parts.push(format!(
+            "执行档 {} → {}",
+            status.approved_execution.as_deref().unwrap_or("?"),
+            status.execution
+        ));
+    }
+    if status
+        .approved_content_hash
+        .as_deref()
+        .is_some_and(|approved| Some(approved) != status.content_hash.as_deref())
+    {
+        parts.push("内容已变化".to_string());
+    }
+    parts
+}
+
 fn fill_table(
     container: &gtk::Box,
     entries: Vec<eb_plugin_ext_loader::PluginEntry>,
@@ -180,8 +255,7 @@ fn fill_table(
     for (label, width) in [
         ("插件", COL_NAME),
         ("状态", COL_PHASE),
-        ("能力", COL_CAPS),
-        ("开关", COL_ACTIONS),
+        ("开关 / 管理", COL_ACTIONS),
     ] {
         let label = text(label, "eb-skill-stats");
         label.set_size_request(width, -1);
@@ -195,9 +269,11 @@ fn fill_table(
         0,
     );
 
+    let host_capabilities = eb_plugin_ext_loader::host_capabilities();
     for entry in entries {
+        let card = vbox(4);
+        class(&card, "eb-plugin-row");
         let row = hbox(12);
-        class(&row, "eb-plugin-row");
         let left = vbox(2);
         let name = if entry.nav_label.is_empty() {
             entry.id.clone()
@@ -230,18 +306,6 @@ fn fill_table(
         badge.set_valign(gtk::Align::Center);
         phase_box.pack_start(&badge, false, false, 0);
         row.pack_start(&phase_box, false, false, 0);
-
-        let caps = if entry.capabilities.is_empty() {
-            "未握手".to_string()
-        } else {
-            entry.capabilities.join(" / ")
-        };
-        let caps_box = vbox(0);
-        caps_box.set_size_request(COL_CAPS, -1);
-        let caps_label = ellipsized(&caps, "eb-skill-source");
-        caps_label.set_valign(gtk::Align::Center);
-        caps_box.pack_start(&caps_label, false, false, 0);
-        row.pack_start(&caps_box, false, false, 0);
 
         let actions = hbox(6);
         actions.set_size_request(COL_ACTIONS, -1);
@@ -293,8 +357,188 @@ fn fill_table(
         });
         actions.pack_start(&unload, false, false, 0);
         row.pack_start(&actions, false, false, 0);
+        card.pack_start(&row, false, false, 0);
 
-        table.pack_start(&row, false, false, 0);
+        let details = vbox(2);
+        let caps_text = if entry.declared_capabilities.is_empty() {
+            "声明能力：未声明能力".to_string()
+        } else {
+            let shown: Vec<String> = entry
+                .declared_capabilities
+                .iter()
+                .map(|capability| {
+                    if host_capabilities.iter().any(|known| known == capability) {
+                        capability.clone()
+                    } else {
+                        format!("{capability}（宿主未识别）")
+                    }
+                })
+                .collect();
+            format!("声明能力：{}", shown.join(" / "))
+        };
+        let wrap_detail = |value: &str, class_name: &str| {
+            let label = text(value, class_name);
+            label.set_line_wrap(true);
+            label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label
+        };
+        details.pack_start(&wrap_detail(&caps_text, "eb-skill-source"), false, false, 0);
+        details.pack_start(
+            &wrap_detail(&execution_label(&entry.execution), "eb-skill-source"),
+            false,
+            false,
+            0,
+        );
+        let negotiated = if entry.capabilities.is_empty() {
+            "传输握手能力：未握手".to_string()
+        } else {
+            format!("传输握手能力：{}", entry.capabilities.join(" / "))
+        };
+        details.pack_start(
+            &wrap_detail(&negotiated, "eb-skill-source"),
+            false,
+            false,
+            0,
+        );
+
+        match eb_plugin_ext_loader::approval_status(&entry.id) {
+            Err(reason) => {
+                details.pack_start(
+                    &wrap_detail(&format!("批准状态查询失败：{reason}"), "eb-plugin-note"),
+                    false,
+                    false,
+                    0,
+                );
+            }
+            Ok(status) => {
+                let mut approval_line = format!("批准状态：{}", approval_state_label(&status.state));
+                if let Some(approved_at) = status.approved_at.as_deref() {
+                    approval_line.push_str(&format!(" · 记录时间 {approved_at}"));
+                }
+                details.pack_start(
+                    &wrap_detail(&approval_line, "eb-skill-source"),
+                    false,
+                    false,
+                    0,
+                );
+                let hash_line = match status.content_hash.as_deref() {
+                    Some(hash) => format!("内容哈希：{hash}"),
+                    None => "内容哈希：不可用".to_string(),
+                };
+                details.pack_start(
+                    &wrap_detail(&hash_line, "eb-skill-source"),
+                    false,
+                    false,
+                    0,
+                );
+                if let Some(error) = status.integrity_error.as_deref() {
+                    details.pack_start(
+                        &wrap_detail(&format!("内容完整性不可用：{error}"), "eb-plugin-note"),
+                        false,
+                        false,
+                        0,
+                    );
+                }
+                if status.changed {
+                    let diff = declaration_diff(&status);
+                    let mut line = "声明已变化，需重新批准".to_string();
+                    if !diff.is_empty() {
+                        line.push_str(&format!("（{}）", diff.join("；")));
+                    }
+                    details.pack_start(&wrap_detail(&line, "eb-plugin-note"), false, false, 0);
+                }
+                if let Some(rejection) = status.last_rejection.as_ref() {
+                    details.pack_start(
+                        &wrap_detail(
+                            &format!(
+                                "最近拒绝：{} / {} · reason={} · {}",
+                                rejection.interface,
+                                rejection.capability,
+                                rejection.reason,
+                                rejection.at
+                            ),
+                            "eb-plugin-note",
+                        ),
+                        false,
+                        false,
+                        0,
+                    );
+                }
+
+                let approval_actions = hbox(6);
+                let approve_label = if status.state == "approved" {
+                    "重新批准"
+                } else if status.approved_capabilities.is_some() {
+                    "重新批准"
+                } else {
+                    "批准"
+                };
+                let approve = gtk::Button::with_label(approve_label);
+                approve.set_sensitive(status.content_hash.is_some());
+                if status.content_hash.is_none() {
+                    approve.set_tooltip_text(Some("内容完整性不可用，无法批准"));
+                }
+                let id_for_approve = entry.id.clone();
+                let for_approve = refresher.clone();
+                let state_for_approve = state.clone();
+                approve.connect_clicked(move |_| {
+                    let id = id_for_approve.clone();
+                    let result = eb_plugin_ext_loader::approve(&id);
+                    *state_for_approve.notice.borrow_mut() = match result {
+                        Ok(status) => format!(
+                            "'{id}' 已批准（{}）",
+                            approval_state_label(&status.state)
+                        ),
+                        Err(reason) => format!("批准失败：{reason}"),
+                    };
+                    for_approve.request();
+                });
+                approval_actions.pack_start(&approve, false, false, 0);
+
+                if status.approved_capabilities.is_some() || status.approved_at.is_some() {
+                    let revoke = gtk::Button::with_label("撤销批准");
+                    if status.state == "revoked" {
+                        revoke.set_sensitive(false);
+                    }
+                    let id_for_revoke = entry.id.clone();
+                    let for_revoke = refresher.clone();
+                    let state_for_revoke = state.clone();
+                    revoke.connect_clicked(move |_| {
+                        let id = id_for_revoke.clone();
+                        let result = eb_plugin_ext_loader::revoke_approval(&id);
+                        *state_for_revoke.notice.borrow_mut() = match result {
+                            Ok(status) => format!(
+                                "'{id}' 批准已撤销（{}）",
+                                approval_state_label(&status.state)
+                            ),
+                            Err(reason) => format!("撤销失败：{reason}"),
+                        };
+                        for_revoke.request();
+                    });
+                    approval_actions.pack_start(&revoke, false, false, 0);
+                }
+
+                if status.last_rejection.is_some() {
+                    let clear = gtk::Button::with_label("清除拒绝记录");
+                    let id_for_clear = entry.id.clone();
+                    let for_clear = refresher.clone();
+                    let state_for_clear = state.clone();
+                    clear.connect_clicked(move |_| {
+                        let id = id_for_clear.clone();
+                        let result = eb_plugin_ext_loader::clear_rejection(&id);
+                        *state_for_clear.notice.borrow_mut() = match result {
+                            Ok(()) => format!("'{id}' 最近拒绝记录已清除"),
+                            Err(reason) => format!("清除失败：{reason}"),
+                        };
+                        for_clear.request();
+                    });
+                    approval_actions.pack_start(&clear, false, false, 0);
+                }
+                details.pack_start(&approval_actions, false, false, 0);
+            }
+        }
+        card.pack_start(&details, false, false, 0);
+        table.pack_start(&card, false, false, 0);
     }
 
     let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);

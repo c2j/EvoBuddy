@@ -5,6 +5,8 @@
 基线：`origin/main = e2b1014`（`git fetch origin` 后确认未推进）；分支 `c2j/w1-76-registry`
 D0 更新：Spec#7 宿主波次（2026-12-19）补登记 `engines` 并同步 Spec main `052e196` schema 镜像；
 未知键拒绝与 `engines` 读取实现在 `crates/plugins/eb-plugin-ext-loader/src/manifest.rs`。
+#75 阶段二波次（2026-12-20）：补登记 Spec#2 的 root 键 `capabilities` / `execution`；宿主侧
+批准状态强制、内容指纹复核与 Settings 批准入口在 `eb-plugin-ext-loader` 与 `crates/eb/src/ext_plugins_ui.rs` 落地。
 实现位置：`crates/eb-api/src/registry.rs`（`eb-api/src/lib.rs` 导出 `pub mod registry`）
 
 ## 0. 依据与可读性披露
@@ -47,8 +49,9 @@ D0 更新：Spec#7 宿主波次（2026-12-19）补登记 `engines` 并同步 Spe
 
 - `host-binary-review`：仅内置机制可贡献，随宿主二进制代码评审与发布，无运行时审批。
 - `external-manifest-and-plugin-toggle`：外部插件经发现期清单校验 + 「设置 → 插件」页的逐插件
-  启用/禁用开关（内置侧仍随宿主二进制评审）。**当前不存在逐贡献点的用户审批闸门**；Issue C
-  阶段二的宿主批准状态/内容指纹尚未落地，本表如实记录现状，不把未落地的机制写成既有能力。
+  启用/禁用开关（内置侧仍随宿主二进制评审）。#75 阶段二已在 Settings 落地宿主保存的批准状态
+  与内容指纹，但强制点只覆盖经宿主的受控接口（`host.invoke` 及后续受控通道），**不是**对 `nav` /
+  `workbenches` 逐贡献点的渲染审批闸门，也不是 OS 沙箱；本表如实记录现状，不把未覆盖的机制写成既有能力。
 
 外部通道现状：`eb-plugin-ext-loader` 只贡献 `nav` 与 `workbenches`
 （`crates/plugins/eb-plugin-ext-loader/src/lib.rs:402,405`）；`workbenches` 同时保留内置通道
@@ -64,6 +67,7 @@ D0 更新：Spec#7 宿主波次（2026-12-19）补登记 `engines` 并同步 Spe
 | :-- | :-- | :-- |
 | root | `schema_version`、`id`、`version`、`nav`、`workbench`、`backend` | `0.7.40` |
 | root | `engines` | `0.7.42`（未发版树版本；首个含该实现的发行 tag 为真实下界） |
+| root | `capabilities`、`execution` | `0.7.42`（未发版树版本；#75 阶段二波次登记） |
 | `nav` | `glyph`、`label`、`badge` | `0.7.40` |
 | `workbench` | `web_dir`、`entry_html`、`layout_mode`、`allow_chat_drawer` | `0.7.40` |
 | `backend` | `command`、`args`、`activation` | `0.7.40` |
@@ -74,9 +78,10 @@ schema 镜像核对（人工，读取时快照）：上游 EvoPlugin-Spec `main 
 `engines` 均 `additionalProperties: false`；`nav.properties` 为 `glyph`/`label`/`badge`，
 `workbench.properties` 为 `web_dir`/`entry_html`/`layout_mode`/`allow_chat_drawer`，
 `backend.properties` 为 `command`/`args`/`activation`，`engines.properties` 仅 `evobuddy`。
-宿主当前只认识上表列出的键（含 `engines.evobuddy`）：`capabilities`/`execution` 属 Spec#2
-键，宿主波次尚未到期，当前作为未知键被加载器拒绝——如实记录，不把它们写成已支持；登记表
-也不提前登记它们。跨仓 schema 文件在 CI 中不保证存在，因此可执行对账以 `manifest.rs` 为准；
+宿主当前认识上表列出的键（含 `engines.evobuddy` 与 #75 阶段二登记的 `capabilities`/`execution`）：
+`capabilities` 按 Spec#2 词法校验（≤64 项、去重、排序，未知但合法名字保留并展示“宿主未识别”），
+`execution` 只接受 `declarative`/`backend` 并与清单形状一致；两者均为根键且已进入 `MANIFEST_KEYS`
+与批准指纹。跨仓 schema 文件在 CI 中不保证存在，因此可执行对账以 `manifest.rs` 为准；
 schema 镜像与三方一致断言（schema 允许键集 == 登记表键集 == 宿主已知键集）按 D0 附录 F 归
 Spec#7 conformance 波次。
 
@@ -150,6 +155,7 @@ Spec#7 conformance 波次。
 | `workbenches` | `46e77ae`（M1.1 workbench 契约） | 2026-12-11 | `0.7.39` | `v0.7.40`（2026-12-14） | `0.7.40` |
 | 清单四层 16 键 | `633fc15`（M1.2 外部插件加载器） | 2026-12-11 | `0.7.39` | `v0.7.40`（2026-12-14） | `0.7.40` |
 | `engines` | 本 D0 宿主波次（Spec#7） | 2026-12-19 | `0.7.42` | 尚无（未发版） | `0.7.42` 暂记未发版树版本；首个包含该实现的 tag 为真实下界 |
+| `capabilities` / `execution` | #75 阶段二宿主波次 | 2026-12-20 | `0.7.42` | 尚无（未发版） | `0.7.42` 暂记未发版树版本；首个包含该实现的 tag 为真实下界 |
 
 验证手段：
 
@@ -226,7 +232,8 @@ Spec#7 conformance 波次。
 - `registry.rs` 仍为纯登记表：不新增自动文档生成、不新增依赖、渲染保持显式；未知键拒绝与
   `engines` 解析在 `eb-plugin-ext-loader/src/manifest.rs`，不在登记表内做输入拒绝；
 - 不做类型演进（`&'static str` → owned 属 Spec#3/#4）；
-- 不解析/不登记 `capabilities`/`execution`（Spec#2 键，等待对应宿主波次；当前会被拒绝）；
+- `capabilities`/`execution` 已由 #75 阶段二解析、登记并进入批准指纹；阶段二的强制范围只限
+  受控接口，不把 `capabilities`/`execution` 描述为 OS 权限或沙箱限制；
   不做 schema 三方一致断言（按 D0 附录 F 归 Spec#7 conformance 波次）；
 - 不登记身份挂载点（`identity.json` 尚未实施，随其实现波次补登记）；
 - 原 #76 登记表任务未触碰 `crates/eb/src/schedule.rs`、`crates/eb/src/host.rs`、任何
