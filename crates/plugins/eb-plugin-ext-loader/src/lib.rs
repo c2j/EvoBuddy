@@ -12,14 +12,18 @@
 //! the host. Disabling and unloading both shut the child down — the reaping
 //! guarantee is asserted in the tests at the bottom of this file.
 
+mod approval;
+mod content;
 mod manifest;
 mod runtime;
 mod spool;
 mod state;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use state::{ApprovalRecord, PersistedState, RejectionRecord};
 
 use eb_api::contrib::{self, NavRow, WorkbenchSpec};
 use eb_api::process::ProcessSupervisor;
@@ -34,9 +38,9 @@ struct Registry {
     supervisor: Option<Arc<dyn ProcessSupervisor>>,
     table: Table,
     state_path: PathBuf,
-    /// The disabled set as it last reached disk, so a scan that agrees with the
-    /// file writes nothing.
-    written: BTreeSet<String>,
+    /// The last state snapshot known to be on disk, so a scan or approval
+    /// change that agrees with it writes nothing.
+    written: PersistedState,
     /// Why the persisted disabled set could not be read or written. The
     /// in-memory switches stay effective either way.
     state_error: Option<String>,
@@ -47,31 +51,50 @@ static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| {
         let state_path = state::default_state_path();
-        let (disabled, problem) = match state::load(&state_path) {
-            Ok(disabled) => (disabled, None),
+        let (persisted, problem) = match state::load(&state_path) {
+            Ok(persisted) => (persisted, None),
             Err(reason) => (
-                BTreeSet::new(),
+                PersistedState::default(),
                 Some(format!("{}: {reason}", state_path.display())),
             ),
         };
-        let on_disk = disabled.clone();
+        let on_disk = persisted.clone();
         Mutex::new(Registry {
             supervisor: None,
             written: on_disk,
-            table: Table::new(disabled),
+            table: Table::with_state(persisted),
             state_path,
             state_error: problem,
         })
     })
 }
 
-/// Write the disabled set out, remembering a failure instead of swallowing it.
-fn persist(registry: &mut Registry) {
-    registry.state_error = state::save(&registry.state_path, &registry.table.disabled)
-        .err()
-        .map(|reason| format!("{} 无法写入：{reason}", registry.state_path.display()));
-    if registry.state_error.is_none() {
-        registry.written = registry.table.disabled.clone();
+fn state_snapshot(registry: &Registry) -> PersistedState {
+    PersistedState {
+        disabled: registry.table.disabled.clone(),
+        approvals: registry.table.approvals.clone(),
+        last_rejections: registry.table.last_rejections.clone(),
+    }
+}
+
+/// Write the current persisted state out, remembering a failure instead of
+/// swallowing it. No-op when the snapshot already matches what is on disk.
+fn persist(registry: &mut Registry) -> Result<(), String> {
+    let desired = state_snapshot(registry);
+    if registry.written == desired {
+        return Ok(());
+    }
+    match state::save(&registry.state_path, &desired) {
+        Ok(()) => {
+            registry.state_error = None;
+            registry.written = desired;
+            Ok(())
+        }
+        Err(reason) => {
+            let message = format!("{} 无法写入：{reason}", registry.state_path.display());
+            registry.state_error = Some(message.clone());
+            Err(reason)
+        }
     }
 }
 
@@ -79,8 +102,8 @@ fn persist(registry: &mut Registry) {
 /// same thing — and never over a file this session could not read, which still
 /// holds what the user asked for and is shown to them as it is.
 fn settle_state(registry: &mut Registry) {
-    if registry.state_error.is_none() && registry.written != registry.table.disabled {
-        persist(registry);
+    if registry.state_error.is_none() && state_snapshot(registry) != registry.written {
+        let _ = persist(registry);
     }
 }
 
@@ -88,6 +111,10 @@ fn settle_state(registry: &mut Registry) {
 /// enable/disable logic is testable without touching `HOME`.
 struct Table {
     runtimes: HashMap<String, Arc<PluginRuntime>>,
+    /// Current manifests per plugin id. Updated on every scan even when the
+    /// runtime process is kept (same root + version), so declaration changes
+    /// and approval evaluation never read a stale copy.
+    manifests: HashMap<String, Discovered>,
     /// Canonical `web_dir` + entry file per plugin id, for the web server.
     web_roots: HashMap<String, (PathBuf, String)>,
     /// Registration order, so a rescan cannot reshuffle the sidebar.
@@ -100,17 +127,31 @@ struct Table {
     /// Manifests refused by the last discovery pass. Kept for the Plugins
     /// page only: no id, token, route, runtime, or state-file entry is created.
     rejected: Vec<RejectedManifest>,
+    approvals: BTreeMap<String, ApprovalRecord>,
+    last_rejections: BTreeMap<String, RejectionRecord>,
 }
 
 impl Table {
+    #[cfg(test)]
     fn new(disabled: BTreeSet<String>) -> Self {
+        Self::with_state(PersistedState {
+            disabled,
+            approvals: BTreeMap::new(),
+            last_rejections: BTreeMap::new(),
+        })
+    }
+
+    fn with_state(state: PersistedState) -> Self {
         Self {
             runtimes: HashMap::new(),
+            manifests: HashMap::new(),
             web_roots: HashMap::new(),
             order: Vec::new(),
-            disabled,
+            disabled: state.disabled,
             pending_shutdown: Vec::new(),
             rejected: Vec::new(),
+            approvals: state.approvals,
+            last_rejections: state.last_rejections,
         }
     }
 
@@ -135,6 +176,18 @@ impl Table {
         for found in discovered {
             let id = found.manifest.id.clone();
             seen.insert(id.clone());
+            // Refresh the host-side manifest/web root even when the runtime is
+            // kept; same-version rescan must not exempt content/declaration checks.
+            self.manifests.insert(id.clone(), found.clone());
+            match found.manifest.workbench.as_ref() {
+                Some(wb) => {
+                    self.web_roots
+                        .insert(id.clone(), (wb.web_root.clone(), wb.entry_html.clone()));
+                }
+                None => {
+                    self.web_roots.remove(&id);
+                }
+            }
             let known = self.runtimes.get(&id).cloned();
             if let Some(current) = known {
                 if same_content(&current, &found) {
@@ -145,15 +198,6 @@ impl Table {
             } else {
                 changes.added.push(id.clone());
                 self.order.push(id.clone());
-            }
-            match found.manifest.workbench.as_ref() {
-                Some(wb) => {
-                    self.web_roots
-                        .insert(id.clone(), (wb.web_root.clone(), wb.entry_html.clone()));
-                }
-                None => {
-                    self.web_roots.remove(&id);
-                }
             }
             self.runtimes.insert(id, build(found));
         }
@@ -201,6 +245,7 @@ impl Table {
             }
         }
         self.web_roots.remove(id);
+        self.manifests.remove(id);
         self.order.retain(|known| known != id);
         self.disabled.remove(id);
     }
@@ -236,20 +281,32 @@ impl Table {
             .collect()
     }
 
+    fn current_discovered(&self, id: &str) -> Option<&Discovered> {
+        self.manifests
+            .get(id)
+            .or_else(|| self.runtimes.get(id).map(|runtime| &runtime.discovered))
+    }
+
     fn entries(&self) -> Vec<PluginEntry> {
         self.order
             .iter()
-            .filter_map(|id| self.runtimes.get(id))
-            .map(|runtime| PluginEntry {
-                id: runtime.discovered.manifest.id.clone(),
-                version: runtime.discovered.manifest.version.clone(),
-                root: runtime.discovered.root.clone(),
-                nav_label: runtime.discovered.manifest.nav_label.clone(),
-                enabled: self.is_enabled(&runtime.discovered.manifest.id),
-                phase: runtime.phase(),
-                capabilities: runtime.capabilities(),
-                has_backend: runtime.discovered.manifest.backend.is_some(),
-                has_web: runtime.discovered.manifest.workbench.is_some(),
+            .filter_map(|id| {
+                let runtime = self.runtimes.get(id)?;
+                let discovered = self.current_discovered(id)?;
+                let manifest = &discovered.manifest;
+                Some(PluginEntry {
+                    id: manifest.id.clone(),
+                    version: manifest.version.clone(),
+                    root: discovered.root.clone(),
+                    nav_label: manifest.nav_label.clone(),
+                    enabled: self.is_enabled(&manifest.id),
+                    phase: runtime.phase(),
+                    capabilities: runtime.capabilities(),
+                    declared_capabilities: manifest.capabilities.clone(),
+                    execution: manifest.execution.as_str().to_string(),
+                    has_backend: manifest.backend.is_some(),
+                    has_web: manifest.workbench.is_some(),
+                })
             })
             .collect()
     }
@@ -257,15 +314,19 @@ impl Table {
     fn nav_specs(&self) -> Vec<NavSpec> {
         self.enabled()
             .into_iter()
-            .filter(|runtime| !runtime.discovered.manifest.nav_label.is_empty())
-            .map(|runtime| {
-                let manifest = &runtime.discovered.manifest;
-                NavSpec {
+            .filter_map(|runtime| {
+                let id = runtime.discovered.manifest.id.as_str();
+                let discovered = self.current_discovered(id)?;
+                let manifest = &discovered.manifest;
+                if manifest.nav_label.is_empty() {
+                    return None;
+                }
+                Some(NavSpec {
                     id: manifest.id.clone(),
                     glyph: manifest.nav_glyph.clone(),
                     label: manifest.nav_label.clone(),
                     badge: manifest.nav_badge.clone(),
-                }
+                })
             })
             .collect()
     }
@@ -273,7 +334,10 @@ impl Table {
     fn workbench_specs(&self) -> Vec<WorkbenchSpec> {
         self.enabled()
             .into_iter()
-            .filter_map(|runtime| manifest::workbench_spec(&runtime.discovered))
+            .filter_map(|runtime| {
+                let discovered = self.current_discovered(&runtime.discovered.manifest.id)?;
+                manifest::workbench_spec(discovered)
+            })
             .collect()
     }
 }
@@ -289,6 +353,11 @@ pub struct PluginEntry {
     pub phase: Phase,
     /// Empty until the handshake, and clipped to the baseline once degraded.
     pub capabilities: Vec<String>,
+    /// Manifest-declared capability set, sorted. Display/approval input only;
+    /// never an authorization by itself.
+    pub declared_capabilities: Vec<String>,
+    /// Effective execution tier (`declarative` | `backend`).
+    pub execution: String,
     pub has_backend: bool,
     pub has_web: bool,
 }
@@ -377,6 +446,652 @@ fn apply_host_action(plugin_id: &str, kind: &str, params: &Value) {
     }
 }
 
+// ---- phase 2: approval fingerprint enforcement on host.invoke ----------
+
+/// The approval gate serializes every approval decision and every controlled
+/// call. It is always taken *before* the registry lock. All lifecycle
+/// mutations that affect the table (`mount`, `rescan`, `enable`, `disable`,
+/// `unload`, approvals) also take it, so a call cannot observe a declaration
+/// or approval state that changes underneath it, and revocation cannot slip
+/// between verification and the handler side effect.
+static APPROVAL_GATE: Mutex<()> = Mutex::new(());
+
+/// A host implementation for one controlled capability. Invoked under the
+/// approval gate after verification; it must not call approval-management
+/// APIs synchronously or it would deadlock on that gate.
+pub type HostCapabilityHandler =
+    Arc<dyn Fn(&str, &Value) -> Result<Value, RpcFailure> + Send + Sync>;
+
+static HOST_CAPABILITY_HANDLERS: OnceLock<Mutex<HashMap<String, HostCapabilityHandler>>> =
+    OnceLock::new();
+
+fn host_capability_handlers() -> &'static Mutex<HashMap<String, HostCapabilityHandler>> {
+    HOST_CAPABILITY_HANDLERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register the host implementation for one controlled capability (the
+/// catalog side of `host.invoke`). Unknown declared capabilities are retained
+/// in declarations/fingerprints but never reach a handler.
+pub fn register_host_capability(
+    capability: &str,
+    handler: HostCapabilityHandler,
+) -> Result<(), String> {
+    if !manifest::valid_capability(capability) {
+        return Err(format!(
+            "invalid capability name '{capability}' (expected dot-separated lowercase identifier, 1-64 chars)"
+        ));
+    }
+    host_capability_handlers()
+        .lock()
+        .unwrap()
+        .insert(capability.to_string(), handler);
+    Ok(())
+}
+
+/// Registered controlled capability names, sorted, for display labeling.
+pub fn host_capabilities() -> Vec<String> {
+    let mut names: Vec<String> = host_capability_handlers()
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+    names
+}
+
+fn host_capability_handler(capability: &str) -> Option<HostCapabilityHandler> {
+    host_capability_handlers()
+        .lock()
+        .unwrap()
+        .get(capability)
+        .cloned()
+}
+
+/// One rejection as shown by the status query and persisted in
+/// `plugin-state.json`'s `last_rejections`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRejection {
+    pub interface: String,
+    pub capability: String,
+    pub reason: String,
+    pub code: i64,
+    pub at: String,
+}
+
+impl PluginRejection {
+    fn from_record(record: &RejectionRecord) -> Self {
+        Self {
+            interface: record.interface.clone(),
+            capability: record.capability.clone(),
+            reason: record.reason.clone(),
+            code: record.code,
+            at: record.at.clone(),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "interface": self.interface,
+            "capability": self.capability,
+            "reason": self.reason,
+            "code": self.code,
+            "at": self.at,
+        })
+    }
+}
+
+/// Current declaration/approval snapshot for one plugin. `capabilities`,
+/// `execution`, `content_hash` are the current manifest/content values;
+/// `approved_*` carry the last stored record for diffing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalStatus {
+    /// `approved | pending | revoked | invalid | unavailable`
+    pub state: String,
+    pub capabilities: Vec<String>,
+    pub execution: String,
+    pub content_hash: Option<String>,
+    pub approved_at: Option<String>,
+    pub approved_capabilities: Option<Vec<String>>,
+    pub approved_execution: Option<String>,
+    pub approved_content_hash: Option<String>,
+    pub changed: bool,
+    pub integrity_error: Option<String>,
+    pub last_rejection: Option<PluginRejection>,
+}
+
+impl ApprovalStatus {
+    /// JSON shape for a status query: `{ id, approval: {...}, last_rejection }`.
+    pub fn query_value(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "approval": {
+                "state": self.state,
+                "capabilities": self.capabilities,
+                "execution": self.execution,
+                "content_hash": self.content_hash,
+                "approved_at": self.approved_at,
+                "approved_capabilities": self.approved_capabilities,
+                "approved_execution": self.approved_execution,
+                "approved_content_hash": self.approved_content_hash,
+                "changed": self.changed,
+                "integrity_error": self.integrity_error,
+            },
+            "last_rejection": self
+                .last_rejection
+                .as_ref()
+                .map(PluginRejection::to_value),
+        })
+    }
+}
+
+fn status_from_evaluation(evaluation: approval::Evaluation) -> ApprovalStatus {
+    ApprovalStatus {
+        state: evaluation.state().to_string(),
+        capabilities: evaluation.capabilities,
+        execution: evaluation.execution,
+        content_hash: evaluation.content_hash,
+        approved_at: evaluation.approved_at,
+        approved_capabilities: evaluation.approved_capabilities,
+        approved_execution: evaluation.approved_execution,
+        approved_content_hash: evaluation.approved_content_hash,
+        changed: evaluation.changed,
+        integrity_error: evaluation.integrity_error,
+        last_rejection: evaluation
+            .last_rejection
+            .as_ref()
+            .map(PluginRejection::from_record),
+    }
+}
+
+fn plugin_snapshot(
+    registry: &Registry,
+    id: &str,
+) -> Result<(Discovered, Option<ApprovalRecord>, Option<RejectionRecord>), String> {
+    if !registry.table.runtimes.contains_key(id) {
+        return Err(format!("no external plugin named '{id}'"));
+    }
+    let discovered = registry
+        .table
+        .current_discovered(id)
+        .cloned()
+        .ok_or_else(|| format!("no external plugin named '{id}'"))?;
+    let record = registry.table.approvals.get(id).cloned();
+    let rejection = registry.table.last_rejections.get(id).cloned();
+    Ok((discovered, record, rejection))
+}
+
+/// Fresh status/approval query. Recomputes the content hash every time; never
+/// reuses a cross-call cache.
+pub fn approval_status(id: &str) -> Result<ApprovalStatus, String> {
+    let _gate = APPROVAL_GATE.lock().unwrap();
+    let (discovered, record, rejection) = {
+        let registry = registry().lock().unwrap();
+        plugin_snapshot(&registry, id)?
+    };
+    let hash = content::hash_plugin(&discovered);
+    let evaluation =
+        approval::evaluate(&discovered.manifest, hash, record.as_ref(), rejection.as_ref());
+    Ok(status_from_evaluation(evaluation))
+}
+
+/// Status query as JSON: `{ id, approval, last_rejection }`. Always reflects
+/// the host-side rejection record even when no SSE subscriber was connected.
+pub fn approval_status_json(id: &str) -> Result<Value, String> {
+    Ok(approval_status(id)?.query_value(id))
+}
+
+/// Explicitly approve the plugin's current fingerprint. Fails closed when
+/// content integrity is unavailable or the state cannot be persisted.
+pub fn approve(id: &str) -> Result<ApprovalStatus, String> {
+    let _gate = APPROVAL_GATE.lock().unwrap();
+    let discovered = {
+        let registry = registry().lock().unwrap();
+        if !registry.table.runtimes.contains_key(id) {
+            return Err(format!("no external plugin named '{id}'"));
+        }
+        registry
+            .table
+            .current_discovered(id)
+            .cloned()
+            .ok_or_else(|| format!("no external plugin named '{id}'"))?
+    };
+    let hash = content::hash_plugin(&discovered)
+        .map_err(|error| format!("内容完整性不可用：{error}"))?;
+    let record = ApprovalRecord {
+        capabilities: discovered.manifest.capabilities.clone(),
+        execution: discovered.manifest.execution.as_str().to_string(),
+        content_hash: Some(hash.clone()),
+        approved_at: approval::utc_timestamp_now(),
+        state: "approved".to_string(),
+    };
+    let mut registry = registry().lock().unwrap();
+    let old_approval = registry.table.approvals.insert(id.to_string(), record.clone());
+    let old_rejection = registry.table.last_rejections.remove(id);
+    if let Err(reason) = persist(&mut registry) {
+        match old_approval {
+            Some(previous) => {
+                registry.table.approvals.insert(id.to_string(), previous);
+            }
+            None => {
+                registry.table.approvals.remove(id);
+            }
+        }
+        if let Some(previous) = old_rejection {
+            registry.table.last_rejections.insert(id.to_string(), previous);
+        }
+        return Err(format!("批准状态写入失败：{reason}"));
+    }
+    let evaluation = approval::evaluate(
+        &discovered.manifest,
+        Ok(hash),
+        Some(&record),
+        None,
+    );
+    Ok(status_from_evaluation(evaluation))
+}
+
+/// Immediately revoke approval and persist. The in-memory revocation stays
+/// effective even if the disk write fails (fail closed); the error is also
+/// surfaced through `state_error`.
+pub fn revoke_approval(id: &str) -> Result<ApprovalStatus, String> {
+    let _gate = APPROVAL_GATE.lock().unwrap();
+    let (discovered, existing) = {
+        let registry = registry().lock().unwrap();
+        if !registry.table.runtimes.contains_key(id) {
+            return Err(format!("no external plugin named '{id}'"));
+        }
+        let discovered = registry
+            .table
+            .current_discovered(id)
+            .cloned()
+            .ok_or_else(|| format!("no external plugin named '{id}'"))?;
+        let existing = registry.table.approvals.get(id).cloned();
+        (discovered, existing)
+    };
+    let hash = content::hash_plugin(&discovered);
+    let record = match existing {
+        Some(mut record) => {
+            record.state = "revoked".to_string();
+            record
+        }
+        None => ApprovalRecord {
+            capabilities: discovered.manifest.capabilities.clone(),
+            execution: discovered.manifest.execution.as_str().to_string(),
+            content_hash: hash.as_ref().ok().cloned(),
+            approved_at: approval::utc_timestamp_now(),
+            state: "revoked".to_string(),
+        },
+    };
+    let mut registry = registry().lock().unwrap();
+    registry.table.approvals.insert(id.to_string(), record.clone());
+    registry.table.last_rejections.remove(id);
+    let save_error = persist(&mut registry).err();
+    let evaluation = approval::evaluate(
+        &discovered.manifest,
+        hash,
+        Some(&record),
+        None,
+    );
+    let status = status_from_evaluation(evaluation);
+    if let Some(reason) = save_error {
+        return Err(format!("撤销已在内存生效，但状态写入失败：{reason}"));
+    }
+    Ok(status)
+}
+
+/// Acknowledge and clear the host-side last rejection record for one plugin.
+pub fn clear_rejection(id: &str) -> Result<(), String> {
+    let _gate = APPROVAL_GATE.lock().unwrap();
+    let mut registry = registry().lock().unwrap();
+    if !registry.table.runtimes.contains_key(id) {
+        return Err(format!("no external plugin named '{id}'"));
+    }
+    let Some(previous) = registry.table.last_rejections.remove(id) else {
+        return Ok(());
+    };
+    if let Err(reason) = persist(&mut registry) {
+        registry.table.last_rejections.insert(id.to_string(), previous);
+        return Err(format!("拒绝记录写入失败：{reason}"));
+    }
+    Ok(())
+}
+
+fn rejection_message(plugin_id: &str, capability: &str, reason: &str) -> String {
+    match reason {
+        "disabled" => format!("插件 '{plugin_id}' 已被禁用"),
+        "undeclared" => format!(
+            "插件 '{plugin_id}' 未声明能力 '{capability}'，受控调用被拒绝 (undeclared)"
+        ),
+        "not_approved" => format!(
+            "插件 '{plugin_id}' 尚未批准能力 '{capability}'，受控调用被拒绝 (not_approved)"
+        ),
+        "revoked" => format!(
+            "插件 '{plugin_id}' 的能力 '{capability}' 批准已被撤销，受控调用被拒绝 (revoked)"
+        ),
+        "fingerprint_changed" => format!(
+            "插件 '{plugin_id}' 的声明或内容已变化，批准失效，受控调用被拒绝 (fingerprint_changed)"
+        ),
+        "integrity_unavailable" => format!(
+            "插件 '{plugin_id}' 的内容完整性不可用，受控调用被拒绝 (integrity_unavailable)"
+        ),
+        other => format!(
+            "插件 '{plugin_id}' 的受控调用被拒绝 ({other})"
+        ),
+    }
+}
+
+struct HostInvokeOutcome {
+    result: Result<Value, RpcFailure>,
+    rejection: Option<RejectionRecord>,
+}
+
+fn record_rejection(plugin_id: &str, capability: &str, reason: &str) -> RejectionRecord {
+    let record = RejectionRecord {
+        interface: "host.invoke".to_string(),
+        capability: capability.to_string(),
+        reason: reason.to_string(),
+        code: -32000,
+        at: approval::utc_timestamp_now(),
+    };
+    let mut registry = registry().lock().unwrap();
+    registry
+        .table
+        .last_rejections
+        .insert(plugin_id.to_string(), record.clone());
+    // Keep the in-memory record even if the disk write fails;
+    // state_error carries the persistence failure.
+    let _ = persist(&mut registry);
+    record
+}
+
+fn finish_rejection(plugin_id: &str, record: &RejectionRecord) {
+    eprintln!(
+        "{}",
+        json!({
+            "event": "plugin.call_rejected",
+            "plugin": plugin_id,
+            "interface": record.interface,
+            "capability": record.capability,
+            "reason": record.reason,
+            "code": record.code,
+            "at": record.at,
+        })
+    );
+    emit_event(
+        plugin_id,
+        "plugin.call_rejected",
+        json!({
+            "interface": record.interface,
+            "capability": record.capability,
+            "reason": record.reason,
+            "code": record.code,
+            "at": record.at,
+        }),
+    );
+}
+
+fn reject_outcome(plugin_id: &str, capability: &str, reason: &str) -> HostInvokeOutcome {
+    let record = record_rejection(plugin_id, capability, reason);
+    HostInvokeOutcome {
+        result: Err(RpcFailure {
+            code: -32000,
+            message: rejection_message(plugin_id, capability, reason),
+        }),
+        rejection: Some(record),
+    }
+}
+
+enum InvokeLookup {
+    Missing,
+    Disabled,
+    Ready {
+        discovered: Box<Discovered>,
+        record: Option<ApprovalRecord>,
+    },
+}
+
+/// Controlled `host.invoke` enforcement. Checks disabled first, then the
+/// manifest declaration, then the current fingerprint/content hash, then
+/// rechecks the content immediately before invoking the host handler while
+/// holding the approval gate.
+pub(crate) fn host_invoke(
+    plugin_id: &str,
+    capability: &str,
+    args: Value,
+) -> Result<Value, RpcFailure> {
+    if !manifest::valid_capability(capability) {
+        return Err(RpcFailure {
+            code: -32602,
+            message: format!("受控能力名非法：'{capability}'"),
+        });
+    }
+    let gate = APPROVAL_GATE.lock().unwrap();
+    let outcome = host_invoke_under_gate(plugin_id, capability, args);
+    drop(gate);
+    if let Some(record) = outcome.rejection.as_ref() {
+        finish_rejection(plugin_id, record);
+    }
+    outcome.result
+}
+
+fn host_invoke_under_gate(
+    plugin_id: &str,
+    capability: &str,
+    args: Value,
+) -> HostInvokeOutcome {
+    let lookup = {
+        let registry = registry().lock().unwrap();
+        if !registry.table.runtimes.contains_key(plugin_id) {
+            InvokeLookup::Missing
+        } else if !registry.table.is_enabled(plugin_id) {
+            InvokeLookup::Disabled
+        } else {
+            match registry.table.current_discovered(plugin_id).cloned() {
+                Some(discovered) => InvokeLookup::Ready {
+                    discovered: Box::new(discovered),
+                    record: registry.table.approvals.get(plugin_id).cloned(),
+                },
+                None => InvokeLookup::Missing,
+            }
+        }
+    };
+    let (discovered, record) = match lookup {
+        InvokeLookup::Missing => {
+            return HostInvokeOutcome {
+                result: Err(RpcFailure {
+                    code: -32602,
+                    message: format!("no external plugin named '{plugin_id}'"),
+                }),
+                rejection: None,
+            };
+        }
+        InvokeLookup::Disabled => {
+            return reject_outcome(plugin_id, capability, "disabled");
+        }
+        InvokeLookup::Ready { discovered, record } => (*discovered, record),
+    };
+
+    if !discovered
+        .manifest
+        .capabilities
+        .iter()
+        .any(|declared| declared == capability)
+    {
+        return reject_outcome(plugin_id, capability, "undeclared");
+    }
+
+    // First verification: recompute content hash and evaluate the record.
+    let first_hash = content::hash_plugin(&discovered);
+    let evaluation = approval::evaluate(
+        &discovered.manifest,
+        first_hash.clone(),
+        record.as_ref(),
+        None,
+    );
+    if let Some(reason) = evaluation.verdict.rejection_reason() {
+        return reject_outcome(plugin_id, capability, reason);
+    }
+    let expected_hash = match record
+        .as_ref()
+        .and_then(|record| record.content_hash.as_deref())
+    {
+        Some(hash) => hash.to_string(),
+        None => return reject_outcome(plugin_id, capability, "integrity_unavailable"),
+    };
+    let first_hash = match first_hash {
+        Ok(hash) => hash,
+        Err(_) => return reject_outcome(plugin_id, capability, "integrity_unavailable"),
+    };
+    if first_hash != expected_hash {
+        return reject_outcome(plugin_id, capability, "fingerprint_changed");
+    }
+
+    #[cfg(test)]
+    run_toctou_hook(plugin_id);
+
+
+    // Second verification immediately before the side effect. The approval
+    // gate is still held, so only the files themselves can have changed.
+    let second_hash = content::hash_plugin(&discovered);
+    match second_hash {
+        Err(_) => return reject_outcome(plugin_id, capability, "integrity_unavailable"),
+        Ok(hash) => {
+            if hash != expected_hash || first_hash != hash {
+                return reject_outcome(plugin_id, capability, "fingerprint_changed");
+            }
+        }
+    }
+    let Some(handler) = host_capability_handler(capability) else {
+        return HostInvokeOutcome {
+            result: Err(RpcFailure {
+                code: -32601,
+                message: format!("宿主未实现受控能力 '{capability}'"),
+            }),
+            rejection: None,
+        };
+    };
+    HostInvokeOutcome {
+        result: handler(plugin_id, &args),
+        rejection: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Test-only reset of the process-global registry. Never touches the user's
+/// real `~/.evobuddy` state path: the caller supplies a scratch path.
+#[cfg(test)]
+pub(crate) fn test_reset_registry(state_path: PathBuf) {
+    let (persisted, problem) = match state::load(&state_path) {
+        Ok(persisted) => (persisted, None),
+        Err(reason) => (
+            PersistedState::default(),
+            Some(format!("{}: {reason}", state_path.display())),
+        ),
+    };
+    let mut guard = registry().lock().unwrap();
+    *guard = Registry {
+        supervisor: None,
+        written: persisted.clone(),
+        table: Table::with_state(persisted),
+        state_path,
+        state_error: problem,
+    };
+}
+
+/// Test-only registration of a live runtime + manifest in the global table.
+#[cfg(test)]
+pub(crate) fn test_register_runtime(runtime: Arc<PluginRuntime>) {
+    let mut guard = registry().lock().unwrap();
+    let id = runtime.discovered.manifest.id.clone();
+    let found = runtime.discovered.clone();
+    match found.manifest.workbench.as_ref() {
+        Some(workbench) => {
+            guard
+                .table
+                .web_roots
+                .insert(id.clone(), (workbench.web_root.clone(), workbench.entry_html.clone()));
+        }
+        None => {
+            guard.table.web_roots.remove(&id);
+        }
+    }
+    guard.table.manifests.insert(id.clone(), found);
+    guard.table.runtimes.insert(id.clone(), runtime);
+    if !guard.table.order.iter().any(|known| known == &id) {
+        guard.table.order.push(id);
+    }
+}
+
+#[cfg(test)]
+type ToctouHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static TOCTOU_HOOK: OnceLock<Mutex<Option<ToctouHook>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_toctou_hook(hook: Option<ToctouHook>) {
+    let slot = TOCTOU_HOOK.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = hook;
+}
+
+#[cfg(test)]
+fn run_toctou_hook(plugin_id: &str) {
+    let hook = TOCTOU_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone();
+    if let Some(hook) = hook {
+        hook(plugin_id);
+    }
+}
+
+/// Discovery/rescan fingerprint pass: the manifest and content hash are
+/// recomputed for every plugin that has an approval record, never reused from
+/// an earlier pass. A mismatch is already observable as `invalid` through the
+/// fresh status query and blocks the next controlled call; logging it here
+/// records that discovery observed the change.
+fn approval_recheck_snapshots(
+    registry: &Registry,
+) -> Vec<(String, Discovered, ApprovalRecord)> {
+    registry
+        .table
+        .order
+        .iter()
+        .filter_map(|id| {
+            let discovered = registry.table.current_discovered(id)?.clone();
+            let record = registry.table.approvals.get(id)?.clone();
+            Some((id.clone(), discovered, record))
+        })
+        .collect()
+}
+
+fn recheck_approvals(snapshots: Vec<(String, Discovered, ApprovalRecord)>) {
+    for (id, discovered, record) in snapshots {
+        let hash = content::hash_plugin(&discovered);
+        let evaluation = approval::evaluate(
+            &discovered.manifest,
+            hash,
+            Some(&record),
+            None,
+        );
+        if evaluation.verdict != approval::Verdict::Approved {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "plugin.approval_recheck",
+                    "plugin": id,
+                    "state": evaluation.state(),
+                    "reason": evaluation.verdict.rejection_reason(),
+                })
+            );
+        }
+    }
+}
+
 /// The rutis-mounted face of the loader. Mounting scans the plugin dirs,
 /// registers every valid manifest, and contributes each *enabled* plugin's nav
 /// row and workbench spec — after this, the plugin's UI exists even though its
@@ -398,7 +1113,8 @@ impl EbPlugin for ExtLoaderPlugin {
 
     fn mount(&self, ui: &Ui) -> Result<(), CordisError> {
         let scan = manifest::discover_all();
-        let (runtimes, stopping) = {
+        let gate = APPROVAL_GATE.lock().unwrap();
+        let (runtimes, stopping, snapshots) = {
             let mut registry = registry().lock().unwrap();
             registry.supervisor = Some(self.supervisor.clone());
             let supervisor = self.supervisor.clone();
@@ -409,8 +1125,11 @@ impl EbPlugin for ExtLoaderPlugin {
             (
                 registry.table.enabled(),
                 registry.table.take_pending_shutdown(),
+                approval_recheck_snapshots(&registry),
             )
         };
+        recheck_approvals(snapshots);
+        drop(gate);
         end_processes(stopping);
         // Contribute UI declarations for every enabled plugin.
         for runtime in runtimes {
@@ -544,7 +1263,8 @@ pub fn workbench_specs() -> Vec<WorkbenchSpec> {
 /// whose version moved, unload the ones that disappeared.
 pub fn rescan() -> Result<Changes, String> {
     let scan = manifest::discover_all();
-    let (changes, stopping) = {
+    let gate = APPROVAL_GATE.lock().unwrap();
+    let (changes, stopping, snapshots) = {
         let mut registry = registry().lock().unwrap();
         let supervisor = registry
             .supervisor
@@ -554,8 +1274,14 @@ pub fn rescan() -> Result<Changes, String> {
             .table
             .sync_scan(scan, &move |found| PluginRuntime::new(found, supervisor.clone()));
         settle_state(&mut registry);
-        (changes, registry.table.take_pending_shutdown())
+        (
+            changes,
+            registry.table.take_pending_shutdown(),
+            approval_recheck_snapshots(&registry),
+        )
     };
+    recheck_approvals(snapshots);
+    drop(gate);
     end_processes(stopping);
     for id in changes
         .added
@@ -581,9 +1307,10 @@ pub fn disable(id: &str) -> Result<(), String> {
 
 fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
     let stopping = {
+        let _gate = APPROVAL_GATE.lock().unwrap();
         let mut registry = registry().lock().unwrap();
         registry.table.set_enabled(id, enabled)?;
-        persist(&mut registry);
+        let _ = persist(&mut registry);
         registry.table.take_pending_shutdown()
     };
     end_processes(stopping);
@@ -599,12 +1326,13 @@ fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
 /// on disk stay, so a later [`rescan`] re-registers it.
 pub fn unload(id: &str) -> Result<(), String> {
     let stopping = {
+        let _gate = APPROVAL_GATE.lock().unwrap();
         let mut registry = registry().lock().unwrap();
         if !registry.table.runtimes.contains_key(id) {
             return Err(format!("no external plugin named '{id}'"));
         }
         registry.table.retire(id, None);
-        persist(&mut registry);
+        let _ = persist(&mut registry);
         registry.table.take_pending_shutdown()
     };
     end_processes(stopping);
@@ -982,7 +1710,7 @@ mod tests {
             supervisor: None,
             table: Table::new(BTreeSet::new()),
             state_path: state_path.clone(),
-            written: BTreeSet::new(),
+            written: PersistedState::default(),
             state_error: None,
         };
         let changes = registry
@@ -1098,4 +1826,772 @@ mod tests {
         assert!(table.rejected.is_empty());
         assert_eq!(supervisor.spawned.load(Ordering::SeqCst), 0);
     }
+
+    // ---- phase 2 approval enforcement: behavior matrix and probes --------
+
+    fn test_plugin_manifest(id: &str, capabilities: &[&str], execution: &str) -> String {
+        json!({
+            "schema_version": 1,
+            "id": id,
+            "version": "1.0.0",
+            "capabilities": capabilities,
+            "execution": execution,
+            "workbench": {"web_dir": "web", "entry_html": "index.html"},
+            "backend": {"command": "backend/plugin.sh", "args": [], "activation": "on_open"}
+        })
+        .to_string()
+    }
+
+    fn test_plugin_manifest_without_capabilities(id: &str) -> String {
+        json!({
+            "schema_version": 1,
+            "id": id,
+            "version": "1.0.0",
+            "workbench": {"web_dir": "web", "entry_html": "index.html"},
+            "backend": {"command": "backend/plugin.sh", "args": [], "activation": "on_open"}
+        })
+        .to_string()
+    }
+
+    struct GlobalPlugin {
+        scratch: Scratch,
+        state_path: PathBuf,
+        root: PathBuf,
+        runtime: Arc<PluginRuntime>,
+    }
+
+    fn install_global_plugin(tag: &str, id: &str, manifest_text: &str) -> GlobalPlugin {
+        let scratch = Scratch::new(tag);
+        let state_path = scratch.base.join("state").join("plugin-state.json");
+        test_reset_registry(state_path.clone());
+        let root = write_plugin(&scratch.base, "plugins/one", manifest_text);
+        let text = std::fs::read_to_string(root.join("plugin.json")).unwrap();
+        let discovered = manifest::parse(&root, &text).unwrap();
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let runtime = PluginRuntime::with_paths(
+            discovered,
+            supervisor,
+            RuntimePaths::under(&scratch.base, id),
+        );
+        test_register_runtime(runtime.clone());
+        GlobalPlugin {
+            scratch,
+            state_path,
+            root,
+            runtime,
+        }
+    }
+
+    fn resync_plugin(plugin: &GlobalPlugin) {
+        let gate = APPROVAL_GATE.lock().unwrap();
+        let scan = manifest::scan_roots(&[plugin.root.clone()]);
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let base = plugin.scratch.base.clone();
+        let snapshots = {
+            let mut registry = registry().lock().unwrap();
+            registry.table.sync_scan(scan, &move |found| {
+                let id = found.manifest.id.clone();
+                PluginRuntime::with_paths(
+                    found,
+                    supervisor.clone(),
+                    RuntimePaths::under(&base, &id),
+                )
+            });
+            let _ = persist(&mut registry);
+            approval_recheck_snapshots(&registry)
+        };
+        recheck_approvals(snapshots);
+        drop(gate);
+    }
+
+    fn install_counter_handler(capability: &str) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        register_host_capability(
+            capability,
+            Arc::new(move |plugin, args| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true, "plugin": plugin, "args": args }))
+            }),
+        )
+        .unwrap();
+        calls
+    }
+
+    fn capture_call_rejections() -> Arc<Mutex<Vec<(String, Value)>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        set_event_sink(Arc::new(move |plugin, topic, payload| {
+            if topic == "plugin.call_rejected" {
+                sink.lock()
+                    .unwrap()
+                    .push((plugin.to_string(), payload.clone()));
+            }
+        }));
+        events
+    }
+
+    fn read_state_json(path: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn behavior_matrix_undeclared_capability_never_falls_back_to_legacy_full_set() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.undeclared");
+        let manifest = test_plugin_manifest_without_capabilities("undeclared-plugin");
+        let plugin = install_global_plugin("undeclared", "undeclared-plugin", &manifest);
+        let error = host_invoke("undeclared-plugin", "probe.undeclared", json!({ "a": 1 })).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("undeclared"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let status = approval_status("undeclared-plugin").unwrap();
+        assert_eq!(status.state, "pending");
+        assert!(status.capabilities.is_empty());
+        let rejection = status.last_rejection.expect("rejection recorded");
+        assert_eq!(rejection.interface, "host.invoke");
+        assert_eq!(rejection.capability, "probe.undeclared");
+        assert_eq!(rejection.reason, "undeclared");
+        assert_eq!(rejection.code, -32000);
+        assert!(!rejection.at.is_empty());
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(persisted["schema_version"], json!(1));
+        assert_eq!(
+            persisted["last_rejections"]["undeclared-plugin"]["reason"],
+            json!("undeclared")
+        );
+    }
+
+    #[test]
+    fn behavior_matrix_unapproved_is_rejected_until_user_approves() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.approve");
+        let manifest = test_plugin_manifest("approve-plugin", &["probe.approve"], "backend");
+        let plugin = install_global_plugin("approve", "approve-plugin", &manifest);
+        let error = host_invoke("approve-plugin", "probe.approve", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("not_approved"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(approval_status("approve-plugin").unwrap().state, "pending");
+
+        let approved = approve("approve-plugin").unwrap();
+        assert_eq!(approved.state, "approved");
+        assert!(approved.changed == false);
+        let hash = approved.content_hash.clone().expect("hash computed");
+        assert!(hash.starts_with("sha256:"));
+        assert_eq!(approved.approved_content_hash.as_deref(), Some(hash.as_str()));
+        assert!(approved.approved_at.is_some());
+        assert!(approved.last_rejection.is_none());
+
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(persisted["schema_version"], json!(1));
+        assert_eq!(persisted["approvals"]["approve-plugin"]["state"], json!("approved"));
+        assert_eq!(
+            persisted["approvals"]["approve-plugin"]["content_hash"],
+            json!(hash)
+        );
+        assert_eq!(
+            persisted["approvals"]["approve-plugin"]["capabilities"],
+            json!(["probe.approve"])
+        );
+        assert_eq!(
+            persisted["approvals"]["approve-plugin"]["execution"],
+            json!("backend")
+        );
+
+        let result = host_invoke("approve-plugin", "probe.approve", json!({ "v": 2 })).unwrap();
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(result["args"], json!({ "v": 2 }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status = approval_status("approve-plugin").unwrap();
+        assert_eq!(status.state, "approved");
+        assert!(status.last_rejection.is_none());
+    }
+
+    #[test]
+    fn behavior_matrix_declaration_change_invalidates_and_requires_reapproval() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let old_calls = install_counter_handler("probe.keep");
+        let new_calls = install_counter_handler("probe.new");
+        let manifest = test_plugin_manifest("decl-plugin", &["probe.keep", "probe.old"], "backend");
+        let plugin = install_global_plugin("declaration", "decl-plugin", &manifest);
+        approve("decl-plugin").unwrap();
+        let runtime_before = plugin.runtime.clone();
+
+        let changed = test_plugin_manifest("decl-plugin", &["probe.keep", "probe.new"], "backend");
+        std::fs::write(plugin.root.join("plugin.json"), changed).unwrap();
+        resync_plugin(&plugin);
+        {
+            let registry = registry().lock().unwrap();
+            assert!(
+                Arc::ptr_eq(&runtime_before, &registry.table.runtimes["decl-plugin"]),
+                "same id/version must keep the process"
+            );
+        }
+        let status = approval_status("decl-plugin").unwrap();
+        assert_eq!(status.state, "invalid");
+        assert_eq!(status.capabilities, vec!["probe.keep", "probe.new"]);
+        assert_eq!(status.approved_capabilities.as_deref(), Some(&["probe.keep".to_string(), "probe.old".to_string()][..]));
+        assert!(status.changed);
+        assert_eq!(status.execution, "backend");
+
+        let error = host_invoke("decl-plugin", "probe.keep", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+        let error = host_invoke("decl-plugin", "probe.old", json!({})).unwrap_err();
+        assert!(error.message.contains("undeclared"), "{}", error.message);
+
+        approve("decl-plugin").unwrap();
+        let result = host_invoke("decl-plugin", "probe.new", json!({})).unwrap();
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(new_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+        let error = host_invoke("decl-plugin", "probe.old", json!({})).unwrap_err();
+        assert!(error.message.contains("undeclared"), "{}", error.message);
+    }
+
+    #[test]
+    fn behavior_matrix_execution_tier_change_invalidates_approval() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.tier");
+        // Approve a declarative plugin first, then add a backend + flip the
+        // effective tier while keeping the same id and version.
+        let scratch = Scratch::new("tier");
+        let state_path = scratch.base.join("state").join("plugin-state.json");
+        test_reset_registry(state_path);
+        let root = scratch.base.join("plugins").join("tier");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/index.html"), "ok").unwrap();
+        let declarative = json!({
+            "schema_version": 1,
+            "id": "tier-plugin",
+            "version": "1.0.0",
+            "capabilities": ["probe.tier"],
+            "execution": "declarative",
+            "workbench": {"web_dir": "web", "entry_html": "index.html"}
+        })
+        .to_string();
+        std::fs::write(root.join("plugin.json"), &declarative).unwrap();
+        let discovered = manifest::parse(&root, &declarative).unwrap();
+        let runtime = PluginRuntime::with_paths(
+            discovered,
+            Arc::new(CountingSupervisor::new()),
+            RuntimePaths::under(&scratch.base, "tier-plugin"),
+        );
+        test_register_runtime(runtime);
+        approve("tier-plugin").unwrap();
+        assert_eq!(approval_status("tier-plugin").unwrap().execution, "declarative");
+
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/plugin.sh"), "#!/bin/sh\n").unwrap();
+        let backend = test_plugin_manifest("tier-plugin", &["probe.tier"], "backend");
+        std::fs::write(root.join("plugin.json"), &backend).unwrap();
+        let tier_runtime = {
+            let registry = registry().lock().unwrap();
+            registry.table.runtimes["tier-plugin"].clone()
+        };
+        let state_path = scratch_state(&root);
+        let plugin = GlobalPlugin {
+            scratch,
+            state_path,
+            root,
+            runtime: tier_runtime,
+        };
+        resync_plugin(&plugin);
+        let status = approval_status("tier-plugin").unwrap();
+        assert_eq!(status.state, "invalid");
+        assert_eq!(status.execution, "backend");
+        assert_eq!(status.approved_execution.as_deref(), Some("declarative"));
+        let error = host_invoke("tier-plugin", "probe.tier", json!({})).unwrap_err();
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn scratch_state(root: &std::path::Path) -> PathBuf {
+        // state path lives at <scratch>/state/plugin-state.json; recover it
+        // from the plugin root under <scratch>/plugins/tier.
+        root.ancestors()
+            .nth(2)
+            .expect("scratch root")
+            .join("state")
+            .join("plugin-state.json")
+    }
+
+    #[test]
+    fn content_tamper_invalidates_approval_and_next_call_is_rejected() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.tamper");
+        let manifest = test_plugin_manifest("tamper-plugin", &["probe.tamper"], "backend");
+        let plugin = install_global_plugin("tamper", "tamper-plugin", &manifest);
+        approve("tamper-plugin").unwrap();
+        host_invoke("tamper-plugin", "probe.tamper", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        std::fs::write(plugin.root.join("web/index.html"), "tampered").unwrap();
+        let error = host_invoke("tamper-plugin", "probe.tamper", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "handler must not run on tamper");
+        let status = approval_status("tamper-plugin").unwrap();
+        assert_eq!(status.state, "invalid");
+        assert!(status.changed);
+        assert_ne!(status.content_hash, status.approved_content_hash);
+        assert_eq!(
+            status.last_rejection.unwrap().reason,
+            "fingerprint_changed"
+        );
+
+        approve("tamper-plugin").unwrap();
+        host_invoke("tamper-plugin", "probe.tamper", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Backend entry bytes are covered too.
+        std::fs::write(plugin.root.join("backend/plugin.sh"), "#!/bin/sh\necho tampered\n").unwrap();
+        let error = host_invoke("tamper-plugin", "probe.tamper", json!({})).unwrap_err();
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        approve("tamper-plugin").unwrap();
+        // Raw plugin.json byte change (whitespace only) must also invalidate.
+        let original = std::fs::read_to_string(plugin.root.join("plugin.json")).unwrap();
+        std::fs::write(plugin.root.join("plugin.json"), format!("{original}\n")).unwrap();
+        let error = host_invoke("tamper-plugin", "probe.tamper", json!({})).unwrap_err();
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn behavior_matrix_revocation_rejects_the_next_call_immediately() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.revoke");
+        let manifest = test_plugin_manifest("revoke-plugin", &["probe.revoke"], "backend");
+        let plugin = install_global_plugin("revoke", "revoke-plugin", &manifest);
+        approve("revoke-plugin").unwrap();
+        host_invoke("revoke-plugin", "probe.revoke", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let revoked = revoke_approval("revoke-plugin").unwrap();
+        assert_eq!(revoked.state, "revoked");
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(persisted["approvals"]["revoke-plugin"]["state"], json!("revoked"));
+        assert!(persisted["last_rejections"]
+            .get("revoke-plugin")
+            .is_none());
+
+        let error = host_invoke("revoke-plugin", "probe.revoke", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("revoked"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status = approval_status("revoke-plugin").unwrap();
+        assert_eq!(status.state, "revoked");
+        assert_eq!(status.last_rejection.unwrap().reason, "revoked");
+
+        approve("revoke-plugin").unwrap();
+        host_invoke("revoke-plugin", "probe.revoke", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn behavior_matrix_disabled_keeps_exact_error_and_precedes_approval_checks() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.disable");
+        let manifest = test_plugin_manifest("disable-plugin", &["probe.disable"], "backend");
+        let _plugin = install_global_plugin("disable", "disable-plugin", &manifest);
+        approve("disable-plugin").unwrap();
+        host_invoke("disable-plugin", "probe.disable", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        disable("disable-plugin").unwrap();
+        let error = host_invoke("disable-plugin", "probe.disable", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert_eq!(error.message, "插件 'disable-plugin' 已被禁用");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status = approval_status("disable-plugin").unwrap();
+        assert_eq!(status.state, "approved", "disable must not revoke approval");
+        assert_eq!(status.last_rejection.unwrap().reason, "disabled");
+
+        enable("disable-plugin").unwrap();
+        host_invoke("disable-plugin", "probe.disable", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn behavior_matrix_integrity_unavailable_blocks_approval_and_calls() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.integrity");
+        let manifest = test_plugin_manifest("integrity-plugin", &["probe.integrity"], "backend");
+        let plugin = install_global_plugin("integrity", "integrity-plugin", &manifest);
+        std::fs::remove_dir_all(plugin.root.join("web")).unwrap();
+
+        let status = approval_status("integrity-plugin").unwrap();
+        assert_eq!(status.state, "unavailable");
+        assert!(status.content_hash.is_none());
+        assert!(status.integrity_error.is_some());
+        let error = approve("integrity-plugin").unwrap_err();
+        assert!(error.contains("内容完整性不可用"), "{error}");
+        let error = host_invoke("integrity-plugin", "probe.integrity", json!({})).unwrap_err();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("integrity_unavailable"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let status = approval_status("integrity-plugin").unwrap();
+        assert!(status.approved_capabilities.is_none());
+        assert_eq!(status.last_rejection.unwrap().reason, "integrity_unavailable");
+
+        std::fs::create_dir_all(plugin.root.join("web")).unwrap();
+        std::fs::write(plugin.root.join("web/index.html"), "restored").unwrap();
+        assert_eq!(approval_status("integrity-plugin").unwrap().state, "pending");
+        approve("integrity-plugin").unwrap();
+        host_invoke("integrity-plugin", "probe.integrity", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn old_approval_without_content_hash_is_unavailable_and_never_authorizes() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.oldhash");
+        let scratch = Scratch::new("old-hash");
+        let state_path = scratch.base.join("state").join("plugin-state.json");
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &state_path,
+            json!({
+                "schema_version": 1,
+                "disabled": [],
+                "approvals": {
+                    "oldhash-plugin": {
+                        "capabilities": ["probe.oldhash"],
+                        "execution": "backend",
+                        "approved_at": "2025-01-01T00:00:00Z",
+                        "state": "approved"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        test_reset_registry(state_path);
+        let manifest = test_plugin_manifest("oldhash-plugin", &["probe.oldhash"], "backend");
+        let root = write_plugin(&scratch.base, "plugins/old", &manifest);
+        let discovered = manifest::parse(&root, &manifest).unwrap();
+        let runtime = PluginRuntime::with_paths(
+            discovered,
+            Arc::new(CountingSupervisor::new()),
+            RuntimePaths::under(&scratch.base, "oldhash-plugin"),
+        );
+        test_register_runtime(runtime);
+        let status = approval_status("oldhash-plugin").unwrap();
+        assert_eq!(status.state, "unavailable");
+        assert!(status.integrity_error.as_deref().unwrap_or("").contains("content_hash"));
+        let error = host_invoke("oldhash-plugin", "probe.oldhash", json!({})).unwrap_err();
+        assert!(error.message.contains("integrity_unavailable"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        revoke_approval("oldhash-plugin").unwrap();
+        let error = host_invoke("oldhash-plugin", "probe.oldhash", json!({})).unwrap_err();
+        assert!(error.message.contains("revoked"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        approve("oldhash-plugin").unwrap();
+        host_invoke("oldhash-plugin", "probe.oldhash", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn declared_but_unknown_capability_grants_no_host_interface() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let manifest = test_plugin_manifest("unknown-cap-plugin", &["vendor.unknown"], "backend");
+        let _plugin = install_global_plugin("unknown-cap", "unknown-cap-plugin", &manifest);
+        approve("unknown-cap-plugin").unwrap();
+        let error = host_invoke("unknown-cap-plugin", "vendor.unknown", json!({})).unwrap_err();
+        assert_eq!(error.code, -32601);
+        assert!(error.message.contains("未实现"), "{}", error.message);
+        let status = approval_status("unknown-cap-plugin").unwrap();
+        assert_eq!(status.state, "approved");
+        assert!(status.last_rejection.is_none());
+    }
+
+    #[test]
+    fn rejection_event_and_status_query_shape_are_recorded_without_subscriber_dependency() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let events = capture_call_rejections();
+        let manifest = test_plugin_manifest("event-plugin", &["probe.event"], "backend");
+        let plugin = install_global_plugin("event", "event-plugin", &manifest);
+        let error = host_invoke("event-plugin", "probe.event", json!({})).unwrap_err();
+        assert!(error.message.contains("not_approved"), "{}", error.message);
+
+        let captured = events.lock().unwrap().clone();
+        let (plugin_id, payload) = captured
+            .iter()
+            .find(|(plugin, payload)| {
+                plugin == "event-plugin" && payload["capability"] == json!("probe.event")
+            })
+            .expect("plugin.call_rejected event emitted");
+        assert_eq!(plugin_id, "event-plugin");
+        assert_eq!(payload["interface"], json!("host.invoke"));
+        assert_eq!(payload["reason"], json!("not_approved"));
+        assert_eq!(payload["code"], json!(-32000));
+        assert!(!payload["at"].as_str().unwrap_or("").is_empty());
+
+        let query = approval_status_json("event-plugin").unwrap();
+        assert_eq!(query["id"], json!("event-plugin"));
+        assert_eq!(query["approval"]["state"], json!("pending"));
+        assert_eq!(query["approval"]["capabilities"], json!(["probe.event"]));
+        assert_eq!(query["approval"]["execution"], json!("backend"));
+        assert_eq!(query["approval"]["content_hash"].is_string(), true);
+        assert_eq!(query["last_rejection"]["interface"], json!("host.invoke"));
+        assert_eq!(query["last_rejection"]["capability"], json!("probe.event"));
+        assert_eq!(query["last_rejection"]["reason"], json!("not_approved"));
+        assert_eq!(query["last_rejection"]["code"], json!(-32000));
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(
+            persisted["last_rejections"]["event-plugin"]["reason"],
+            json!("not_approved")
+        );
+
+        clear_rejection("event-plugin").unwrap();
+        let query = approval_status_json("event-plugin").unwrap();
+        assert_eq!(query["last_rejection"], Value::Null);
+        let persisted = read_state_json(&plugin.state_path);
+        assert!(persisted["last_rejections"].get("event-plugin").is_none());
+    }
+
+    #[test]
+    fn approval_rejections_and_disabled_state_survive_restart() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.restart");
+        let manifest = test_plugin_manifest("restart-plugin", &["probe.restart"], "backend");
+        let plugin = install_global_plugin("restart", "restart-plugin", &manifest);
+        approve("restart-plugin").unwrap();
+        disable("restart-plugin").unwrap();
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(persisted["disabled"], json!(["restart-plugin"]));
+        assert_eq!(persisted["approvals"]["restart-plugin"]["state"], json!("approved"));
+
+        // Simulated restart: reload the same state file into a fresh registry
+        // and re-register the plugin runtime.
+        test_reset_registry(plugin.state_path.clone());
+        test_register_runtime(plugin.runtime.clone());
+        assert_eq!(approval_status("restart-plugin").unwrap().state, "approved");
+        let error = host_invoke("restart-plugin", "probe.restart", json!({})).unwrap_err();
+        assert_eq!(error.message, "插件 'restart-plugin' 已被禁用");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        enable("restart-plugin").unwrap();
+        host_invoke("restart-plugin", "probe.restart", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        revoke_approval("restart-plugin").unwrap();
+        let error = host_invoke("restart-plugin", "probe.restart", json!({})).unwrap_err();
+        assert!(error.message.contains("revoked"), "{}", error.message);
+
+        test_reset_registry(plugin.state_path.clone());
+        test_register_runtime(plugin.runtime.clone());
+        let status = approval_status("restart-plugin").unwrap();
+        assert_eq!(status.state, "revoked");
+        assert_eq!(status.last_rejection.unwrap().reason, "revoked");
+        let error = host_invoke("restart-plugin", "probe.restart", json!({})).unwrap_err();
+        assert!(error.message.contains("revoked"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn approval_persist_failure_rolls_back_and_fails_closed() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.persist");
+        let scratch = Scratch::new("persist-fail");
+        // A directory occupying the target path makes the atomic rename fail.
+        let state_path = scratch.base.join("state").join("plugin-state.json");
+        std::fs::create_dir_all(&state_path).unwrap();
+        test_reset_registry(state_path.clone());
+        let manifest = test_plugin_manifest("persist-plugin", &["probe.persist"], "backend");
+        let root = write_plugin(&scratch.base, "plugins/persist", &manifest);
+        let discovered = manifest::parse(&root, &manifest).unwrap();
+        let runtime = PluginRuntime::with_paths(
+            discovered,
+            Arc::new(CountingSupervisor::new()),
+            RuntimePaths::under(&scratch.base, "persist-plugin"),
+        );
+        test_register_runtime(runtime);
+        let error = approve("persist-plugin").unwrap_err();
+        assert!(error.contains("批准状态写入失败"), "{error}");
+        let status = approval_status("persist-plugin").unwrap();
+        assert_eq!(status.state, "pending");
+        assert!(status.approved_capabilities.is_none());
+        let error = host_invoke("persist-plugin", "probe.persist", json!({})).unwrap_err();
+        assert!(error.message.contains("not_approved"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rescan_same_id_version_rechecks_content_but_keeps_process() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.rescan");
+        let manifest = test_plugin_manifest("rescan-plugin", &["probe.rescan"], "backend");
+        let plugin = install_global_plugin("rescan", "rescan-plugin", &manifest);
+        approve("rescan-plugin").unwrap();
+        let runtime_before = plugin.runtime.clone();
+        let state_before = std::fs::read(&plugin.state_path).unwrap();
+
+        resync_plugin(&plugin);
+        {
+            let registry = registry().lock().unwrap();
+            assert!(Arc::ptr_eq(&runtime_before, &registry.table.runtimes["rescan-plugin"]));
+        }
+        assert_eq!(approval_status("rescan-plugin").unwrap().state, "approved");
+        assert_eq!(
+            std::fs::read(&plugin.state_path).unwrap(),
+            state_before,
+            "unchanged rescan must not rewrite state"
+        );
+
+        std::fs::write(plugin.root.join("web/index.html"), "changed").unwrap();
+        resync_plugin(&plugin);
+        {
+            let registry = registry().lock().unwrap();
+            assert!(Arc::ptr_eq(&runtime_before, &registry.table.runtimes["rescan-plugin"]));
+        }
+        let status = approval_status("rescan-plugin").unwrap();
+        assert_eq!(status.state, "invalid");
+        assert!(status.changed);
+        let error = host_invoke("rescan-plugin", "probe.rescan", json!({})).unwrap_err();
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        approve("rescan-plugin").unwrap();
+        host_invoke("rescan-plugin", "probe.rescan", json!({})).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn toctou_tamper_between_hash_verification_and_call_is_rejected() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("probe.toctou");
+        let manifest = test_plugin_manifest("toctou-plugin", &["probe.toctou"], "backend");
+        let plugin = install_global_plugin("toctou", "toctou-plugin", &manifest);
+        approve("toctou-plugin").unwrap();
+
+        let web_file = plugin.root.join("web/index.html");
+        let hook_target = web_file.clone();
+        set_toctou_hook(Some(Arc::new(move |plugin_id| {
+            if plugin_id == "toctou-plugin" {
+                std::fs::write(&hook_target, "tampered between first check and dispatch").unwrap();
+            }
+        })));
+        let error = host_invoke("toctou-plugin", "probe.toctou", json!({})).unwrap_err();
+        set_toctou_hook(None);
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("fingerprint_changed"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler must not run");
+        let status = approval_status("toctou-plugin").unwrap();
+        assert_eq!(status.state, "invalid");
+        assert_eq!(status.last_rejection.unwrap().reason, "fingerprint_changed");
+    }
+
+    #[test]
+    fn in_flight_handler_holds_approval_gate_against_concurrent_revocation() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let cap = "probe.concurrent";
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered_handler = entered.clone();
+        let release_handler = release.clone();
+        register_host_capability(
+            cap,
+            Arc::new(move |_plugin, _args| {
+                let (lock, cv) = &*entered_handler;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                let (lock, cv) = &*release_handler;
+                let mut guard = lock.lock().unwrap();
+                while !*guard {
+                    guard = cv.wait(guard).unwrap();
+                }
+                Ok(json!({ "ok": true }))
+            }),
+        )
+        .unwrap();
+        let manifest = test_plugin_manifest("concurrent-plugin", &[cap], "backend");
+        let _plugin = install_global_plugin("concurrent", "concurrent-plugin", &manifest);
+        approve("concurrent-plugin").unwrap();
+
+        let invoke_thread =
+            std::thread::spawn(move || host_invoke("concurrent-plugin", cap, json!({})));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if *entered.0.lock().unwrap() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "handler never entered");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            APPROVAL_GATE.try_lock().is_err(),
+            "gate must stay held across the handler side effect"
+        );
+        let done = Arc::new(AtomicUsize::new(0));
+        let done_flag = done.clone();
+        let revoke_thread = std::thread::spawn(move || {
+            let status = revoke_approval("concurrent-plugin").unwrap();
+            done_flag.store(1, Ordering::SeqCst);
+            status
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(done.load(Ordering::SeqCst), 0, "revocation must wait for in-flight handler");
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let invoked = invoke_thread.join().unwrap().unwrap();
+        assert_eq!(invoked["ok"], json!(true));
+        let revoked = revoke_thread.join().unwrap();
+        assert_eq!(revoked.state, "revoked");
+        let error = host_invoke("concurrent-plugin", cap, json!({})).unwrap_err();
+        assert!(error.message.contains("revoked"), "{}", error.message);
+    }
+
+    #[test]
+    fn runtime_host_invoke_enforces_approval_and_returns_handler_result() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("fixture.action");
+        let root = fixture_root();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = root.join("backend").join("ndjson_plugin.sh");
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        let text = std::fs::read_to_string(root.join("plugin.json")).unwrap();
+        let discovered = manifest::parse(&root, &text).unwrap();
+        let scratch = Scratch::new("runtime-host-invoke");
+        test_reset_registry(scratch.base.join("state").join("plugin-state.json"));
+        let supervisor = Arc::new(CountingSupervisor::new());
+        let runtime = PluginRuntime::with_paths(
+            discovered,
+            supervisor,
+            RuntimePaths::under(&scratch.base, "fixture-plugin"),
+        );
+        test_register_runtime(runtime.clone());
+
+        let unapproved = runtime
+            .invoke("host_invoke", json!({ "capability": "fixture.action" }))
+            .expect("fixture command");
+        let host_reply = &unapproved["host_reply"];
+        assert_eq!(host_reply["error"]["code"], json!(-32000));
+        assert!(host_reply["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not_approved"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        approve("fixture-plugin").unwrap();
+        let approved = runtime
+            .invoke("host_invoke", json!({ "capability": "fixture.action" }))
+            .expect("fixture command");
+        let host_reply = &approved["host_reply"];
+        assert_eq!(host_reply["jsonrpc"], json!("2.0"));
+        assert_eq!(host_reply["id"], json!(9001));
+        assert_eq!(host_reply["result"]["ok"], json!(true));
+        assert_eq!(host_reply["result"]["plugin"], json!("fixture-plugin"));
+        assert_eq!(host_reply["result"]["args"], json!({ "n": 7 }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        runtime.shutdown();
+    }
+
 }

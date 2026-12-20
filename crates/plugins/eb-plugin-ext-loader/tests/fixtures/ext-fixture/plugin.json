@@ -2,6 +2,8 @@
   "schema_version": 1,
   "id": "fixture-plugin",
   "version": "0.1.0",
+  "capabilities": ["fixture.action"],
+  "execution": "backend",
   "nav": { "glyph": "T", "label": "Fixture", "badge": "" },
   "workbench": {
     "web_dir": "web",

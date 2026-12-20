@@ -83,6 +83,14 @@ while IFS= read -r line; do
                 "$(bytes_of /etc/hosts)"
             printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
             ;;
+        *'"cmd":"host_invoke"'*)
+            # Send a controlled host.invoke request back to the host, then read
+            # its reply and bubble it up through the original command response.
+            capability=$(printf '%s' "$line" | sed -n 's/.*"capability":"\([^"]*\)".*/\1/p')
+            printf '{"jsonrpc":"2.0","id":9001,"method":"host.invoke","params":{"capability":"%s","args":{"n":7}}}\n' "$capability"
+            IFS= read -r reply
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"host_reply":%s}}\n' "$id" "$reply"
+            ;;
         *'"cmd":"action_draft"'*)
             printf '{"jsonrpc":"2.0","method":"host.action","params":{"type":"draft_chat_prompt","prompt":"从后端预填"}}\n'
             printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"

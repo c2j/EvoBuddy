@@ -227,6 +227,16 @@ pub const MANIFEST_KEYS: &[ManifestKey] = &[
         name: "engines",
         since: "0.7.42",
     },
+    ManifestKey {
+        layer: ManifestLayer::Root,
+        name: "capabilities",
+        since: "0.7.42",
+    },
+    ManifestKey {
+        layer: ManifestLayer::Root,
+        name: "execution",
+        since: "0.7.42",
+    },
 ];
 
 pub fn manifest_keys_in(layer: ManifestLayer) -> impl Iterator<Item = &'static ManifestKey> {

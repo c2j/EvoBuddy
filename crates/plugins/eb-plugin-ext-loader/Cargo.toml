@@ -9,3 +9,8 @@ description = "Discovers and hosts out-of-process EvoBuddy plugins (plugin.json 
 eb-api = { path = "../../eb-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[target.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))'.dependencies]
+libc = "0.2"

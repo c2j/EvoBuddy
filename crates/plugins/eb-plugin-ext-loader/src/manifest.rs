@@ -17,6 +17,30 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Effective execution tier: declared by the manifest or inferred from shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionTier {
+    Declarative,
+    Backend,
+}
+
+impl ExecutionTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionTier::Declarative => "declarative",
+            ExecutionTier::Backend => "backend",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "declarative" => Some(ExecutionTier::Declarative),
+            "backend" => Some(ExecutionTier::Backend),
+            _ => None,
+        }
+    }
+}
+
 /// One validated external plugin install.
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -25,6 +49,11 @@ pub struct Manifest {
     pub nav_glyph: String,
     pub nav_label: String,
     pub nav_badge: String,
+    /// Sorted, deduplicated capability declaration from the manifest. Absent
+    /// means the empty set; this is a declaration, never an authorization.
+    pub capabilities: Vec<String>,
+    /// Effective execution tier (declared, or inferred from the manifest shape).
+    pub execution: ExecutionTier,
     pub workbench: Option<Workbench>,
     pub backend: Option<Backend>,
 }
@@ -301,11 +330,87 @@ fn parse_checked(root: &Path, text: &str) -> Result<Discovered, RejectedManifest
         _ => None,
     };
 
+    let mut capabilities: Vec<String> = Vec::new();
+    match value.get("capabilities") {
+        None => {}
+        Some(raw) => match raw.as_array() {
+            None => errors.push("capabilities must be an array of strings".to_string()),
+            Some(items) => {
+                if items.len() > 64 {
+                    errors.push(format!(
+                        "capabilities declares {} items, exceeding the limit of 64",
+                        items.len()
+                    ));
+                }
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                for (index, item) in items.iter().enumerate() {
+                    match item.as_str() {
+                        None => errors.push(format!("capabilities[{index}] must be a string")),
+                        Some(name) => {
+                            if !valid_capability(name) {
+                                errors.push(format!(
+                                    "invalid capability '{name}' (expected dot-separated lowercase identifier, 1-64 chars)"
+                                ));
+                            }
+                            if !seen.insert(name.to_string()) {
+                                errors.push(format!("duplicate capability '{name}'"));
+                            } else if valid_capability(name) {
+                                capabilities.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                capabilities.sort();
+            }
+        },
+    }
+
+    let declared_execution = match value.get("execution") {
+        None => None,
+        Some(raw) => match raw.as_str() {
+            Some(value) => match ExecutionTier::parse(value) {
+                Some(tier) => Some(tier),
+                None => {
+                    errors.push(format!(
+                        "invalid execution '{value}' (expected \"declarative\" or \"backend\")"
+                    ));
+                    None
+                }
+            },
+            None => {
+                errors.push(
+                    "execution must be a string (\"declarative\" or \"backend\")".to_string(),
+                );
+                None
+            }
+        },
+    };
+
     let workbench_declared = value.get("workbench").is_some_and(Value::is_object);
     let backend_declared = value.get("backend").is_some_and(Value::is_object);
     if !workbench_declared && !backend_declared {
         errors.push("manifest declares neither workbench nor backend".to_string());
     }
+    let execution = match declared_execution {
+        Some(ExecutionTier::Declarative) => {
+            if backend_declared {
+                errors.push(
+                    "execution is \"declarative\" but manifest declares a backend".to_string(),
+                );
+            }
+            ExecutionTier::Declarative
+        }
+        Some(ExecutionTier::Backend) => {
+            if !backend_declared {
+                errors.push(
+                    "execution is \"backend\" but manifest declares no backend".to_string(),
+                );
+            }
+            ExecutionTier::Backend
+        }
+        None if backend_declared => ExecutionTier::Backend,
+        None => ExecutionTier::Declarative,
+    };
 
     if !unknown.is_empty() || !errors.is_empty() {
         let tier = EngineTier::classify(&engines_decl);
@@ -334,6 +439,8 @@ fn parse_checked(root: &Path, text: &str) -> Result<Discovered, RejectedManifest
             nav_glyph: nav_str("glyph"),
             nav_label: nav_str("label"),
             nav_badge: nav_str("badge"),
+            capabilities,
+            execution,
             workbench,
             backend,
         },
@@ -773,6 +880,29 @@ fn valid_id(id: &str) -> bool {
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
+/// Capability identifier grammar from Spec#2 §6.2:
+/// `^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$`, 1-64 characters.
+pub(crate) fn valid_capability(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    let mut segments = name.split('.');
+    let mut count = 0;
+    for segment in &mut segments {
+        count += 1;
+        let bytes = segment.as_bytes();
+        if bytes.is_empty()
+            || !bytes[0].is_ascii_lowercase()
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        {
+            return false;
+        }
+    }
+    count >= 2
+}
+
 /// Resolve `rel` inside `root` and prove the canonical result stays inside
 /// the canonical root. Rejects `..` outright, then canonicalizes so a
 /// symlink cannot smuggle the path outside either.
@@ -1120,7 +1250,7 @@ mod tests {
         let root = scratch_root("f3");
         let manifest = with_after_version(
             VALID,
-            "\"capabilities\": [\"rpc.invoke\"], \"Nav\": {\"glyph\": \"x\"},",
+            "\"future_key\": true, \"Nav\": {\"glyph\": \"x\"},",
         )
         .replace(
             "\"web_dir\": \"web\",",
@@ -1131,11 +1261,11 @@ mod tests {
             rejection.unknown_keys,
             vec![
                 "$.Nav".to_string(),
-                "$.capabilities".to_string(),
+                "$.future_key".to_string(),
                 "$.workbench.unknown_wb_key".to_string(),
             ]
         );
-        for path in ["$.Nav", "$.capabilities", "$.workbench.unknown_wb_key"] {
+        for path in ["$.Nav", "$.future_key", "$.workbench.unknown_wb_key"] {
             assert!(
                 rejection.reason.contains(&format!("at {path}")),
                 "missing {path} in {}",
@@ -1782,4 +1912,122 @@ mod tests {
             assert!(doc.contains(needle), "checklist missing {needle}");
         }
     }
+    fn capability_manifest(extra: &str) -> String {
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "cap-plugin",
+                "version": "1.0.0",
+                "workbench": {{"web_dir": "web"}},
+                "backend": {{"command": "backend/run.sh"}}
+                {extra}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn capabilities_are_sorted_validated_and_unknown_names_are_retained() {
+        let root = scratch_root("caps");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/run.sh"), "#!/bin/sh\n").unwrap();
+        let parsed = parse(
+            &root,
+            &capability_manifest(r#", "capabilities": ["zzz.unknown", "schedule.write", "a-b.c-d"]"#),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.manifest.capabilities,
+            vec!["a-b.c-d", "schedule.write", "zzz.unknown"]
+        );
+        assert_eq!(parsed.manifest.execution, ExecutionTier::Backend);
+
+        let no_caps = capability_manifest("");
+        let parsed = parse(&root, &no_caps).unwrap();
+        assert!(parsed.manifest.capabilities.is_empty());
+
+        let too_many: Vec<String> = (0..65).map(|i| format!("c{i}.x")).collect();
+        let over = capability_manifest(&format!(
+            r#", "capabilities": {}"#,
+            serde_json::to_string(&too_many).unwrap()
+        ));
+        let error = parse(&root, &over).unwrap_err();
+        assert!(error.contains("exceeding the limit of 64"), "{error}");
+    }
+
+    #[test]
+    fn invalid_capabilities_reject_the_whole_manifest() {
+        let root = scratch_root("bad-caps");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/run.sh"), "#!/bin/sh\n").unwrap();
+        for bad in [
+            r#"["one"]"#,
+            r#"["Upper.case"]"#,
+            r#"["a..b"]"#,
+            r#"["a.b."]"#,
+            r#"["a. b"]"#,
+            r#"["schedule.write", "schedule.write"]"#,
+            r#""schedule.write""#,
+            r#"[1]"#,
+            &format!(r#"["a.{}"]"#, "b".repeat(64)),
+        ] {
+            let error = parse(&root, &capability_manifest(&format!(r#", "capabilities": {bad}"#)))
+                .unwrap_err();
+            assert!(
+                error.contains("capability") || error.contains("capabilities"),
+                "bad capabilities {bad} produced unrelated error: {error}"
+            );
+        }
+        let non_string = capability_manifest(r#", "capabilities": [1]"#);
+        assert!(parse(&root, &non_string).unwrap_err().contains("capabilities[0]"));
+    }
+
+    #[test]
+    fn execution_is_inferred_and_checked_against_manifest_shape() {
+        let root = scratch_root("exec");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/run.sh"), "#!/bin/sh\n").unwrap();
+        // Omitted execution with backend infers backend.
+        assert_eq!(
+            parse(&root, &capability_manifest("")).unwrap().manifest.execution,
+            ExecutionTier::Backend
+        );
+        // Omitted execution without backend infers declarative.
+        let web_only = format!(
+            r#"{{"schema_version":1,"id":"decl","version":"1.0.0","workbench":{{"web_dir":"web"}}}}"#
+        );
+        assert_eq!(
+            parse(&root, &web_only).unwrap().manifest.execution,
+            ExecutionTier::Declarative
+        );
+        // Explicit consistent declarations parse.
+        assert_eq!(
+            parse(&root, &capability_manifest(r#", "execution": "backend""#))
+                .unwrap()
+                .manifest
+                .execution,
+            ExecutionTier::Backend
+        );
+        let web_decl = format!(
+            r#"{{"schema_version":1,"id":"decl","version":"1.0.0","workbench":{{"web_dir":"web"}},"execution":"declarative"}}"#
+        );
+        assert_eq!(
+            parse(&root, &web_decl).unwrap().manifest.execution,
+            ExecutionTier::Declarative
+        );
+        // Inconsistent/unknown declarations reject the manifest.
+        let error = parse(&root, &capability_manifest(r#", "execution": "declarative""#)).unwrap_err();
+        assert!(error.contains("declares a backend"), "{error}");
+        let web_backend = format!(
+            r#"{{"schema_version":1,"id":"decl","version":"1.0.0","workbench":{{"web_dir":"web"}},"execution":"backend"}}"#
+        );
+        assert!(parse(&root, &web_backend).unwrap_err().contains("no backend"));
+        let unknown = parse(&root, &capability_manifest(r#", "execution": "native""#)).unwrap_err();
+        assert!(unknown.contains("invalid execution 'native'"), "{unknown}");
+        let non_string = parse(&root, &capability_manifest(r#", "execution": 1"#)).unwrap_err();
+        assert!(non_string.contains("execution must be a string"), "{non_string}");
+    }
+
 }
