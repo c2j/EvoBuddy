@@ -754,20 +754,6 @@ pub fn tick_plans(now: u64, snaps: &[TaskSnap]) -> Vec<Tick> {
     plans_due(now, local_offset_secs(now), snaps)
 }
 
-/// Remove due one-shot jobs and return their prompts. Does not generate a plan.
-pub fn claim_once_prompts() -> Vec<(String, String)> {
-    let Some(_lock) = try_lock() else {
-        return Vec::new();
-    };
-    claim_once(unix_now())
-        .into_iter()
-        .filter_map(|event| match event {
-            Tick::RunPrompt { .. } => None,
-            _ => None,
-        })
-        .collect()
-}
-
 fn tick_at(dir: &Path, now: u64, offset: i32, snaps: &[TaskSnap]) -> Vec<Tick> {
     let _guard = DirGuard::push(dir.to_path_buf());
     tick_inner(now, offset, snaps)
