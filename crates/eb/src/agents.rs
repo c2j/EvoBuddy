@@ -739,6 +739,8 @@ pub fn external_env() -> Vec<(String, String)> {
     }
 }
 
+/// Serializes tests that mutate `HOME` with tests that read the dynamic
+/// manifest (`all`/`find`/`selected`), which reads `~/.evobuddy/acp.json`.
 #[cfg(test)]
 pub fn home_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -893,6 +895,7 @@ mod tests {
 
     #[test]
     fn every_id_round_trips_through_find() {
+        let _guard = home_test_lock();
         for entry in all() {
             assert_eq!(find(entry.id()).map(|found| found.id()), Some(entry.id()));
         }

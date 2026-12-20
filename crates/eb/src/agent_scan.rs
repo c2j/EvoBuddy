@@ -319,6 +319,7 @@ mod tests {
 
     #[test]
     fn summary_counts_the_same_rows_as_the_table() {
+        let _guard = crate::agents::home_test_lock();
         let report = scan();
         let agents_present = crate::agents::all()
             .iter()
@@ -341,6 +342,7 @@ mod tests {
 
     #[test]
     fn every_hit_names_a_manifest_entry() {
+        let _guard = crate::agents::home_test_lock();
         for hit in scan().hits {
             let known = crate::agents::find(hit.id).is_some()
                 || crate::agents::candidates()

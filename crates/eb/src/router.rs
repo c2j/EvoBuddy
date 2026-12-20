@@ -640,6 +640,7 @@ mod tests {
     /// to show up in it — and the labels must be the ones the entry reports.
     #[test]
     fn the_route_menu_lists_every_selectable_manifest_entry() {
+        let _guard = crate::agents::home_test_lock();
         let rows = menu_rows();
         let selectable: Vec<&AgentEntry> = agents::all()
             .iter()
