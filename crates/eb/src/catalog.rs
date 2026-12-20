@@ -658,12 +658,6 @@ pub fn scheduled() -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// Claim every one-shot job whose `due_at` has passed. Plan jobs stay in the
-/// file; [`crate::schedule::tick`] is what turns those into a plan.
-pub fn take_due() -> Vec<(String, String)> {
-    crate::schedule::claim_once_prompts()
-}
-
 pub fn add_scheduled(title: &str, prompt: &str, delay_secs: u64) {
     crate::schedule::add_once(title, prompt, delay_secs, "task");
 }

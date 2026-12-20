@@ -893,10 +893,8 @@ impl Runner {
                     _ => None,
                 })
             });
-            if !crate::dsh_agent::enabled() {
-                if let Some(prompt) = prompt {
-                    let _ = crate::bridge::begin_turn(&prompt);
-                }
+            if let Some(prompt) = prompt {
+                let _ = crate::bridge::begin_turn(&prompt);
             }
         }
         // Paint the user's turn before waiting for any agent handshake.
@@ -1757,7 +1755,7 @@ impl Runner {
             // whose task still owns the bridge's active session may write its
             // live deltas there; a background task must not append into the
             // conversation the user is looking at.
-            let mirrored = !crate::dsh_agent::enabled() && {
+            let mirrored = {
                 let app = self.store.borrow();
                 app.tasks
                     .get(task)
@@ -1826,9 +1824,6 @@ impl Runner {
     /// session is still the bridge's active one. If the user has since opened
     /// another task, the bridge has moved on and this projection is skipped.
     fn commit_finished_turn(&self, task: usize) {
-        if crate::dsh_agent::enabled() {
-            return;
-        }
         let (session_id, prompt, answer, tools) = {
             let app = self.store.borrow();
             let Some(task_ref) = app.tasks.get(task) else {

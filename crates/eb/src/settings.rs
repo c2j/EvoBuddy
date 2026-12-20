@@ -791,7 +791,88 @@ fn acp_page() -> gtk::Box {
     let list_for_click = list.clone();
     let status_for_click = status.clone();
     rescan.connect_clicked(move |_| fill_acp_rows(&list_for_click, &status_for_click));
+    let custom = custom_acp_section(&list, &status);
+    class(&custom, "eb-settings-group");
+    page.pack_start(&custom, false, false, 0);
     page
+}
+
+/// Settings entry for the `~/.evobuddy/acp.json` custom slot. Saving writes the
+/// command/args/name block and selects it (when the executable exists), then
+/// redraws the ACP table so the custom row appears in place.
+fn custom_acp_section(list: &gtk::Box, list_status: &gtk::Label) -> gtk::Box {
+    let section = vbox(8);
+    section.pack_start(&text("Custom ACP agent", "eb-settings-title-small"), false, false, 0);
+    section.pack_start(
+        &wrap(
+            "Any ACP stdio command. Saved under \"custom\" in ~/.evobuddy/acp.json and added to the ACP list as the custom slot. Executable path is checked with is_file().",
+            "eb-settings-description",
+        ),
+        false,
+        false,
+        0,
+    );
+    let command = gtk::Entry::new();
+    command.set_placeholder_text(Some("Executable path, e.g. /usr/local/bin/my-acp"));
+    let args = gtk::Entry::new();
+    args.set_placeholder_text(Some("Arguments (whitespace-separated or a JSON array)"));
+    let name = gtk::Entry::new();
+    name.set_placeholder_text(Some("Display name"));
+    let status = wrap("", "eb-settings-status");
+    match crate::agents::custom_config() {
+        Ok(Some(config)) => {
+            command.set_text(&config.command);
+            args.set_text(&config.args_text);
+            name.set_text(&config.name);
+        }
+        Ok(None) => {}
+        Err(error) => status.set_text(&format!(
+            "Saved custom config could not be read: {error}. The file was left untouched."
+        )),
+    }
+    for (label, entry) in [
+        ("Executable", &command),
+        ("Arguments", &args),
+        ("Display name", &name),
+    ] {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let label = text(label, "eb-settings-model-label");
+        label.set_size_request(80, -1);
+        row.pack_start(&label, false, false, 0);
+        row.pack_start(entry, true, true, 0);
+        section.pack_start(&row, false, false, 0);
+    }
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let save = flat_button("eb-settings-apply");
+    save.add(&text("Save & Use", "eb-settings-apply-label"));
+    actions.pack_start(&save, false, false, 0);
+    actions.pack_start(&status, true, true, 0);
+    section.pack_start(&actions, false, false, 0);
+
+    let list_for_save = list.clone();
+    let list_status_for_save = list_status.clone();
+    save.connect_clicked(move |_| {
+        match crate::agents::save_custom(&command.text(), &args.text(), &name.text()) {
+            Ok(agent) if !agent.installed() => {
+                fill_acp_rows(&list_for_save, &list_status_for_save);
+                status.set_text(&format!(
+                    "Saved, but {} is not an existing file; the custom slot is not selectable yet.",
+                    agent.command()
+                ));
+            }
+            Ok(agent) => {
+                let result = crate::agents::save(agent)
+                    .and_then(|_| crate::router::set_acp(agent));
+                fill_acp_rows(&list_for_save, &list_status_for_save);
+                match result {
+                    Ok(()) => status.set_text("Saved custom ACP agent. The next message uses it."),
+                    Err(error) => status.set_text(&format!("Saved config, but selecting it failed: {error}")),
+                }
+            }
+            Err(error) => status.set_text(&format!("Save failed: {error}")),
+        }
+    });
+    section
 }
 
 /// Every manifest entry in one table — routable agents and scan-only entries

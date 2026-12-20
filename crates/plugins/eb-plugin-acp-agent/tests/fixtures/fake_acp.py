@@ -158,6 +158,59 @@ def main():
     def mode(name):
         return scenario == name or os.environ.get("FAKE_ACP_" + name.upper()) == "1"
 
+    def log_session_marker(kind, servers=None):
+        marker_path = os.environ.get("FAKE_ACP_SESSION_MARKER")
+        if not marker_path:
+            return
+        line = kind
+        if servers is not None:
+            line += " servers=%d" % servers
+        with open(marker_path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    tree_spawned = False
+    tree_children = []
+
+    def spawn_tree_children():
+        nonlocal tree_spawned
+        if tree_spawned or not (
+            mode("tree")
+            or mode("tree_exit")
+            or os.environ.get("FAKE_ACP_TREE_MARKER")
+        ):
+            return
+        tree_spawned = True
+        import subprocess
+        import time
+        pids = []
+        in_group = subprocess.Popen(
+            ["sleep", "60"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        tree_children.append(in_group)
+        pids.append(("in_group", in_group.pid))
+        escaped = subprocess.Popen(
+            ["sleep", "60"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            preexec_fn=os.setsid,
+        )
+        tree_children.append(escaped)
+        pids.append(("escaped", escaped.pid))
+        marker_path = os.environ.get("FAKE_ACP_TREE_MARKER")
+        if marker_path:
+            with open(marker_path, "a", encoding="utf-8") as handle:
+                for name, pid in pids:
+                    handle.write("%s=%d\n" % (name, pid))
+        # Let the client's descendant tracker observe the escaped child while
+        # it is still our child, as a real long-running agent would.
+        time.sleep(0.25)
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -171,6 +224,7 @@ def main():
         request_id = message.get("id")
 
         if method == "initialize":
+            log_session_marker("initialize")
             if mode("silent_load_no_cap"):
                 marker_path = os.environ.get("FAKE_ACP_MARKER")
                 if marker_path:
@@ -206,6 +260,7 @@ def main():
                 # channel; the typed capability struct preserves `_meta`.
                 capabilities = dict(capabilities)
                 capabilities["_meta"] = {"evobuddy": {"permissionMode": True}}
+            spawn_tree_children()
             respond(request_id, {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "fake-acp", "title": "Fake ACP", "version": "1.0"},
@@ -213,6 +268,9 @@ def main():
                 "authMethods": [],
             })
         elif method == "session/new":
+            params = message.get("params") or {}
+            servers = params.get("mcpServers") or []
+            log_session_marker("session/new", len(servers) if isinstance(servers, list) else 0)
             if mode("session_load_stale"):
                 session_id = "sess_fallback"
             respond(request_id, {"sessionId": session_id})
@@ -373,6 +431,7 @@ def main():
                     "content": "MUST NOT WRITE AFTER LOAD\n",
                 }})
         elif method == "session/prompt":
+            log_session_marker("session/prompt")
             prompt_id = request_id
             prompt_count += 1
             requested_session = (message.get("params") or {}).get("sessionId")
@@ -720,6 +779,10 @@ def main():
                 import time
                 time.sleep(4.0)
                 activity(session_id, "idle")
+            if mode("tree_exit"):
+                # Exit like an agent that leaves a background shell behind;
+                # the client must still reap the whole tree.
+                return
         elif method == "session/cancel":
             cancel = True
             if prompt_id is not None:

@@ -56,7 +56,6 @@ impl Host {
             eb_api::provide_answer(&ctx, router.clone())
                 .expect("provide the agent router");
         }
-        let _ = crate::dsh_agent::enabled();
         // The single process supervisor, provided before any plugin mounts so
         // the ext loader (and any future sidecar user) shares it.
         let process_supervisor = crate::process_supervisor::HostSupervisor::new();

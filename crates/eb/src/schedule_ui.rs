@@ -1258,7 +1258,7 @@ fn open_prompt_dialog(
             let route = agent.text().trim().to_string();
             if route.is_empty() { None } else { Some(route) }
         };
-        schedule::set_item_target(&plan_id, &item_id, agent_route, workspace_id);
+        schedule::set_item_target(&plan_id, &item_id, agent_route.clone(), workspace_id);
         if preference.is_active() {
             schedule::update_job_template(&job_id, schedule::without_preamble(&prompt));
         }
@@ -1267,15 +1267,12 @@ fn open_prompt_dialog(
             if let Some(task) = app.tasks.iter_mut().find(|task| {
                 task.plan_item_id.as_deref() == Some(item_id.as_str()) && task.dispatch_queued
             }) {
-                if let Some(crate::model::Turn::User { text, .. }) =
-                    task.turns.iter_mut().find(|turn| {
-                        matches!(turn, crate::model::Turn::User { .. })
-                    })
-                {
-                    *text = prompt;
-                }
-                task.agent_route =
-                    agent_route_propagated(&task, task.agent_route.clone());
+                apply_queued_item_edit(
+                    &mut task.turns,
+                    &mut task.agent_route,
+                    &prompt,
+                    &agent_route,
+                );
             }
         }
         refresh();
@@ -1284,8 +1281,52 @@ fn open_prompt_dialog(
     window.show_all();
 }
 
-fn agent_route_propagated<T>(_: &T, route: Option<String>) -> Option<String> {
-    route
+fn apply_queued_item_edit(
+    turns: &mut [crate::model::Turn],
+    route: &mut Option<String>,
+    prompt: &str,
+    new_route: &Option<String>,
+) {
+    if let Some(crate::model::Turn::User { text, .. }) =
+        turns.iter_mut().find(|turn| matches!(turn, crate::model::Turn::User { .. }))
+    {
+        *text = prompt.to_string();
+    }
+    *route = new_route.clone();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_queued_item_propagates_its_new_route() {
+        let mut turns = vec![
+            crate::model::Turn::Agent {
+                name: "ACP".into(),
+                status: Some("Finished".into()),
+                blocks: Vec::new(),
+                streaming: false,
+                time: None,
+                interrupted: false,
+            },
+            crate::model::Turn::User {
+                text: "old prompt".into(),
+                time: "now".into(),
+            },
+        ];
+        let mut route = Some("acp:grok".into());
+        apply_queued_item_edit(&mut turns, &mut route, "new prompt", &Some("acp:custom".into()));
+        assert_eq!(route.as_deref(), Some("acp:custom"));
+        let prompt = turns.iter().find_map(|turn| match turn {
+            crate::model::Turn::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(prompt, Some("new prompt"));
+
+        apply_queued_item_edit(&mut turns, &mut route, "new prompt", &None);
+        assert_eq!(route, None);
+    }
 }
 fn deadline_line(now: u64, deadline: u64) -> String {
     if now >= deadline {
