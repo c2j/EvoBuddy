@@ -16,15 +16,35 @@ serde = { version = "1", features = ["derive"] }
 # framework dependency — external plugins never link this crate.
 serde_json = "1"
 
+# Secrets custody (#78): host-side keyring seam. `keyring-core` is the
+# application-level library of the keyring-rs ecosystem; the per-platform
+# store crates below are target-gated so each build only links its own
+# backend. No plaintext fallback exists (owner ruling ee20f40 §9.1): an
+# unavailable keyring means the capability is unavailable.
+keyring-core = "1.1"
+zeroize = "1"
+
 # Stable file-object identity for the artifact file registry on Windows:
 # `std::os::windows::fs::MetadataExt::file_index` is unstable, so
 # `files::object_id` asks `GetFileInformationByHandle` instead — the same
 # approach `preview_session::file_identity` uses in the host.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# Secrets custody (#78): Windows backend of the keyring seam.
+windows-native-keyring-store = "1.1"
 
 # Linux object identity needs `statx` for the creation-time (btime)
 # component — `MetadataExt` exposes no birth time there, while macOS uses
 # `st_birthtime` and needs no extra crate.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# Secrets custody (#78): Linux backend of the keyring seam (zbus, pure Rust).
+# `crypto-rust` keeps the Secret Service session encryption pure-Rust — the
+# store crate enables no crypto backend by default.
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+# Secrets custody (#78): macOS backend of the keyring seam (legacy keychain,
+# available to all applications; the "protected data" store needs a
+# provisioning profile and is not usable by us).
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
