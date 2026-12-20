@@ -18,6 +18,7 @@ mod manifest;
 mod runtime;
 mod spool;
 mod state;
+pub mod host_invoke;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -96,6 +97,267 @@ fn persist(registry: &mut Registry) -> Result<(), String> {
             Err(reason)
         }
     }
+}
+
+static HOST_INVOKE_BACKEND: OnceLock<
+    Mutex<Option<(Arc<dyn host_invoke::HostInvokeHost>, Arc<dyn host_invoke::InvokeExecutor>)>>,
+> = OnceLock::new();
+
+fn host_invoke_backend_slot(
+) -> &'static Mutex<Option<(Arc<dyn host_invoke::HostInvokeHost>, Arc<dyn host_invoke::InvokeExecutor>)>> {
+    HOST_INVOKE_BACKEND.get_or_init(|| Mutex::new(None))
+}
+
+/// Install a host-side adapter/executor override for `host.invoke`. The
+/// default backend below reads the live registry, persisted approvals and
+/// content fingerprints; this seam remains for tests or alternative hosts.
+pub fn set_host_invoke_backend(
+    host: Arc<dyn host_invoke::HostInvokeHost>,
+    executor: Arc<dyn host_invoke::InvokeExecutor>,
+) {
+    *host_invoke_backend_slot().lock().unwrap() = Some((host, executor));
+}
+
+thread_local! {
+    static DEFERRED_CALL_REJECTIONS: std::cell::RefCell<Option<Vec<(String, Value)>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Defers `plugin.call_rejected` sink delivery until after the approval gate
+/// lock is released, so an event subscriber that queries approval state cannot
+/// deadlock against the gate.
+struct DeferredCallRejections;
+
+impl DeferredCallRejections {
+    fn begin() -> Self {
+        DEFERRED_CALL_REJECTIONS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn flush(&self) {
+        let events = DEFERRED_CALL_REJECTIONS
+            .with(|slot| slot.borrow_mut().take())
+            .unwrap_or_default();
+        for (plugin_id, payload) in events {
+            emit_event(&plugin_id, "plugin.call_rejected", payload);
+        }
+    }
+}
+
+impl Drop for DeferredCallRejections {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn evaluate_current(plugin_id: &str) -> Option<approval::Evaluation> {
+    let (discovered, record, rejection) = {
+        let registry = registry().lock().ok()?;
+        let discovered = registry.table.current_discovered(plugin_id)?.clone();
+        let record = registry.table.approvals.get(plugin_id).cloned();
+        let rejection = registry.table.last_rejections.get(plugin_id).cloned();
+        (discovered, record, rejection)
+    };
+    let hash = content::hash_plugin(&discovered);
+    Some(approval::evaluate(
+        &discovered.manifest,
+        hash,
+        record.as_ref(),
+        rejection.as_ref(),
+    ))
+}
+
+fn report_from_evaluation(evaluation: &approval::Evaluation) -> host_invoke::ApprovalReport {
+    use host_invoke::{ApprovalReport, ApprovalState, FingerprintCheck};
+    match evaluation.verdict {
+        approval::Verdict::Approved => ApprovalReport {
+            state: ApprovalState::Approved,
+            fingerprint: FingerprintCheck::Matching,
+        },
+        approval::Verdict::Pending => ApprovalReport {
+            state: ApprovalState::Pending,
+            fingerprint: FingerprintCheck::Matching,
+        },
+        approval::Verdict::Revoked => ApprovalReport {
+            state: ApprovalState::Revoked,
+            fingerprint: FingerprintCheck::Matching,
+        },
+        approval::Verdict::Invalid => ApprovalReport {
+            state: ApprovalState::Invalid,
+            fingerprint: FingerprintCheck::Changed,
+        },
+        approval::Verdict::Unavailable => ApprovalReport {
+            state: ApprovalState::Unavailable,
+            fingerprint: FingerprintCheck::Unavailable,
+        },
+    }
+}
+
+fn reason_from_evaluation(evaluation: &approval::Evaluation) -> Option<host_invoke::RejectionReason> {
+    match evaluation.verdict {
+        approval::Verdict::Approved => None,
+        approval::Verdict::Pending => Some(host_invoke::RejectionReason::NotApproved),
+        approval::Verdict::Revoked => Some(host_invoke::RejectionReason::Revoked),
+        approval::Verdict::Invalid => Some(host_invoke::RejectionReason::FingerprintChanged),
+        approval::Verdict::Unavailable => Some(host_invoke::RejectionReason::IntegrityUnavailable),
+    }
+}
+
+/// Latest host-side fallback rejection record for a plugin, read from the
+/// persisted state. Survives an undeliverable event and is visible to the next
+/// status query.
+pub fn last_call_rejection(plugin_id: &str) -> Option<host_invoke::RejectionRecord> {
+    let registry = registry().lock().ok()?;
+    let record = registry.table.last_rejections.get(plugin_id)?;
+    let reason = host_invoke::RejectionReason::parse(&record.reason)?;
+    Some(host_invoke::RejectionRecord {
+        interface: record.interface.clone(),
+        service: record.service.clone(),
+        method: record.method.clone(),
+        capability: (!record.capability.is_empty()).then(|| record.capability.clone()),
+        reason,
+        code: record.code,
+        at: record.at.clone(),
+    })
+}
+
+struct DefaultInvokeHost;
+
+impl host_invoke::HostInvokeHost for DefaultInvokeHost {
+    fn is_disabled(&self, plugin_id: &str) -> bool {
+        registry()
+            .lock()
+            .map(|registry| registry.table.disabled.contains(plugin_id))
+            .unwrap_or(true)
+    }
+
+    fn declared_capabilities(&self, plugin_id: &str) -> Vec<String> {
+        registry()
+            .lock()
+            .ok()
+            .and_then(|registry| {
+                registry
+                    .table
+                    .current_discovered(plugin_id)
+                    .map(|discovered| discovered.manifest.capabilities.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn approval_report(&self, plugin_id: &str) -> host_invoke::ApprovalReport {
+        match evaluate_current(plugin_id) {
+            Some(evaluation) => report_from_evaluation(&evaluation),
+            None => host_invoke::ApprovalReport::unavailable(),
+        }
+    }
+
+    fn recheck_before_invoke(&self, plugin_id: &str) -> Option<host_invoke::RejectionReason> {
+        #[cfg(test)]
+        run_toctou_hook(plugin_id);
+        match evaluate_current(plugin_id) {
+            Some(evaluation) => reason_from_evaluation(&evaluation),
+            None => Some(host_invoke::RejectionReason::IntegrityUnavailable),
+        }
+    }
+
+    fn record_rejection(
+        &self,
+        plugin_id: &str,
+        record: &host_invoke::RejectionRecord,
+    ) -> Result<(), String> {
+        let stored = RejectionRecord {
+            interface: record.interface.clone(),
+            service: record.service.clone(),
+            method: record.method.clone(),
+            capability: record.capability.clone().unwrap_or_default(),
+            reason: record.reason.as_str().to_string(),
+            code: record.code,
+            at: record.at.clone(),
+        };
+        let mut registry = registry()
+            .lock()
+            .map_err(|error| format!("拒绝记录存储锁失效：{error}"))?;
+        registry
+            .table
+            .last_rejections
+            .insert(plugin_id.to_string(), stored);
+        match persist(&mut registry) {
+            Ok(()) => Ok(()),
+            Err(reason) => Err(registry.state_error.clone().unwrap_or(reason)),
+        }
+    }
+
+    fn emit_call_rejected(&self, plugin_id: &str, payload: &Value) {
+        let queued = DEFERRED_CALL_REJECTIONS.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(events) = guard.as_mut() {
+                events.push((plugin_id.to_string(), payload.clone()));
+                true
+            } else {
+                false
+            }
+        });
+        if !queued {
+            emit_event(plugin_id, "plugin.call_rejected", payload.clone());
+        }
+    }
+}
+
+/// Routes a registered `host.invoke` method to the host handler registered for
+/// its capability; unwired services fail as `unavailable` after the gate has
+/// authorized the call.
+struct DefaultInvokeExecutor;
+
+impl host_invoke::InvokeExecutor for DefaultInvokeExecutor {
+    fn invoke(
+        &self,
+        plugin_id: &str,
+        service: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, host_invoke::InvokeFailure> {
+        let capability = eb_api::registry::HOST_INVOKE_METHODS
+            .iter()
+            .find(|entry| entry.service == service && entry.method == method)
+            .map(|entry| entry.capability)
+            .ok_or_else(|| {
+                host_invoke::InvokeFailure::InvalidParams(format!(
+                    "unknown host.invoke method '{service}.{method}'"
+                ))
+            })?;
+        let Some(handler) = host_capability_handler(capability) else {
+            return Err(host_invoke::InvokeFailure::Service {
+                kind: host_invoke::ServiceFailureKind::Unavailable,
+                message: format!("host service {service}.{method} is not wired"),
+            });
+        };
+        match handler(plugin_id, params) {
+            Ok(result) => Ok(result),
+            Err(failure) if failure.code == -32602 => {
+                Err(host_invoke::InvokeFailure::InvalidParams(failure.message))
+            }
+            Err(failure) => Err(host_invoke::InvokeFailure::Service {
+                kind: host_invoke::ServiceFailureKind::Unavailable,
+                message: failure.message,
+            }),
+        }
+    }
+}
+
+pub(crate) fn handle_host_invoke_frame(plugin_id: &str, message: &Value) -> Option<Value> {
+    if let Some((host, executor)) = host_invoke_backend_slot().lock().unwrap().clone() {
+        let gate = host_invoke::HostInvokeGate::new(host.as_ref(), executor.as_ref());
+        return gate.handle_frame(plugin_id, message);
+    }
+    let deferred = DeferredCallRejections::begin();
+    let gate_lock = APPROVAL_GATE.lock().unwrap();
+    let host = DefaultInvokeHost;
+    let executor = DefaultInvokeExecutor;
+    let gate = host_invoke::HostInvokeGate::new(&host, &executor);
+    let response = gate.handle_frame(plugin_id, message);
+    drop(gate_lock);
+    deferred.flush();
+    response
 }
 
 /// Let a scan's pruning reach disk, but only if the file does not already say the
@@ -513,6 +775,8 @@ fn host_capability_handler(capability: &str) -> Option<HostCapabilityHandler> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginRejection {
     pub interface: String,
+    pub service: Option<String>,
+    pub method: Option<String>,
     pub capability: String,
     pub reason: String,
     pub code: i64,
@@ -523,6 +787,8 @@ impl PluginRejection {
     fn from_record(record: &RejectionRecord) -> Self {
         Self {
             interface: record.interface.clone(),
+            service: record.service.clone(),
+            method: record.method.clone(),
             capability: record.capability.clone(),
             reason: record.reason.clone(),
             code: record.code,
@@ -533,6 +799,8 @@ impl PluginRejection {
     fn to_value(&self) -> Value {
         json!({
             "interface": self.interface,
+            "service": self.service,
+            "method": self.method,
             "capability": self.capability,
             "reason": self.reason,
             "code": self.code,
@@ -789,6 +1057,8 @@ struct HostInvokeOutcome {
 fn record_rejection(plugin_id: &str, capability: &str, reason: &str) -> RejectionRecord {
     let record = RejectionRecord {
         interface: "host.invoke".to_string(),
+        service: None,
+        method: None,
         capability: capability.to_string(),
         reason: reason.to_string(),
         code: -32000,
@@ -2544,10 +2814,229 @@ mod tests {
         assert!(error.message.contains("revoked"), "{}", error.message);
     }
 
+    fn protocol_list_frame(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "host.invoke",
+            "params": { "service": "schedule", "method": "list", "params": {} },
+        })
+    }
+
+    fn last_protocol_event(events: &Arc<Mutex<Vec<(String, Value)>>>) -> (String, Value) {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(_, payload)| payload["interface"] == json!("host.invoke"))
+            .cloned()
+            .expect("plugin.call_rejected event")
+    }
+
+    #[test]
+    fn protocol_gate_wires_real_approval_revocation_and_fingerprint_enforcement() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("schedule.read");
+        let events = capture_call_rejections();
+        let manifest = test_plugin_manifest("gate-plugin", &["schedule.read"], "backend");
+        let plugin = install_global_plugin("gate", "gate-plugin", &manifest);
+
+        // Bootstrap/unapproved window: pending approval rejects at step 5.
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(101)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(
+            error["data"],
+            json!({
+                "service": "schedule",
+                "method": "list",
+                "capability": "schedule.read",
+                "reason": "not_approved",
+            })
+        );
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not_approved"),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let record = last_call_rejection("gate-plugin").expect("fallback record");
+        assert_eq!(record.reason, host_invoke::RejectionReason::NotApproved);
+        assert_eq!(record.service.as_deref(), Some("schedule"));
+        assert_eq!(record.method.as_deref(), Some("list"));
+        assert_eq!(record.capability.as_deref(), Some("schedule.read"));
+        let (event_plugin, event_payload) = last_protocol_event(&events);
+        assert_eq!(event_plugin, "gate-plugin");
+        assert_eq!(event_payload, record.payload());
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(
+            persisted["last_rejections"]["gate-plugin"]["service"],
+            json!("schedule")
+        );
+        assert_eq!(
+            persisted["last_rejections"]["gate-plugin"]["method"],
+            json!("list")
+        );
+        assert_eq!(
+            persisted["last_rejections"]["gate-plugin"]["reason"],
+            json!("not_approved")
+        );
+        let query = approval_status_json("gate-plugin").unwrap();
+        assert_eq!(query["approval"]["state"], json!("pending"));
+        assert_eq!(query["last_rejection"]["service"], json!("schedule"));
+        assert_eq!(query["last_rejection"]["method"], json!("list"));
+        assert_eq!(query["last_rejection"]["reason"], json!("not_approved"));
+
+        // Approval stored by #110 unlocks the same gate call and reaches the handler.
+        approve("gate-plugin").unwrap();
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(102)).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(
+            response["result"],
+            json!({ "ok": true, "plugin": "gate-plugin", "args": {} })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(last_call_rejection("gate-plugin").is_none());
+
+        // A fresh registry loaded from disk keeps the approved call working.
+        test_reset_registry(plugin.state_path.clone());
+        test_register_runtime(plugin.runtime.clone());
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(103)).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Revocation is effective immediately and leaves an auditable rejection.
+        revoke_approval("gate-plugin").unwrap();
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(104)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(error["data"]["reason"], json!("revoked"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let record = last_call_rejection("gate-plugin").expect("revoked record");
+        assert_eq!(record.reason, host_invoke::RejectionReason::Revoked);
+        let (_, event_payload) = last_protocol_event(&events);
+        assert_eq!(event_payload, record.payload());
+        let persisted = read_state_json(&plugin.state_path);
+        assert_eq!(
+            persisted["approvals"]["gate-plugin"]["state"],
+            json!("revoked")
+        );
+        assert_eq!(
+            persisted["last_rejections"]["gate-plugin"]["reason"],
+            json!("revoked")
+        );
+
+        // Content changes invalidate the approved fingerprint.
+        approve("gate-plugin").unwrap();
+        std::fs::write(plugin.root.join("web/index.html"), "tampered").unwrap();
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(105)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(error["data"]["reason"], json!("fingerprint_changed"));
+        assert!(error["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fingerprint_changed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(approval_status("gate-plugin").unwrap().state, "invalid");
+        assert_eq!(
+            last_call_rejection("gate-plugin").unwrap().reason,
+            host_invoke::RejectionReason::FingerprintChanged
+        );
+
+        // Declaration changes invalidate the approval as well.
+        std::fs::write(plugin.root.join("web/index.html"), "restored").unwrap();
+        approve("gate-plugin").unwrap();
+        let changed = test_plugin_manifest("gate-plugin", &["schedule.read", "secrets.own"], "backend");
+        std::fs::write(plugin.root.join("plugin.json"), changed).unwrap();
+        resync_plugin(&plugin);
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(106)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(error["data"]["reason"], json!("fingerprint_changed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(approval_status("gate-plugin").unwrap().state, "invalid");
+
+        // Unavailable integrity maps to integrity_unavailable instead of executing.
+        std::fs::remove_dir_all(plugin.root.join("web")).unwrap();
+        let response = handle_host_invoke_frame("gate-plugin", &protocol_list_frame(107)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(error["data"]["reason"], json!("integrity_unavailable"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let status = approval_status("gate-plugin").unwrap();
+        assert_eq!(status.state, "unavailable");
+        let record = last_call_rejection("gate-plugin").expect("integrity record");
+        assert_eq!(
+            record.reason,
+            host_invoke::RejectionReason::IntegrityUnavailable
+        );
+        let (_, event_payload) = last_protocol_event(&events);
+        assert_eq!(event_payload, record.payload());
+    }
+
+    #[test]
+    fn protocol_gate_rechecks_content_before_execution_toctou() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("schedule.read");
+        let events = capture_call_rejections();
+        let manifest = test_plugin_manifest("gate-toctou-plugin", &["schedule.read"], "backend");
+        let plugin = install_global_plugin("gate-toctou", "gate-toctou-plugin", &manifest);
+        approve("gate-toctou-plugin").unwrap();
+
+        let web_file = plugin.root.join("web/index.html");
+        set_toctou_hook(Some(Arc::new(move |plugin_id| {
+            if plugin_id == "gate-toctou-plugin" {
+                std::fs::write(&web_file, "tampered between step 5 and execution").unwrap();
+            }
+        })));
+        let response = handle_host_invoke_frame("gate-toctou-plugin", &protocol_list_frame(201)).unwrap();
+        set_toctou_hook(None);
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        assert_eq!(error["data"]["reason"], json!("fingerprint_changed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "executor must not run");
+        let record = last_call_rejection("gate-toctou-plugin").expect("toctou record");
+        assert_eq!(record.reason, host_invoke::RejectionReason::FingerprintChanged);
+        let (_, event_payload) = last_protocol_event(&events);
+        assert_eq!(event_payload, record.payload());
+        assert_eq!(approval_status("gate-toctou-plugin").unwrap().state, "invalid");
+    }
+
+    #[test]
+    fn protocol_gate_surfaces_fallback_record_persistence_failure() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let calls = install_counter_handler("schedule.read");
+        let events = capture_call_rejections();
+        let manifest = test_plugin_manifest("gate-persist-plugin", &["schedule.read"], "backend");
+        let plugin = install_global_plugin("gate-persist", "gate-persist-plugin", &manifest);
+        std::fs::create_dir_all(&plugin.state_path).unwrap();
+
+        let response =
+            handle_host_invoke_frame("gate-persist-plugin", &protocol_list_frame(301)).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], json!(-32000));
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("兜底拒绝记录写入失败"),
+            "persistence failure must be explicit: {message}"
+        );
+        assert_eq!(error["data"]["reason"], json!("not_approved"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let record = last_call_rejection("gate-persist-plugin").expect("in-memory fallback");
+        assert_eq!(record.reason, host_invoke::RejectionReason::NotApproved);
+        let (_, event_payload) = last_protocol_event(&events);
+        assert_eq!(event_payload, record.payload());
+        assert!(state_error().unwrap_or_default().contains("无法写入"));
+    }
+
     #[test]
     fn runtime_host_invoke_enforces_approval_and_returns_handler_result() {
         let _serial = TEST_SERIAL.lock().unwrap();
-        let calls = install_counter_handler("fixture.action");
+        let calls = install_counter_handler("schedule.read");
         let root = fixture_root();
         #[cfg(unix)]
         {
@@ -2570,7 +3059,7 @@ mod tests {
         test_register_runtime(runtime.clone());
 
         let unapproved = runtime
-            .invoke("host_invoke", json!({ "capability": "fixture.action" }))
+            .invoke("host_invoke", json!({ "n": 7 }))
             .expect("fixture command");
         let host_reply = &unapproved["host_reply"];
         assert_eq!(host_reply["error"]["code"], json!(-32000));
@@ -2582,7 +3071,7 @@ mod tests {
 
         approve("fixture-plugin").unwrap();
         let approved = runtime
-            .invoke("host_invoke", json!({ "capability": "fixture.action" }))
+            .invoke("host_invoke", json!({ "n": 7 }))
             .expect("fixture command");
         let host_reply = &approved["host_reply"];
         assert_eq!(host_reply["jsonrpc"], json!("2.0"));
