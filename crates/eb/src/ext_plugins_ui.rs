@@ -178,6 +178,78 @@ pub fn fill(container: &gtk::Box, refresher: &Refresher, state: &Rc<PageState>) 
     if !rejected.is_empty() {
         fill_rejected(container, rejected);
     }
+
+    fill_host_invoke_registry(container);
+}
+
+/// One registry row's display lines, pure so probes can assert the labels
+/// without a GTK display. `mutation=true` rows stay visibly not open: their
+/// approval surface has not landed, so no execution is offered.
+pub(crate) fn host_invoke_entry_lines(
+    row: &eb_plugin_ext_loader::HostInvokeRegistryEntry,
+) -> Vec<String> {
+    let effect = if row.entry.mutation {
+        "副作用标识：mutation=true（写入/变更宿主持久状态）"
+    } else {
+        "副作用标识：mutation=false（只读）"
+    };
+    let capability = format!("所需 capability：{}", row.entry.capability);
+    let (approval, availability) = if row.open {
+        (
+            "批准状态：按插件批准记录逐次复核（需插件已批准该能力）".to_string(),
+            "开放状态：已开放".to_string(),
+        )
+    } else {
+        (
+            "批准状态：未开放（不可批准）".to_string(),
+            "开放状态：未开放（mutation=true 授权面待 EvoPlugin-Spec#2 阶段二 RPC 落地）"
+                .to_string(),
+        )
+    };
+    vec![
+        format!("{}.{}", row.entry.service, row.entry.method),
+        effect.to_string(),
+        capability,
+        approval,
+        availability,
+    ]
+}
+
+fn fill_host_invoke_registry(container: &gtk::Box) {
+    let entries = eb_plugin_ext_loader::host_invoke_registry();
+    eprintln!(
+        "{}",
+        eb_plugin_ext_loader::host_invoke_registry_audit()
+    );
+    container.pack_start(
+        &text("受控接口登记表（host.invoke）", "eb-skill-stats"),
+        false,
+        false,
+        0,
+    );
+    container.pack_start(
+        &text(
+            "mutation=true 条目仅展示登记元数据，当前保持未开放；宿主不会执行任何副作用方法。",
+            "eb-skill-source",
+        ),
+        false,
+        false,
+        0,
+    );
+    let wrap = |value: &str, class_name: &str| {
+        let label = text(value, class_name);
+        label.set_line_wrap(true);
+        label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label
+    };
+    for row in &entries {
+        let card = vbox(2);
+        class(&card, "eb-plugin-row");
+        for line in host_invoke_entry_lines(row) {
+            card.pack_start(&wrap(&line, "eb-skill-source"), false, false, 0);
+        }
+        container.pack_start(&card, false, false, 0);
+    }
 }
 
 fn approval_state_label(state: &str) -> &'static str {
@@ -613,5 +685,77 @@ fn fill_rejected(container: &gtk::Box, rejected: Vec<eb_plugin_ext_loader::Rejec
             0,
         );
         container.pack_start(&row, false, false, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn registry_view_shows_mutation_entries_as_not_open() {
+        let rows = eb_plugin_ext_loader::host_invoke_registry();
+        let mutation_rows: Vec<_> = rows.iter().filter(|row| row.entry.mutation).collect();
+        assert!(
+            !mutation_rows.is_empty(),
+            "mutation=true entry must be visible in the registry view"
+        );
+        for row in mutation_rows {
+            assert!(!row.open, "mutation entry must stay not open");
+            assert_eq!(row.status(), "not_registered");
+            let joined = host_invoke_entry_lines(row).join("\n");
+            assert!(joined.contains("mutation=true"), "{joined}");
+            assert!(
+                joined.contains(&format!("所需 capability：{}", row.entry.capability)),
+                "{joined}"
+            );
+            assert!(joined.contains("批准状态：未开放"), "{joined}");
+            assert!(
+                joined.contains("开放状态：未开放")
+                    && joined.contains("EvoPlugin-Spec#2 阶段二 RPC 落地"),
+                "{joined}"
+            );
+        }
+        let open_rows: Vec<_> = rows.iter().filter(|row| row.open).collect();
+        assert!(!open_rows.is_empty(), "first-batch read entries stay open");
+        for row in open_rows {
+            assert!(!row.entry.mutation, "no mutation method may be open");
+            assert_eq!(row.status(), "open");
+            let joined = host_invoke_entry_lines(row).join("\n");
+            assert!(joined.contains("开放状态：已开放"), "{joined}");
+            assert!(!joined.contains("未开放"), "{joined}");
+        }
+    }
+
+    #[test]
+    fn registry_display_audit_is_metadata_only() {
+        let audit = eb_plugin_ext_loader::host_invoke_registry_audit();
+        assert_eq!(audit["event"], json!("plugin.host_invoke_registry_displayed"));
+        let entries = audit["entries"].as_array().expect("entries array");
+        let mutation = entries
+            .iter()
+            .find(|entry| entry["mutation"] == json!(true))
+            .expect("mutation row in display audit");
+        assert_eq!(mutation["status"], json!("not_registered"));
+        assert_eq!(mutation["open"], json!(false));
+        assert_eq!(mutation["capability"], json!("schedule.write"));
+        assert_eq!(mutation["method"], json!("schedule"));
+        assert!(
+            mutation.as_object().unwrap().keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "service"
+                        | "method"
+                        | "capability"
+                        | "mutation"
+                        | "idempotent"
+                        | "since"
+                        | "open"
+                        | "status"
+                )
+            }),
+            "display audit must stay metadata-only: {mutation}"
+        );
     }
 }

@@ -8,7 +8,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eb_api::registry::{HostInvokeEntry, HOST_CAPABILITY_CATALOG, HOST_INVOKE_METHODS};
+use eb_api::registry::{
+    HostInvokeEntry, HOST_CAPABILITY_CATALOG, HOST_INVOKE_METHODS, HOST_INVOKE_MUTATION_METHODS,
+};
 use serde_json::{json, Map, Value};
 
 use crate::spool;
@@ -242,6 +244,7 @@ pub struct HostInvokeGate<'a> {
     host: &'a dyn HostInvokeHost,
     executor: &'a dyn InvokeExecutor,
     methods: &'a [HostInvokeEntry],
+    unopened_mutations: &'a [HostInvokeEntry],
     capability_catalog: &'a [&'a str],
     host_version: &'a str,
 }
@@ -255,6 +258,7 @@ impl<'a> HostInvokeGate<'a> {
             HOST_CAPABILITY_CATALOG,
             env!("CARGO_PKG_VERSION"),
         )
+        .with_unopened_mutations(HOST_INVOKE_MUTATION_METHODS)
     }
 
     pub fn with_profile(
@@ -268,9 +272,18 @@ impl<'a> HostInvokeGate<'a> {
             host,
             executor,
             methods,
+            unopened_mutations: &[],
             capability_catalog,
             host_version,
         }
+    }
+
+    /// Install the reserved `mutation = true` table (registry entries that are
+    /// visible to the UI but must be refused as `not_registered` at gate step
+    /// 3 until their authorization surface lands, §6.7.1).
+    pub fn with_unopened_mutations(mut self, entries: &'a [HostInvokeEntry]) -> Self {
+        self.unopened_mutations = entries;
+        self
     }
 
     /// Handle one inbound frame. Returns `None` when the frame needs no
@@ -407,10 +420,28 @@ impl<'a> HostInvokeGate<'a> {
             );
         }
 
-        // Step 3: registry lookup with host-version lower bound.
+        // Step 3: registry lookup with host-version lower bound. Reserved
+        // mutation=true entries are not open: they stay out of the executable
+        // table and are refused here as `not_registered` without reading the
+        // approval store, pushing `plugin.call_rejected` or writing a fallback
+        // record (step 3 is not an authorization rejection, §6.7.3).
         let entry = match self.lookup(&service, &method) {
             Some(entry) if host_at_least(self.host_version, entry.since) => entry,
             _ => {
+                if let Some(entry) = self
+                    .lookup_unopened_mutation(&service, &method)
+                    .filter(|entry| host_at_least(self.host_version, entry.since))
+                {
+                    eprintln!("{}", unopened_mutation_audit(plugin_id, entry));
+                    return error_response(
+                        id,
+                        ERROR_METHOD_NOT_FOUND,
+                        format!(
+                            "host.invoke method '{service}.{method}' is not open (mutation=true, not_registered)"
+                        ),
+                        None,
+                    );
+                }
                 return error_response(
                     id,
                     ERROR_METHOD_NOT_FOUND,
@@ -497,6 +528,12 @@ impl<'a> HostInvokeGate<'a> {
             .find(|entry| entry.service == service && entry.method == method)
     }
 
+    fn lookup_unopened_mutation(&self, service: &str, method: &str) -> Option<&HostInvokeEntry> {
+        self.unopened_mutations
+            .iter()
+            .find(|entry| entry.mutation && entry.service == service && entry.method == method)
+    }
+
     fn reject_auth(
         &self,
         plugin_id: &str,
@@ -533,6 +570,25 @@ impl<'a> HostInvokeGate<'a> {
         }
         error_response(id, ERROR_REJECTED, message, Some(record.data()))
     }
+}
+
+/// Metadata-only audit line for a refused unopened mutation method. The
+/// payload never carries inner params; it records only the registry identity,
+/// the `not_registered` reason and the timestamp.
+pub fn unopened_mutation_audit(plugin_id: &str, entry: &HostInvokeEntry) -> Value {
+    json!({
+        "event": "plugin.host_invoke_method_unopened",
+        "plugin": plugin_id,
+        "interface": INTERFACE,
+        "service": entry.service,
+        "method": entry.method,
+        "capability": entry.capability,
+        "mutation": entry.mutation,
+        "idempotent": entry.idempotent,
+        "since": entry.since,
+        "reason": "not_registered",
+        "at": utc_timestamp_now(),
+    })
 }
 
 /// §6.5 state → reason mapping. Row order follows the normative table.
@@ -719,6 +775,44 @@ mod tests {
         },
     ];
     const TEST_CATALOG: &[&str] = &["probe.read"];
+
+    const TEST_UNOPENED_MUTATIONS: &[HostInvokeEntry] = &[
+        HostInvokeEntry {
+            service: "probe",
+            method: "write",
+            capability: "probe.read",
+            mutation: true,
+            idempotent: false,
+            since: "0.7.42",
+        },
+        HostInvokeEntry {
+            service: "probe",
+            method: "future-write",
+            capability: "probe.read",
+            mutation: true,
+            idempotent: false,
+            since: "99.0.0",
+        },
+    ];
+
+    const TEST_OPEN_MUTATION: &[HostInvokeEntry] = &[
+        HostInvokeEntry {
+            service: "probe",
+            method: "read",
+            capability: "probe.read",
+            mutation: false,
+            idempotent: true,
+            since: "0.7.42",
+        },
+        HostInvokeEntry {
+            service: "probe",
+            method: "write",
+            capability: "probe.read",
+            mutation: true,
+            idempotent: false,
+            since: "0.7.42",
+        },
+    ];
 
     struct StubState {
         disabled: bool,
@@ -1522,6 +1616,229 @@ mod tests {
         assert!(error_of(&response).get("data").is_none());
         assert_no_rejection_side_effects(&host, &executor);
         assert_eq!(host.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn unopened_mutation_method_is_rejected_as_not_registered_at_step_three() {
+        let host = StubHost::new();
+        host.set_declared(&["probe.read"]);
+        let executor = StubExecutor::ok();
+        let gate = gate(&host, &executor).with_unopened_mutations(TEST_UNOPENED_MUTATIONS);
+        let response = gate
+            .handle_frame(
+                "plugin-test",
+                &invoke_frame(json!(201), "probe", "write", json!({ "secret": "payload" })),
+            )
+            .unwrap();
+        assert_eq!(response.get("jsonrpc").and_then(Value::as_str), Some("2.0"));
+        assert_eq!(response.get("id"), Some(&json!(201)));
+        let error = error_of(&response);
+        assert_eq!(error_code(&response), ERROR_METHOD_NOT_FOUND);
+        assert!(error.get("data").is_none(), "step 3 carries no data");
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            message.contains("not_registered") && message.contains("probe.write"),
+            "explicit not_registered reason expected: {message}"
+        );
+        assert!(
+            !message.contains("payload"),
+            "rejection audit/message must stay metadata-level: {message}"
+        );
+        // Step 3 precedes declaration/approval reads and is not an
+        // authorization rejection: no event, no fallback record, no execution.
+        assert_no_rejection_side_effects(&host, &executor);
+        assert_eq!(host.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn approved_plugin_still_cannot_call_unopened_mutation_entry() {
+        let host = StubHost::new();
+        host.set_declared(&["schedule.write"]);
+        host.set_report(ApprovalReport::approved());
+        let executor = StubExecutor::ok();
+        let gate = HostInvokeGate::new(host.as_ref(), executor.as_ref());
+        let frame = invoke_frame(json!(202), "schedule", "schedule", json!({ "title": "x" }));
+        let response = gate.handle_frame("plugin-test", &frame).unwrap();
+        assert_eq!(error_code(&response), ERROR_METHOD_NOT_FOUND);
+        assert!(error_of(&response).get("data").is_none());
+        let message = error_of(&response)
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            message.contains("schedule.schedule") && message.contains("not_registered"),
+            "mutation entry must stay not_registered even when approved: {message}"
+        );
+        assert_no_rejection_side_effects(&host, &executor);
+        assert_eq!(host.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn unopened_mutation_audit_is_metadata_only() {
+        let entry = &TEST_UNOPENED_MUTATIONS[0];
+        let audit = unopened_mutation_audit("plugin-test", entry);
+        assert_eq!(audit["event"], json!("plugin.host_invoke_method_unopened"));
+        assert_eq!(audit["plugin"], json!("plugin-test"));
+        assert_eq!(audit["interface"], json!(INTERFACE));
+        assert_eq!(audit["service"], json!("probe"));
+        assert_eq!(audit["method"], json!("write"));
+        assert_eq!(audit["capability"], json!("probe.read"));
+        assert_eq!(audit["mutation"], json!(true));
+        assert_eq!(audit["idempotent"], json!(false));
+        assert_eq!(audit["since"], json!("0.7.42"));
+        assert_eq!(audit["reason"], json!("not_registered"));
+        let object = audit.as_object().expect("audit object");
+        assert!(
+            !object.contains_key("params") && !object.contains_key("title"),
+            "audit payload must not carry inner params: {audit}"
+        );
+        assert!(audit["at"].as_str().is_some_and(|at| at.ends_with('Z')));
+    }
+
+    #[test]
+    fn unopened_mutation_keeps_gate_step_priority_and_version_bound() {
+        // Disabled wins over the unopened mutation rejection (step 1 < step 3).
+        let host = StubHost::new();
+        host.set_disabled(true);
+        host.set_declared(&["probe.read"]);
+        let executor = StubExecutor::ok();
+        let disabled_gate =
+            gate(&host, &executor).with_unopened_mutations(TEST_UNOPENED_MUTATIONS);
+        let frame = invoke_frame(json!(203), "probe", "write", json!({}));
+        let response = disabled_gate.handle_frame("plugin-test", &frame).unwrap();
+        assert_auth_rejection(
+            &response,
+            &host,
+            RejectionReason::Disabled,
+            Some("probe"),
+            Some("write"),
+            None,
+        );
+        assert!(executor.calls().is_empty());
+
+        // Malformed params win over the unopened mutation rejection (step 2).
+        let host = StubHost::new();
+        host.set_declared(&["probe.read"]);
+        let malformed_gate =
+            gate(&host, &executor).with_unopened_mutations(TEST_UNOPENED_MUTATIONS);
+        let malformed = json!({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "host.invoke",
+            "params": { "service": "probe", "method": "write", "params": {}, "extra": 1 },
+        });
+        let response = malformed_gate
+            .handle_frame("plugin-test", &malformed)
+            .unwrap();
+        assert_eq!(error_code(&response), ERROR_INVALID_PARAMS);
+        assert!(error_of(&response).get("data").is_none());
+        assert_no_rejection_side_effects(&host, &executor);
+
+        // Host below Since treats the reserved tuple as plain unknown method.
+        let host = StubHost::new();
+        let version_gate = HostInvokeGate::with_profile(
+            host.as_ref(),
+            executor.as_ref(),
+            TEST_METHODS,
+            TEST_CATALOG,
+            "0.7.41",
+        )
+        .with_unopened_mutations(TEST_UNOPENED_MUTATIONS);
+        let response = version_gate.handle_frame("plugin-test", &frame).unwrap();
+        assert_eq!(error_code(&response), ERROR_METHOD_NOT_FOUND);
+        let message = error_of(&response)
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            message.starts_with("unknown host.invoke method"),
+            "below-Since reserved tuple reads as unknown, not not_registered: {message}"
+        );
+        assert_no_rejection_side_effects(&host, &executor);
+    }
+
+    #[test]
+    fn open_mutation_entry_still_requires_approval_and_declaration() {
+        // §6.7.2: mutation does not exempt approval. If a mutation entry is
+        // passed via an injected open profile it must walk steps 4 and 5 like
+        // any read method; it is never auto-approved.
+        for (report, reason) in [
+            (ApprovalReport::pending(), RejectionReason::NotApproved),
+            (
+                ApprovalReport {
+                    state: ApprovalState::Revoked,
+                    fingerprint: FingerprintCheck::Matching,
+                },
+                RejectionReason::Revoked,
+            ),
+            (
+                ApprovalReport {
+                    state: ApprovalState::Invalid,
+                    fingerprint: FingerprintCheck::Matching,
+                },
+                RejectionReason::FingerprintChanged,
+            ),
+            (ApprovalReport::unavailable(), RejectionReason::IntegrityUnavailable),
+        ] {
+            let host = StubHost::new();
+            host.set_declared(&["probe.read"]);
+            host.set_report(report);
+            let executor = StubExecutor::ok();
+            let gate = HostInvokeGate::with_profile(
+                host.as_ref(),
+                executor.as_ref(),
+                TEST_OPEN_MUTATION,
+                TEST_CATALOG,
+                "0.7.42",
+            );
+            let response = gate
+                .handle_frame(
+                    "plugin-test",
+                    &invoke_frame(json!(205), "probe", "write", json!({})),
+                )
+                .unwrap();
+            assert_auth_rejection(
+                &response,
+                &host,
+                reason,
+                Some("probe"),
+                Some("write"),
+                Some("probe.read"),
+            );
+            assert!(
+                executor.calls().is_empty(),
+                "mutation must not bypass approval gate"
+            );
+        }
+
+        // Undeclared still wins at step 4 before any approval lookup.
+        let host = StubHost::new();
+        host.set_declared(&[]);
+        host.set_report(ApprovalReport::pending());
+        let executor = StubExecutor::ok();
+        let gate = HostInvokeGate::with_profile(
+            host.as_ref(),
+            executor.as_ref(),
+            TEST_OPEN_MUTATION,
+            TEST_CATALOG,
+            "0.7.42",
+        );
+        let response = gate
+            .handle_frame(
+                "plugin-test",
+                &invoke_frame(json!(206), "probe", "write", json!({})),
+            )
+            .unwrap();
+        assert_auth_rejection(
+            &response,
+            &host,
+            RejectionReason::Undeclared,
+            Some("probe"),
+            Some("write"),
+            Some("probe.read"),
+        );
+        assert!(executor.calls().is_empty());
+        assert_eq!(host.counts(), (1, 1, 0));
     }
 
     #[test]
