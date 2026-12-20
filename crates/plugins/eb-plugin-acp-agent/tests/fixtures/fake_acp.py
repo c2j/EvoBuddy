@@ -158,6 +158,49 @@ def main():
     def mode(name):
         return scenario == name or os.environ.get("FAKE_ACP_" + name.upper()) == "1"
 
+    tree_spawned = False
+    tree_children = []
+
+    def spawn_tree_children():
+        nonlocal tree_spawned
+        if tree_spawned or not (
+            mode("tree")
+            or mode("tree_exit")
+            or os.environ.get("FAKE_ACP_TREE_MARKER")
+        ):
+            return
+        tree_spawned = True
+        import subprocess
+        import time
+        pids = []
+        in_group = subprocess.Popen(
+            ["sleep", "60"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        tree_children.append(in_group)
+        pids.append(("in_group", in_group.pid))
+        escaped = subprocess.Popen(
+            ["sleep", "60"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            preexec_fn=os.setsid,
+        )
+        tree_children.append(escaped)
+        pids.append(("escaped", escaped.pid))
+        marker_path = os.environ.get("FAKE_ACP_TREE_MARKER")
+        if marker_path:
+            with open(marker_path, "a", encoding="utf-8") as handle:
+                for name, pid in pids:
+                    handle.write("%s=%d\n" % (name, pid))
+        # Let the client's descendant tracker observe the escaped child while
+        # it is still our child, as a real long-running agent would.
+        time.sleep(0.25)
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -206,6 +249,7 @@ def main():
                 # channel; the typed capability struct preserves `_meta`.
                 capabilities = dict(capabilities)
                 capabilities["_meta"] = {"evobuddy": {"permissionMode": True}}
+            spawn_tree_children()
             respond(request_id, {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "fake-acp", "title": "Fake ACP", "version": "1.0"},
@@ -720,6 +764,10 @@ def main():
                 import time
                 time.sleep(4.0)
                 activity(session_id, "idle")
+            if mode("tree_exit"):
+                # Exit like an agent that leaves a background shell behind;
+                # the client must still reap the whole tree.
+                return
         elif method == "session/cancel":
             cancel = True
             if prompt_id is not None:

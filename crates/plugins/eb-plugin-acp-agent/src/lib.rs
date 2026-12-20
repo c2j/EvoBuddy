@@ -38,6 +38,9 @@ use eb_api::{
 };
 use serde_json::{json, Value};
 
+mod process_tree;
+use process_tree::ProcessTree;
+
 /// Grok's private "a session row changed" notification. Its upserted row carries
 /// `activity`: `working` for as long as the session has running work — including
 /// work a subagent is doing — and `idle` when it really stops.
@@ -203,6 +206,7 @@ impl AcpConfig {
     }
 }
 
+#[cfg(test)]
 fn parse_args(raw: &str) -> Vec<String> {
     AcpConfig::parse_args(raw)
 }
@@ -306,6 +310,7 @@ struct CancelState {
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     session_id: Option<String>,
     pid: Option<u32>,
+    tree: Option<ProcessTree>,
 }
 
 impl AcpAgent {
@@ -403,6 +408,16 @@ impl AcpAgent {
         sink: &AgentSink,
     ) -> Result<(), String> {
         let mut slot = lock(&self.session);
+        // A rebuild must clean up the previous agent tree before the next
+        // agent starts, so the old and new process groups never overlap.
+        if slot.is_some() {
+            *slot = None;
+            let mut cancel = lock(&self.cancel);
+            cancel.stdin = None;
+            cancel.session_id = None;
+            cancel.pid = None;
+            cancel.tree = None;
+        }
         let mut session = AcpSession::connect(&self.config, permissions, workspace)?;
         if !session.caps.load_session {
             return Err("agent does not advertise loadSession".to_string());
@@ -414,6 +429,7 @@ impl AcpAgent {
             cancel.stdin = Some(session.stdin.clone());
             cancel.session_id = Some(session.session_id.clone());
             cancel.pid = Some(session.child.id());
+            cancel.tree = Some(session.tree.clone());
         }
         *slot = Some(session);
         Ok(())
@@ -524,6 +540,7 @@ impl AcpAgent {
                     cancel.stdin = Some(session.stdin.clone());
                     cancel.session_id = Some(session.session_id.clone());
                     cancel.pid = Some(session.child.id());
+                    cancel.tree = Some(session.tree.clone());
                     *slot = Some(session);
                 }
                 Err(error) => {
@@ -583,15 +600,25 @@ impl AcpAgent {
                         continue;
                     }
                     let state = lock(&cancel);
-                    if let Some(pid) = state.pid {
+                    let tree = state.tree.clone();
+                    let pid = state.pid;
+                    drop(state);
+                    if let Some(tree) = tree {
+                        tree.send_term();
+                        std::thread::sleep(Duration::from_secs(3));
+                        if !done.load(Ordering::SeqCst) {
+                            // An agent that ignores SIGTERM still holds the pipe
+                            // open; SIGKILL to the whole tree guarantees the
+                            // turn ends and no background child survives it.
+                            tree.send_kill();
+                        }
+                    } else if let Some(pid) = pid {
                         let _ = std::process::Command::new("kill")
                             .arg("-TERM")
                             .arg(pid.to_string())
                             .status();
                         std::thread::sleep(Duration::from_secs(3));
                         if !done.load(Ordering::SeqCst) {
-                            // An agent that ignores SIGTERM still holds the pipe
-                            // open; SIGKILL guarantees the turn ends.
                             let _ = std::process::Command::new("kill")
                                 .arg("-KILL")
                                 .arg(pid.to_string())
@@ -1053,6 +1080,7 @@ fn block_bytes(block: &Block) -> usize {
 
 struct AcpSession {
     child: Child,
+    tree: ProcessTree,
     stdin: Arc<Mutex<ChildStdin>>,
     /// Decoded agent messages. A dedicated thread owns stdout so that nothing
     /// is lost between the phases of a turn — see [`AcpSession::spawn_reader`].
@@ -1092,11 +1120,18 @@ struct Terminal {
     /// `Some` while the process runs; the reaper thread `take()`s it so
     /// `Child::wait()` never holds the lock (a kill must not block on it).
     process: Arc<Mutex<Option<Child>>>,
+    tree: ProcessTree,
     output: Arc<Mutex<String>>,
     /// The reaped status, per `TerminalExitStatus` (exit code or signal).
     exit: Arc<Mutex<Option<acp::TerminalExitStatus>>>,
     /// `outputByteLimit` from `terminal/create` (agent's cap or the default).
     cap: usize,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.tree.terminate();
+    }
 }
 
 /// Output kept per terminal; the head is trimmed once this cap is exceeded.
@@ -1154,13 +1189,29 @@ impl AcpSession {
             } else {
                 Stdio::null()
             });
+        ProcessTree::prepare_command(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| format!("could not launch '{}': {error}", config.program))?;
-        let stdin = Arc::new(Mutex::new(
-            child.stdin.take().ok_or("agent stdin was not piped")?,
-        ));
-        let stdout = child.stdout.take().ok_or("agent stdout was not piped")?;
+        let tree = ProcessTree::attach(child.id());
+        let stdin = match child.stdin.take() {
+            Some(stdin) => Arc::new(Mutex::new(stdin)),
+            None => {
+                tree.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("agent stdin was not piped".to_string());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                tree.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("agent stdout was not piped".to_string());
+            }
+        };
         if config.debug {
             if let Some(stderr) = child.stderr.take() {
                 std::thread::spawn(move || {
@@ -1175,6 +1226,7 @@ impl AcpSession {
         let rx = spawn_reader(stdout, progress.clone(), config.debug, config.log.clone());
         let mut session = AcpSession {
             child,
+            tree,
             stdin,
             rx,
             progress,
@@ -1995,6 +2047,7 @@ impl AcpSession {
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
+        self.tree.terminate();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -2189,14 +2242,32 @@ fn terminal_create(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    ProcessTree::prepare_command(&mut process);
     let mut child = process.spawn().map_err(|error| {
         format!("terminal/create: {}: {error}", request.command)
     })?;
+    let tree = ProcessTree::attach(child.id());
 
     let output: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let exit: Arc<Mutex<Option<acp::TerminalExitStatus>>> = Arc::new(Mutex::new(None));
-    let stdout = child.stdout.take().ok_or("terminal/create: no stdout")?;
-    let stderr = child.stderr.take().ok_or("terminal/create: no stderr")?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            tree.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("terminal/create: no stdout".to_string());
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            tree.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("terminal/create: no stderr".to_string());
+        }
+    };
     for pipe in [
         Box::new(BufReader::new(stdout)) as Box<dyn BufRead + Send>,
         Box::new(BufReader::new(stderr)) as Box<dyn BufRead + Send>,
@@ -2254,6 +2325,7 @@ fn terminal_create(
         id,
         Terminal {
             process,
+            tree,
             output,
             exit,
             cap,
@@ -2350,6 +2422,7 @@ fn terminal_kill(
     terminals: &mut HashMap<u64, Terminal>,
 ) -> Result<Value, String> {
     let terminal = terminal_ref(&request.terminal_id, terminals, "terminal/kill")?;
+    terminal.tree.terminate();
     if let Some(child) = terminal.process.lock().unwrap().as_mut() {
         let _ = child.kill();
     }
@@ -2364,6 +2437,7 @@ fn terminal_release(
 ) -> Result<Value, String> {
     let key = terminal_key(&request.terminal_id, "terminal/release")?;
     if let Some(terminal) = terminals.remove(&key) {
+        terminal.tree.terminate();
         if let Some(child) = terminal.process.lock().unwrap().as_mut() {
             let _ = child.kill();
         }
@@ -4675,6 +4749,289 @@ mod integration_tests {
         assert!(!text.contains("RESUMED"));
         assert!(!text.contains("UNEXPECTED_LOAD"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn tree_config(scenario: &str, marker: &std::path::Path) -> AcpConfig {
+        let mut config = fixture_scenario(&fixture_config(), scenario);
+        config.env.push((
+            "FAKE_ACP_TREE_MARKER".to_string(),
+            marker.to_string_lossy().to_string(),
+        ));
+        config
+    }
+
+    #[cfg(unix)]
+    fn read_tree_marker(path: &std::path::Path) -> Vec<(String, u32)> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (name, pid) = line.split_once('=')?;
+                Some((name.to_string(), pid.trim().parse::<u32>().ok()?))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn wait_tree_marker(path: &std::path::Path, expected: usize) -> Vec<(String, u32)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pids = read_tree_marker(path);
+            if pids.len() >= expected {
+                return pids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tree marker never reached {expected} entries: {pids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn ps_running(pid: u32) -> bool {
+        let output = Command::new("ps")
+            .arg("-p")
+            .arg(pid.to_string())
+            .arg("-o")
+            .arg("stat=")
+            .output();
+        let Ok(output) = output else {
+            return false;
+        };
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !ps_running(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn start_tree_turn(agent: &AcpAgent, prompt: &str, dir: &std::path::Path) {
+        let (sink, stream) = AgentSink::channel();
+        let _handle = agent.start_in_context(
+            prompt,
+            sink,
+            Arc::new(DenyAll),
+            Some(dir.to_path_buf()),
+            Some("acp:test"),
+            TurnContext {
+                allowed_tools: None,
+                session_id: None,
+                replay_transcript: None,
+            },
+        );
+        let events = collect_events(&stream);
+        assert!(
+            deltas(&events).contains("Hello from ACP."),
+            "fixture turn failed: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_agent_session_kills_group_and_escaped_descendants() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("tree-drop");
+        let marker = dir.join("tree-pids.txt");
+        let agent = AcpAgent::new(tree_config("tree", &marker));
+        start_tree_turn(&agent, "hello", &dir);
+        let pids = wait_tree_marker(&marker, 2);
+        assert_eq!(pids.len(), 2, "expected in-group and escaped children: {pids:?}");
+        for (name, pid) in &pids {
+            assert!(ps_running(*pid), "{name} child {pid} must run before cleanup");
+        }
+        drop(agent);
+        for (name, pid) in &pids {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} survived dropping the session"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_switch_kills_the_previous_session_process_tree() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir_a = temp_workspace("tree-switch-a");
+        let dir_b = temp_workspace("tree-switch-b");
+        let marker = dir_a.join("tree-pids.txt");
+        let agent = AcpAgent::new(tree_config("tree", &marker));
+        start_tree_turn(&agent, "first workspace", &dir_a);
+        let first = wait_tree_marker(&marker, 2);
+        for (name, pid) in &first {
+            assert!(ps_running(*pid), "{name} child {pid} must run in workspace A");
+        }
+        start_tree_turn(&agent, "second workspace", &dir_b);
+        let all = wait_tree_marker(&marker, 4);
+        let second = &all[all.len() - 2..];
+        for (name, pid) in &first {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} from the old workspace survived the rebuild"
+            );
+        }
+        for (name, pid) in second {
+            assert!(ps_running(*pid), "{name} child {pid} in workspace B must run");
+        }
+        drop(agent);
+        for (name, pid) in second {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} from the new workspace survived teardown"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_exit_with_background_children_is_cleaned_on_rebuild() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("tree-exit");
+        let marker = dir.join("tree-pids.txt");
+        let agent = AcpAgent::new(tree_config("tree_exit", &marker));
+        start_tree_turn(&agent, "hello then exit", &dir);
+        let pids = wait_tree_marker(&marker, 2);
+        assert_eq!(pids.len(), 2, "expected in-group and escaped children: {pids:?}");
+        // The agent exits right after answering, so the turn may end with a
+        // closed-pipe failure instead of Finished; either way no child may
+        // survive the agent leaving them behind. `session_will_rebuild`
+        // reports false while the finished turn's worker still holds the slot
+        // lock, so poll until it notices the dead child and drops the session.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if agent.session_will_rebuild(&dir, None) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture agent never exited");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (name, pid) in &pids {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} survived the agent exit"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_session_rebuilds_after_cleaning_the_previous_process_tree() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("tree-load");
+        let marker = dir.join("tree-pids.txt");
+        let agent = AcpAgent::new(tree_config("session_load", &marker));
+        start_tree_turn(&agent, "first session", &dir);
+        let first = wait_tree_marker(&marker, 2);
+        let (sink, _stream) = AgentSink::channel();
+        agent
+            .load_session("sess_hist_1", &dir, Arc::new(DenyAll), &sink)
+            .expect("load_session should replay the historical session");
+        let all = wait_tree_marker(&marker, 4);
+        let second = &all[all.len() - 2..];
+        for (name, pid) in &first {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} survived before load_session rebuilt"
+            );
+        }
+        for (name, pid) in second {
+            assert!(ps_running(*pid), "{name} child {pid} after load must run");
+        }
+        drop(agent);
+        for (name, pid) in second {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} survived dropping the loaded session"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_kill_reaps_group_and_escaped_descendants() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let cwd = temp_workspace("terminal-tree");
+        let script = "import os, subprocess, time\n\
+p = subprocess.Popen(['sleep', '60'], preexec_fn=os.setsid, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\
+with open('bg.pid', 'w') as f:\n    f.write(str(p.pid))\n\
+time.sleep(60)\n";
+        let mut terminals = HashMap::new();
+        let created = terminal_create(
+            &cwd,
+            acp::CreateTerminalRequest::new(acp::SessionId::from("s"), "python3")
+                .args(vec!["-c".into(), script.into()]),
+            &mut terminals,
+        )
+        .unwrap();
+        let id = created["terminalId"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let escaped: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(cwd.join("bg.pid")) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "escaped terminal child never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(ps_running(escaped), "escaped terminal child must be running");
+        let session = acp::SessionId::from("s");
+        let terminal = acp::TerminalId::from(id.to_string());
+        terminal_kill(
+            acp::KillTerminalRequest::new(session.clone(), terminal.clone()),
+            &mut terminals,
+        )
+        .unwrap();
+        let exit = terminal_wait(
+            acp::WaitForTerminalExitRequest::new(session, terminal),
+            &mut terminals,
+        )
+        .unwrap();
+        assert!(exit.get("signal").is_some() || exit["exitCode"].as_i64() != Some(0));
+        assert!(
+            wait_pid_gone(escaped, Duration::from_secs(5)),
+            "escaped terminal child {escaped} survived terminal/kill"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
 }
