@@ -45,6 +45,12 @@ const SERVICE: &str = "dev.evobuddy.secrets";
 /// the magic is a backend tag byte, then the payload bytes.
 const ENVELOPE_MAGIC: &[u8; 5] = b"EVBS1";
 
+/// The entry format version this build reads and writes. Audit lines carry it
+/// per design §4.2 (`format_version`, migration traceability): today every
+/// line is 1 because v1 is the only format; the migration wave (§3.4) is what
+/// will make the field differ between lines.
+const ENTRY_FORMAT_VERSION: u32 = 1;
+
 /// Host-side sanity cap on one secret value. Real per-backend limits still
 /// surface as `TooLarge` through the backend (`TooLong` mapping).
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
@@ -302,7 +308,9 @@ impl KeyringBackend {
 
 impl SecretBackend for KeyringBackend {
     fn put(&self, account: &str, value: &[u8]) -> Result<(), SecretsError> {
-        self.entry(account)?.set_secret(value).map_err(map_backend_error)
+        self.entry(account)?
+            .set_secret(value)
+            .map_err(map_backend_error)
     }
 
     fn get(&self, account: &str) -> Result<Vec<u8>, SecretsError> {
@@ -310,7 +318,9 @@ impl SecretBackend for KeyringBackend {
     }
 
     fn delete(&self, account: &str) -> Result<(), SecretsError> {
-        self.entry(account)?.delete_credential().map_err(map_backend_error)
+        self.entry(account)?
+            .delete_credential()
+            .map_err(map_backend_error)
     }
 
     fn accounts(&self) -> Result<Vec<String>, SecretsError> {
@@ -364,19 +374,28 @@ pub fn default_backend() -> Result<Arc<dyn SecretBackend>, SecretsError> {
     {
         let store = apple_native_keyring_store::keychain::Store::new()
             .map_err(|_| SecretsError::Unavailable)?;
-        Ok(Arc::new(KeyringBackend::with_store(store, "macos-keychain")))
+        Ok(Arc::new(KeyringBackend::with_store(
+            store,
+            "macos-keychain",
+        )))
     }
     #[cfg(target_os = "windows")]
     {
-        let store = windows_native_keyring_store::Store::new()
-            .map_err(|_| SecretsError::Unavailable)?;
-        Ok(Arc::new(KeyringBackend::with_store(store, "windows-credman")))
+        let store =
+            windows_native_keyring_store::Store::new().map_err(|_| SecretsError::Unavailable)?;
+        Ok(Arc::new(KeyringBackend::with_store(
+            store,
+            "windows-credman",
+        )))
     }
     #[cfg(target_os = "linux")]
     {
         let store = zbus_secret_service_keyring_store::Store::new()
             .map_err(|_| SecretsError::Unavailable)?;
-        Ok(Arc::new(KeyringBackend::with_store(store, "secret-service")))
+        Ok(Arc::new(KeyringBackend::with_store(
+            store,
+            "secret-service",
+        )))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -412,6 +431,20 @@ impl FileAuditSink {
             let _ = std::fs::create_dir_all(parent);
         }
         let existed = path.exists();
+        // The 0600 mode applies at creation time on Unix: there is no window
+        // where the file exists with looser permissions before the chmod.
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| SecretsError::Unavailable)?
+        };
+        #[cfg(not(unix))]
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -421,13 +454,18 @@ impl FileAuditSink {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Idempotent tightening for a pre-existing log created by an
+            // older build; creation-time files are already 0600.
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|_| SecretsError::Unavailable)?;
         }
         if !existed {
             return Ok((FileAuditSink { file }, 0));
         }
-        let len = file.metadata().map_err(|_| SecretsError::Unavailable)?.len();
+        let len = file
+            .metadata()
+            .map_err(|_| SecretsError::Unavailable)?
+            .len();
         if len == 0 {
             return Ok((FileAuditSink { file }, 0));
         }
@@ -436,7 +474,8 @@ impl FileAuditSink {
         file.seek(SeekFrom::Start(start))
             .map_err(|_| SecretsError::Unavailable)?;
         let mut tail = Vec::new();
-        file.read_to_end(&mut tail).map_err(|_| SecretsError::Unavailable)?;
+        file.read_to_end(&mut tail)
+            .map_err(|_| SecretsError::Unavailable)?;
         let text = String::from_utf8(tail).map_err(|_| SecretsError::Backend)?;
         let last = text.lines().last().unwrap_or("");
         let seq: u64 = serde_json::from_str::<Value>(last)
@@ -449,7 +488,9 @@ impl FileAuditSink {
 
 impl AuditSink for FileAuditSink {
     fn append(&mut self, line: &[u8]) -> Result<(), SecretsError> {
-        self.file.write_all(line).map_err(|_| SecretsError::Unavailable)?;
+        self.file
+            .write_all(line)
+            .map_err(|_| SecretsError::Unavailable)?;
         // Durable before externally visible (design §4.1).
         self.file.sync_all().map_err(|_| SecretsError::Unavailable)
     }
@@ -511,7 +552,11 @@ impl SecretsStore {
     /// plugin id. The plugin never states its own namespace (design §1.3).
     /// A plugin whose id collides on folding must be refused by the caller
     /// (see [`namespace_collisions`]) before a session is ever created.
-    pub fn session(&self, plugin_id: &str, actor: &str) -> Result<SecretsSession<'_>, SecretsError> {
+    pub fn session(
+        &self,
+        plugin_id: &str,
+        actor: &str,
+    ) -> Result<SecretsSession<'_>, SecretsError> {
         let ns = canonical_namespace(plugin_id)?;
         Ok(SecretsSession {
             ns,
@@ -527,12 +572,22 @@ impl SecretsStore {
         let ns = canonical_namespace(plugin_id)?;
         let _guard = self.lock.lock().expect("secrets storage lock poisoned");
         let names = self.enumerate(&ns)?;
-        let ctx = AuditCtx { ns: &ns, actor, actor_kind: "user", op: "secrets.clear" };
+        let ctx = AuditCtx {
+            ns: &ns,
+            actor,
+            actor_kind: "user",
+            op: "secrets.clear",
+        };
         // Intent line first: the deletes must never land unaudited.
         self.audit_line(ctx, None, Some(names.len() as u32), "ok", None)?;
         for name in &names {
             if let Err(err) = self.backend.delete(&secret_key(&ns, name)) {
-                let ctx = AuditCtx { ns: &ns, actor, actor_kind: "user", op: "secrets.clear" };
+                let ctx = AuditCtx {
+                    ns: &ns,
+                    actor,
+                    actor_kind: "user",
+                    op: "secrets.clear",
+                };
                 self.audit_line(ctx, None, None, err.audit_result(), Some(err.code()))?;
                 return Err(err);
             }
@@ -582,6 +637,7 @@ impl SecretsStore {
             "reason": reason,
             "protection": "os-keyring",
             "backend": self.backend.id(),
+            "format_version": ENTRY_FORMAT_VERSION,
         });
         let mut bytes = serde_json::to_vec(&line).map_err(|_| SecretsError::Backend)?;
         bytes.push(b'\n');
@@ -620,7 +676,12 @@ impl SecretsSession<'_> {
         reason: Option<&'static str>,
     ) -> Result<(), SecretsError> {
         self.store.audit_line(
-            AuditCtx { ns: &self.ns, actor: &self.actor, actor_kind: "plugin", op },
+            AuditCtx {
+                ns: &self.ns,
+                actor: &self.actor,
+                actor_kind: "plugin",
+                op,
+            },
             name,
             count,
             result,
@@ -633,7 +694,11 @@ impl SecretsSession<'_> {
     /// visible); a failed backend write then logs a second line with the real
     /// outcome.
     pub fn put(&self, name: &str, value: &[u8]) -> Result<(), SecretsError> {
-        let _guard = self.store.lock.lock().expect("secrets storage lock poisoned");
+        let _guard = self
+            .store
+            .lock
+            .lock()
+            .expect("secrets storage lock poisoned");
         let name = self.validate("secrets.put", name)?;
         if value.len() > MAX_VALUE_BYTES {
             let err = SecretsError::TooLarge;
@@ -648,7 +713,11 @@ impl SecretsSession<'_> {
         }
         self.audit("secrets.put", Some(&name), None, "ok", None)?;
         let enveloped = Zeroizing::new(envelope(value, self.store.backend.id()));
-        if let Err(err) = self.store.backend.put(&secret_key(&self.ns, &name), &enveloped) {
+        if let Err(err) = self
+            .store
+            .backend
+            .put(&secret_key(&self.ns, &name), &enveloped)
+        {
             self.audit(
                 "secrets.put",
                 Some(&name),
@@ -664,7 +733,11 @@ impl SecretsSession<'_> {
     /// Read the value stored under `name`. The audit line is persisted before
     /// the value is handed out — there is no unaudited read (design §4.1).
     pub fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, SecretsError> {
-        let _guard = self.store.lock.lock().expect("secrets storage lock poisoned");
+        let _guard = self
+            .store
+            .lock
+            .lock()
+            .expect("secrets storage lock poisoned");
         let name = self.validate("secrets.get", name)?;
         let raw = match self.store.backend.get(&secret_key(&self.ns, &name)) {
             Ok(raw) => raw,
@@ -685,7 +758,13 @@ impl SecretsSession<'_> {
             Ok(payload) => Ok(Zeroizing::new(payload)),
             Err(()) => {
                 let err = SecretsError::Backend;
-                self.audit("secrets.get", Some(&name), None, err.audit_result(), Some("envelope"))?;
+                self.audit(
+                    "secrets.get",
+                    Some(&name),
+                    None,
+                    err.audit_result(),
+                    Some("envelope"),
+                )?;
                 Err(err)
             }
         }
@@ -694,7 +773,11 @@ impl SecretsSession<'_> {
     /// Delete the entry `name`. Deleting an absent entry reports
     /// [`SecretsError::NotFound`] (the code table's honest outcome).
     pub fn delete(&self, name: &str) -> Result<(), SecretsError> {
-        let _guard = self.store.lock.lock().expect("secrets storage lock poisoned");
+        let _guard = self
+            .store
+            .lock
+            .lock()
+            .expect("secrets storage lock poisoned");
         let name = self.validate("secrets.delete", name)?;
         self.audit("secrets.delete", Some(&name), None, "ok", None)?;
         if let Err(err) = self.store.backend.delete(&secret_key(&self.ns, &name)) {
@@ -712,14 +795,22 @@ impl SecretsSession<'_> {
 
     /// Entry names of this namespace only (design §1.4 invariant 3).
     pub fn list(&self) -> Result<Vec<String>, SecretsError> {
-        let _guard = self.store.lock.lock().expect("secrets storage lock poisoned");
+        let _guard = self
+            .store
+            .lock
+            .lock()
+            .expect("secrets storage lock poisoned");
         self.op_list()
     }
 
     /// Clear every entry of this namespace (design §3.2): explicit, audited
     /// as one `secrets.clear` line with the entry count, irreversible.
     pub fn clear(&self) -> Result<usize, SecretsError> {
-        let _guard = self.store.lock.lock().expect("secrets storage lock poisoned");
+        let _guard = self
+            .store
+            .lock
+            .lock()
+            .expect("secrets storage lock poisoned");
         let names = self.op_list()?;
         self.audit("secrets.clear", None, Some(names.len() as u32), "ok", None)?;
         for name in &names {
@@ -935,23 +1026,62 @@ mod tests {
             canonical_namespace("My_Plugin.v2").unwrap_err(),
             SecretsError::InvalidName
         );
-        assert_eq!(canonical_namespace("Host").unwrap_err(), SecretsError::Denied);
-        assert_eq!(canonical_namespace("KERNEL").unwrap_err(), SecretsError::Denied);
-        assert_eq!(canonical_namespace("evobuddy").unwrap_err(), SecretsError::Denied);
-        assert_eq!(canonical_namespace("CON").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_namespace("-lead").unwrap_err(), SecretsError::InvalidName);
+        assert_eq!(
+            canonical_namespace("Host").unwrap_err(),
+            SecretsError::Denied
+        );
+        assert_eq!(
+            canonical_namespace("KERNEL").unwrap_err(),
+            SecretsError::Denied
+        );
+        assert_eq!(
+            canonical_namespace("evobuddy").unwrap_err(),
+            SecretsError::Denied
+        );
+        assert_eq!(
+            canonical_namespace("CON").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_namespace("-lead").unwrap_err(),
+            SecretsError::InvalidName
+        );
         assert_eq!(canonical_name("token.prod").unwrap(), "token.prod");
-        assert_eq!(canonical_name("token:1").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name("token/slash").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name("token\\slash").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name(".hidden").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name("dots..in").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name("trail_").unwrap_err(), SecretsError::InvalidName);
-        assert_eq!(canonical_name("NUL").unwrap_err(), SecretsError::InvalidName);
+        assert_eq!(
+            canonical_name("token:1").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name("token/slash").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name("token\\slash").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name(".hidden").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name("dots..in").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name("trail_").unwrap_err(),
+            SecretsError::InvalidName
+        );
+        assert_eq!(
+            canonical_name("NUL").unwrap_err(),
+            SecretsError::InvalidName
+        );
         // "__meta__" is caught by the charset rule first (no leading '_');
         // the reserved-name list stays as defense in depth for names that
         // do pass the charset.
-        assert_eq!(canonical_name("__meta__").unwrap_err(), SecretsError::InvalidName);
+        assert_eq!(
+            canonical_name("__meta__").unwrap_err(),
+            SecretsError::InvalidName
+        );
     }
 
     #[test]
@@ -997,6 +1127,63 @@ mod tests {
         assert_eq!(live.get("absent").unwrap_err(), SecretsError::NotFound);
     }
 
+    /// End-to-end probe for the `Locked` mapping (design §2.2
+    /// `secrets_locked`): a backend that exists but refuses access (locked
+    /// keychain / locked Secret Service collection) must surface as
+    /// `Locked`, not `Unavailable` — the plugin should tell the user to
+    /// unlock, and must never fall back to plaintext either way.
+    #[test]
+    fn locked_backend_maps_no_storage_access_end_to_end() {
+        let mock = keyring_core::mock::Store::new().expect("mock store");
+        let audit_path = temp_audit_path("locked");
+        let store = SecretsStore::new(
+            Arc::new(KeyringBackend::with_store(mock.clone(), "test-mock")),
+            audit_path.clone(),
+        )
+        .unwrap();
+        let session = store.session("acme-login", "s").unwrap();
+        session.put("token", b"v").unwrap();
+        // Inject a one-shot NoStorageAccess on the stored credential (the
+        // keyring-core mock's error slot; the OS analog is a locked store).
+        let creds = mock.inner.lock().expect("mock store lock");
+        let cred = creds
+            .borrow_mut()
+            .iter()
+            .find(|c| {
+                c.specifiers.0 == SERVICE && c.specifiers.1 == secret_key("acme-login", "token")
+            })
+            .expect("credential exists")
+            .clone();
+        drop(creds);
+        cred.set_error(keyring_core::Error::NoStorageAccess(Box::new(
+            std::io::Error::other("keychain is locked"),
+        )));
+        let err = session.get("token").unwrap_err();
+        assert_eq!(err, SecretsError::Locked);
+        // The locked outcome is audited with its own result code.
+        let lines = audit_lines(&audit_path);
+        assert!(lines.iter().any(|l| l["result"] == "locked"));
+        // And the rest of the error mapping table, directly:
+        assert_eq!(
+            map_backend_error(keyring_core::Error::PlatformFailure(Box::new(
+                std::io::Error::other("no bus")
+            ))),
+            SecretsError::Unavailable
+        );
+        assert_eq!(
+            map_backend_error(keyring_core::Error::TooLong("account".to_string(), 99999)),
+            SecretsError::TooLarge
+        );
+        assert_eq!(
+            map_backend_error(keyring_core::Error::BadEncoding(vec![0xff])),
+            SecretsError::Backend
+        );
+        assert_eq!(
+            map_backend_error(keyring_core::Error::NoEntry),
+            SecretsError::NotFound
+        );
+    }
+
     /// The probe for "keyring unavailable → error, never silent plaintext"
     /// (acceptance item 2). The dead backend refuses every write; the probe
     /// asserts the operation fails AND that nothing but the audit log exists
@@ -1023,6 +1210,36 @@ mod tests {
         // And the audit log must not contain the secret value either.
         let audit = std::fs::read_to_string(dir.join("secrets-audit.log")).unwrap();
         assert!(!audit.contains("plaintext-marker-xyz"));
+        // Coverage scope of this probe, stated explicitly: the store's own
+        // directory (above) plus the top level of the process temp area
+        // below — a realistic plaintext fallback would land in one of those.
+        // Recursive scanning of the whole temp tree is out of scope (huge,
+        // shared, slow); the fail-closed contract is additionally covered by
+        // the mutation probe: a planted "write plaintext and still fail"
+        // fallback turns this test red.
+        let temp_root = std::env::temp_dir();
+        for entry in std::fs::read_dir(&temp_root).unwrap().flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            // Skip oversized files so shared temp junk cannot slow the probe.
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > 256 * 1024 {
+                continue;
+            }
+            if let Ok(content) = std::fs::read(&path) {
+                assert!(
+                    !content
+                        .windows("plaintext-marker-xyz".len())
+                        .any(|w| w == b"plaintext-marker-xyz"),
+                    "secret value leaked to {}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1038,14 +1255,31 @@ mod tests {
         // Every line carries exactly the §4.2 field set, and never the secret
         // value nor any derivative of it (no digest, no prefix, no length).
         let allowed: &[&str] = &[
-            "seq", "ts_ms", "op", "namespace", "name", "count", "actor", "actor_kind", "result",
-            "reason", "protection", "backend",
+            "seq",
+            "ts_ms",
+            "op",
+            "namespace",
+            "name",
+            "count",
+            "actor",
+            "actor_kind",
+            "result",
+            "reason",
+            "protection",
+            "backend",
+            "format_version",
         ];
         for line in &lines {
             let obj = line.as_object().expect("audit object");
             for key in obj.keys() {
-                assert!(allowed.contains(&key.as_str()), "forbidden audit field: {key}");
+                assert!(
+                    allowed.contains(&key.as_str()),
+                    "forbidden audit field: {key}"
+                );
             }
+            // Migration traceability field (design §4.2): v1 is the only
+            // format this build speaks.
+            assert_eq!(line["format_version"], 1);
             let text = line.to_string();
             assert!(!text.contains("SUPERSECRETVALUE"));
             assert!(!text.contains("secret-value"));
@@ -1064,9 +1298,7 @@ mod tests {
             let session = store.session("acme-login", "s").unwrap();
             session.put("token", b"v").unwrap();
             session.get("token").unwrap();
-            last_seq = audit_lines(&path).last().unwrap()["seq"]
-                .as_u64()
-                .unwrap();
+            last_seq = audit_lines(&path).last().unwrap()["seq"].as_u64().unwrap();
         }
         let store = SecretsStore::new(mock_backend(), path.clone()).unwrap();
         let session = store.session("acme-login", "s").unwrap();
@@ -1077,8 +1309,7 @@ mod tests {
 
     #[test]
     fn audit_write_failure_fails_the_operation() {
-        let store =
-            SecretsStore::with_audit(mock_backend(), Box::new(FailingSink), 0);
+        let store = SecretsStore::with_audit(mock_backend(), Box::new(FailingSink), 0);
         let session = store.session("acme-login", "sess").unwrap();
         // With audit-first semantics the intent line cannot be persisted, so
         // the write must fail rather than land unaudited.
@@ -1210,21 +1441,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, json!({ "value": "key-value" }));
-        let names = handle_secrets_request(&store, "acme-login", "s", "secrets.list", &json!({}))
-            .unwrap();
+        let names =
+            handle_secrets_request(&store, "acme-login", "s", "secrets.list", &json!({})).unwrap();
         assert_eq!(names, json!({ "names": ["api-key"] }));
-        let cleared = handle_secrets_request(&store, "acme-login", "s", "secrets.clear", &json!({}))
-            .unwrap();
+        let cleared =
+            handle_secrets_request(&store, "acme-login", "s", "secrets.clear", &json!({})).unwrap();
         assert_eq!(cleared, json!({ "count": 1 }));
         assert_eq!(
-            handle_secrets_request(&store, "acme-login", "s", "secrets.get", &json!({ "name": "api-key" }))
-                .unwrap_err()
-                .message,
+            handle_secrets_request(
+                &store,
+                "acme-login",
+                "s",
+                "secrets.get",
+                &json!({ "name": "api-key" })
+            )
+            .unwrap_err()
+            .message,
             SecretsError::NotFound.code()
         );
         // Reserved-namespace plugins never get a session at all.
-        let err = handle_secrets_request(&store, "host", "s", "secrets.list", &json!({}))
-            .unwrap_err();
+        let err =
+            handle_secrets_request(&store, "host", "s", "secrets.list", &json!({})).unwrap_err();
         assert_eq!(err.message, SecretsError::Denied.code());
         // Unknown method.
         let err = handle_secrets_request(&store, "acme-login", "s", "secrets.nope", &json!({}))
@@ -1253,7 +1490,10 @@ mod tests {
         assert_eq!(clear["count"], 2);
         assert_eq!(clear["namespace"], "acme-login");
         // Re-clearing an empty namespace is fine and reports zero.
-        assert_eq!(store.clear_namespace("acme-login", "user-action").unwrap(), 0);
+        assert_eq!(
+            store.clear_namespace("acme-login", "user-action").unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1276,7 +1516,10 @@ mod tests {
         let (store, _path) = store_with("oversize");
         let session = store.session("acme-login", "s").unwrap();
         let big = vec![b'x'; MAX_VALUE_BYTES + 1];
-        assert_eq!(session.put("big", &big).unwrap_err(), SecretsError::TooLarge);
+        assert_eq!(
+            session.put("big", &big).unwrap_err(),
+            SecretsError::TooLarge
+        );
     }
 
     #[test]

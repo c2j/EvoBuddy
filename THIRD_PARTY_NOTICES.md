@@ -8,14 +8,27 @@ packages also include the components below. Full license texts are in
 
 | Component | Version | License expression |
 |---|---|---|
+| `aes` | 0.9.4 | MIT OR Apache-2.0 |
 | `agent-client-protocol` | 3.6.0 | Apache-2.0 |
 | `agent-client-protocol-derive` | 3.6.0 | Apache-2.0 |
 | `agent-client-protocol-schema` | 1.13.0 | Apache-2.0 |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT |
 | `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 |
+| `apple-native-keyring-store` | 1.0.3 | MIT OR Apache-2.0 |
+| `async-broadcast` | 0.7.2 | MIT OR Apache-2.0 |
+| `async-channel` | 2.5.0 | Apache-2.0 OR MIT |
+| `async-executor` | 1.14.1 | Apache-2.0 OR MIT |
+| `async-io` | 2.7.0 | Apache-2.0 OR MIT |
+| `async-lock` | 3.5.0 | Apache-2.0 OR MIT |
+| `async-process` | 2.6.0 | Apache-2.0 OR MIT |
+| `async-recursion` | 1.2.0 | MIT OR Apache-2.0 |
+| `async-signal` | 0.2.15 | Apache-2.0 OR MIT |
+| `async-task` | 4.8.0 | Apache-2.0 OR MIT |
+| `async-trait` | 0.1.92 | MIT OR Apache-2.0 |
 | `atk` | 0.19.0 | MIT |
 | `atk-sys` | 0.19.0 | MIT |
+| `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT |
 | `autocfg` | 1.5.1 | Apache-2.0 OR MIT |
 | `base64` | 0.23.1 | MIT OR Apache-2.0 |
 | `bit-set` | 0.8.0 | Apache-2.0 OR MIT |
@@ -23,34 +36,48 @@ packages also include the components below. Full license texts are in
 | `bitflags` | 1.3.2 | MIT/Apache-2.0 |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
+| `block-buffer` | 0.12.3 | MIT OR Apache-2.0 |
+| `block-padding` | 0.4.2 | MIT OR Apache-2.0 |
 | `block2` | 0.6.2 | MIT |
+| `blocking` | 1.7.0 | Apache-2.0 OR MIT |
 | `bs58` | 0.5.1 | MIT/Apache-2.0 |
 | `bstr` | 1.13.1 | MIT OR Apache-2.0 |
 | `bumpalo` | 3.20.3 | MIT OR Apache-2.0 |
+| `byteorder` | 1.5.1 | Unlicense OR MIT |
 | `bytes` | 1.12.1 | MIT |
 | `cairo-rs` | 0.22.9 | MIT |
 | `cairo-sys-rs` | 0.22.9 | MIT |
+| `cbc` | 0.2.1 | MIT OR Apache-2.0 |
 | `cc` | 1.10.0 | MIT OR Apache-2.0 |
 | `cesu8` | 1.1.0 | Apache-2.0/MIT |
 | `cfg-expr` | 0.20.10 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `chrono` | 0.4.45 | MIT OR Apache-2.0 |
+| `cipher` | 0.5.2 | MIT OR Apache-2.0 |
+| `cmov` | 0.5.4 | Apache-2.0 OR MIT |
 | `combine` | 4.6.9 | MIT |
+| `concurrent-queue` | 2.5.0 | Apache-2.0 OR MIT |
+| `const-oid` | 0.10.3 | Apache-2.0 OR MIT |
 | `convert_case` | 0.10.0 | MIT |
 | `cookie` | 0.18.2 | MIT OR Apache-2.0 |
+| `core-foundation` | 0.10.1 | MIT OR Apache-2.0 |
 | `core-foundation` | 0.9.4 | MIT OR Apache-2.0 |
 | `core-foundation-sys` | 0.8.7 | MIT OR Apache-2.0 |
 | `core-graphics` | 0.23.2 | MIT OR Apache-2.0 |
 | `core-graphics-types` | 0.1.3 | MIT OR Apache-2.0 |
 | `core_detect` | 1.0.0 | MIT/Apache-2.0 |
+| `cpubits` | 0.1.1 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
+| `cpufeatures` | 0.3.2 | MIT OR Apache-2.0 |
 | `crossbeam-channel` | 0.5.17 | MIT OR Apache-2.0 |
 | `crossbeam-deque` | 0.8.8 | MIT OR Apache-2.0 |
 | `crossbeam-epoch` | 0.9.21 | MIT OR Apache-2.0 |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 |
 | `crypto-common` | 0.1.7 | MIT OR Apache-2.0 |
+| `crypto-common` | 0.2.2 | MIT OR Apache-2.0 |
 | `cssparser` | 0.37.0 | MPL-2.0 |
 | `cssparser-macros` | 0.7.1 | MPL-2.0 |
+| `ctutils` | 0.4.9 | Apache-2.0 OR MIT |
 | `darling` | 0.24.1 | MIT |
 | `darling_core` | 0.24.1 | MIT |
 | `darling_macro` | 0.24.1 | MIT |
@@ -61,6 +88,7 @@ packages also include the components below. Full license texts are in
 | `derive_more` | 2.1.1 | MIT |
 | `derive_more-impl` | 2.1.1 | MIT |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 |
+| `digest` | 0.11.3 | MIT OR Apache-2.0 |
 | `dirs` | 7.0.0 | MIT OR Apache-2.0 |
 | `dirs-sys` | 0.5.0 | MIT OR Apache-2.0 |
 | `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
@@ -77,7 +105,13 @@ packages also include the components below. Full license texts are in
 | `eb-plugin-ext-loader` | 0.7.42 | MIT |
 | `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | `encoding_rs_io` | 0.1.8 | MIT OR Apache-2.0 |
+| `endi` | 1.1.1 | MIT |
+| `enumflags2` | 0.7.12 | MIT OR Apache-2.0 |
+| `enumflags2_derive` | 0.7.12 | MIT OR Apache-2.0 |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 |
+| `event-listener` | 5.4.2 | Apache-2.0 OR MIT |
+| `event-listener-strategy` | 0.5.4 | Apache-2.0 OR MIT |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT |
 | `field-offset` | 0.3.6 | MIT OR Apache-2.0 |
 | `find-msvc-tools` | 0.1.15 | MIT OR Apache-2.0 |
@@ -120,9 +154,13 @@ packages also include the components below. Full license texts are in
 | `hashbrown` | 0.12.3 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.1 | MIT OR Apache-2.0 |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 |
+| `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
+| `hkdf` | 0.13.0 | MIT OR Apache-2.0 |
+| `hmac` | 0.13.0 | MIT OR Apache-2.0 |
 | `html5ever` | 0.39.0 | MIT OR Apache-2.0 |
 | `http` | 1.5.0 | MIT OR Apache-2.0 |
+| `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 |
 | `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 |
 | `icu_collections` | 2.4.0 | Unicode-3.0 |
@@ -138,6 +176,7 @@ packages also include the components below. Full license texts are in
 | `ignore` | 0.4.34 | Unlicense OR MIT |
 | `indexmap` | 1.9.3 | Apache-2.0 OR MIT |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT |
+| `inout` | 0.2.6 | MIT OR Apache-2.0 |
 | `itoa` | 1.0.18 | MIT OR Apache-2.0 |
 | `jiff` | 0.2.38 | Unlicense OR MIT |
 | `jiff-core` | 0.1.1 | Unlicense OR MIT |
@@ -149,8 +188,10 @@ packages also include the components below. Full license texts are in
 | `jni-sys` | 0.4.1 | MIT OR Apache-2.0 |
 | `jni-sys-macros` | 0.4.1 | MIT OR Apache-2.0 |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 |
+| `keyring-core` | 1.1.0 | MIT OR Apache-2.0 |
 | `libc` | 0.2.190 | MIT OR Apache-2.0 |
 | `libredox` | 0.1.25 | MIT |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `litemap` | 0.8.3 | Unicode-3.0 |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
 | `log` | 0.4.34 | MIT OR Apache-2.0 |
@@ -162,7 +203,13 @@ packages also include the components below. Full license texts are in
 | `ndk` | 0.9.0 | MIT OR Apache-2.0 |
 | `ndk-sys` | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | `new_debug_unreachable` | 1.0.6 | MIT |
+| `num` | 0.4.3 | MIT OR Apache-2.0 |
+| `num-bigint` | 0.4.8 | MIT OR Apache-2.0 |
+| `num-complex` | 0.4.6 | MIT OR Apache-2.0 |
 | `num-conv` | 0.2.2 | MIT OR Apache-2.0 |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 |
+| `num-iter` | 0.1.46 | MIT OR Apache-2.0 |
+| `num-rational` | 0.4.2 | MIT OR Apache-2.0 |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
 | `num_enum` | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | `num_enum_derive` | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
@@ -186,6 +233,7 @@ packages also include the components below. Full license texts are in
 | `objc2-web-kit` | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 |
 | `option-ext` | 0.2.0 | MPL-2.0 |
+| `ordered-stream` | 0.2.0 | MIT OR Apache-2.0 |
 | `pango` | 0.22.9 | MIT |
 | `pango-sys` | 0.22.9 | MIT |
 | `parking` | 2.2.1 | Apache-2.0 OR MIT |
@@ -200,7 +248,9 @@ packages also include the components below. Full license texts are in
 | `pin-project` | 1.1.13 | Apache-2.0 OR MIT |
 | `pin-project-internal` | 1.1.13 | Apache-2.0 OR MIT |
 | `pin-project-lite` | 0.2.17 | Apache-2.0 OR MIT |
+| `piper` | 0.2.5 | MIT OR Apache-2.0 |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |
+| `polling` | 3.12.0 | Apache-2.0 OR MIT |
 | `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT |
 | `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT |
 | `potential_utf` | 0.1.6 | Unicode-3.0 |
@@ -215,28 +265,36 @@ packages also include the components below. Full license texts are in
 | `redox_users` | 0.5.3 | MIT |
 | `ref-cast` | 1.0.27 | MIT OR Apache-2.0 |
 | `ref-cast-impl` | 1.0.27 | MIT OR Apache-2.0 |
+| `regex` | 1.13.1 | MIT OR Apache-2.0 |
 | `regex-automata` | 0.4.18 | MIT OR Apache-2.0 |
 | `regex-syntax` | 0.8.11 | MIT OR Apache-2.0 |
 | `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 |
 | `rutis` | 0.11.0 | MIT |
 | `same-file` | 1.0.6 | Unlicense/MIT |
 | `schemars` | 0.9.0 | MIT |
 | `schemars` | 1.2.3 | MIT |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 |
+| `secret-service` | 5.2.0 | MIT OR Apache-2.0 |
+| `security-framework` | 3.7.0 | MIT OR Apache-2.0 |
+| `security-framework-sys` | 2.17.0 | MIT OR Apache-2.0 |
 | `selectors` | 0.38.0 | MPL-2.0 |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
+| `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
 | `serde_spanned` | 1.1.2 | MIT OR Apache-2.0 |
 | `serde_with` | 3.24.0 | MIT OR Apache-2.0 |
 | `serde_with_macros` | 3.24.0 | MIT OR Apache-2.0 |
 | `servo_arc` | 0.4.3 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 |
+| `signal-hook-registry` | 1.4.9 | MIT OR Apache-2.0 |
 | `simdutf8` | 0.1.5 | MIT OR Apache-2.0 |
 | `siphasher` | 1.0.4 | MIT OR Apache-2.0 |
 | `slab` | 0.4.12 | MIT |
@@ -253,6 +311,7 @@ packages also include the components below. Full license texts are in
 | `system-deps` | 9.0.0 | MIT OR Apache-2.0 |
 | `tao-macros` | 0.1.4 | MIT OR Apache-2.0 |
 | `target-lexicon` | 0.13.5 | Apache-2.0 WITH LLVM-exception |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 |
 | `tendril` | 0.5.1 | MIT OR Apache-2.0 |
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 |
@@ -275,6 +334,7 @@ packages also include the components below. Full license texts are in
 | `tracing-attributes` | 0.1.31 | MIT |
 | `tracing-core` | 0.1.36 | MIT |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |
+| `uds_windows` | 1.2.1 | MIT |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 |
@@ -301,10 +361,13 @@ packages also include the components below. Full license texts are in
 | `windows-future` | 0.3.2 | MIT OR Apache-2.0 |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 |
+| `windows-link` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
+| `windows-native-keyring-store` | 1.1.0 | MIT OR Apache-2.0 |
 | `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 |
+| `windows-sys` | 0.101.0 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.45.0 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
 | `windows-targets` | 0.42.2 | MIT OR Apache-2.0 |
@@ -323,12 +386,21 @@ packages also include the components below. Full license texts are in
 | `wry` | 0.57.1 | Apache-2.0 OR MIT |
 | `yoke` | 0.8.4 | Unicode-3.0 |
 | `yoke-derive` | 0.8.4 | Unicode-3.0 |
+| `zbus` | 5.19.0 | MIT |
+| `zbus-secret-service-keyring-store` | 1.0.1 | MIT OR Apache-2.0 |
+| `zbus_macros` | 5.19.0 | MIT |
+| `zbus_names` | 4.3.5 | MIT |
+| `zcheapstr` | 1.4.0 | MIT |
 | `zerofrom` | 0.1.8 | Unicode-3.0 |
 | `zerofrom-derive` | 0.1.8 | Unicode-3.0 |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT |
 | `zerotrie` | 0.2.5 | Unicode-3.0 |
 | `zerovec` | 0.11.9 | Unicode-3.0 |
 | `zerovec-derive` | 0.11.7 | Unicode-3.0 |
 | `zmij` | 1.0.23 | MIT |
+| `zvariant` | 5.15.1 | MIT |
+| `zvariant_derive` | 5.15.1 | MIT |
+| `zvariant_utils` | 4.2.0 | MIT |
 
 ## Preview page (CodeMirror, bundled)
 
