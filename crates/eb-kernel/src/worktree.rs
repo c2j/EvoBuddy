@@ -560,6 +560,46 @@ fn delete_branch_at_tip(
     )))
 }
 
+/// Result of reconciling a `Reclaimed` record's branch on owner restart.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimedBranchOutcome {
+    /// The branch is gone; nothing to do.
+    Absent,
+    /// A base-only branch recreated after the CAS delete was removed.
+    Deleted,
+    /// A surviving branch was kept (unmerged work or concurrent movement).
+    Retained(String),
+}
+
+/// Reconcile a `Reclaimed` record whose branch was recreated after the
+/// cleanup CAS delete by a surviving in-flight writer. A base-only orphan is
+/// removed with the same expected-tip CAS; a branch carrying commits (or that
+/// moves during deletion) is kept and reported.
+pub(crate) fn reconcile_reclaimed_branch(
+    root: &Path,
+    record: &WorktreeRecord,
+) -> Result<ReclaimedBranchOutcome, String> {
+    validate_record(root, record)?;
+    match check_branch_base(&record.repo_root, &record.branch, &record.base_commit)? {
+        BranchCheck::Missing => Ok(ReclaimedBranchOutcome::Absent),
+        BranchCheck::Unmerged(commits) => Ok(ReclaimedBranchOutcome::Retained(format!(
+            "branch {} reappeared after reclaim with {commits} unmerged commit(s)",
+            record.branch
+        ))),
+        BranchCheck::BaseOnly(tip) => match delete_branch_at_tip(
+            &record.repo_root,
+            &record.branch,
+            &tip,
+        )? {
+            BranchDelete::Deleted => Ok(ReclaimedBranchOutcome::Deleted),
+            BranchDelete::Retained(reason) => Ok(ReclaimedBranchOutcome::Retained(format!(
+                "branch {} reappeared after reclaim and changed during cleanup: {reason}",
+                record.branch
+            ))),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

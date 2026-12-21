@@ -33,8 +33,16 @@ fn rand_suffix(entropy: u64, tick: u64) -> u64 {
 /// fallback so ids stay collision-resistant across processes.
 fn rand16() -> u64 {
     let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let entropy = random_u64().unwrap_or_else(fallback_entropy);
+    let entropy = entropy_source();
     rand_suffix(entropy, tick)
+}
+
+fn entropy_source() -> u64 {
+    #[cfg(test)]
+    if std::env::var_os("EB_KERNEL_RAND_TEST_FALLBACK").is_some() {
+        return fallback_entropy();
+    }
+    random_u64().unwrap_or_else(fallback_entropy)
 }
 
 #[cfg(unix)]
@@ -67,15 +75,37 @@ fn random_u64() -> Option<u64> {
 /// caller's counter. Process id stays out so a seeded derivation is stable
 /// across processes.
 fn fallback_entropy() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let probe = 0u8;
-    let stack = std::hint::black_box(&probe) as *const u8 as u64;
+    let nanos = fallback_nanos();
+    let stack = fallback_stack_address();
     (nanos as u64)
         ^ ((nanos >> 64) as u64).rotate_left(29)
         ^ stack.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn fallback_nanos() -> u128 {
+    #[cfg(test)]
+    if let Some(nanos) = std::env::var("EB_KERNEL_RAND_TEST_NANOS")
+        .ok()
+        .and_then(|value| value.parse::<u128>().ok())
+    {
+        return nanos;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn fallback_stack_address() -> u64 {
+    #[cfg(test)]
+    if let Some(stack) = std::env::var("EB_KERNEL_RAND_TEST_STACK")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return stack;
+    }
+    let probe = 0u8;
+    std::hint::black_box(&probe) as *const u8 as u64
 }
 
 pub(crate) fn rand_pub() -> u64 {
@@ -196,19 +226,18 @@ mod tests {
         );
     }
 
-    /// The random suffix must carry no process id: with an injected seed two
-    /// different processes derive the same suffix. A child of this test binary
-    /// plays the second process so the pids really differ.
+    /// The production random entry must carry no process id. Two child
+    /// processes run the real `rand16` -> `fallback_entropy` path with the
+    /// same clock/stack inputs; if either production function mixes in the
+    /// pid, their outputs diverge.
     #[test]
     fn random_suffix_carries_no_process_id() {
         const TEST: &str = "id::tests::random_suffix_carries_no_process_id";
-        const SEED: &str = "1700000000123456789:7";
-        if let Ok(seed) = std::env::var("EB_KERNEL_RAND_SEED") {
-            let mut parts = seed.split(':');
-            let entropy = parts.next().unwrap().parse::<u64>().unwrap();
-            let tick = parts.next().unwrap().parse::<u64>().unwrap();
+        const NANOS: &str = "1700000000123456789";
+        const STACK: &str = "123456789";
+        if std::env::var_os("EB_KERNEL_RAND_TEST_FALLBACK").is_some() {
             println!("RAND_PID={}", std::process::id());
-            println!("RAND_SUFFIX={:016x}", rand_suffix(entropy, tick));
+            println!("RAND_SUFFIX={:016x}", rand16());
             return;
         }
 
@@ -217,10 +246,16 @@ mod tests {
         for _ in 0..6 {
             let out = std::process::Command::new(&exe)
                 .args(["--exact", TEST, "--nocapture"])
-                .env("EB_KERNEL_RAND_SEED", SEED)
+                .env("EB_KERNEL_RAND_TEST_FALLBACK", "1")
+                .env("EB_KERNEL_RAND_TEST_NANOS", NANOS)
+                .env("EB_KERNEL_RAND_TEST_STACK", STACK)
                 .output()
                 .expect("the child test binary runs");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let text = String::from_utf8_lossy(&out.stdout);
             let field = |key: &str| {
                 text.lines()
@@ -242,16 +277,24 @@ mod tests {
             assert_eq!(suffix, &first.1, "pid {pid} derived another suffix: {seen:?}");
         }
 
-        let (entropy, tick) = (1_700_000_000_123_456_789u64, 7u64);
-        assert_eq!(format!("{:016x}", rand_suffix(entropy, tick)), first.1);
+        let nanos: u128 = NANOS.parse().unwrap();
+        let stack: u64 = STACK.parse().unwrap();
+        let entropy = (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(29)
+            ^ stack.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert_eq!(
+            format!("{:016x}", rand_suffix(entropy, 0)),
+            first.1,
+            "the child must have used the production fallback entropy path"
+        );
         assert_ne!(
-            rand_suffix(entropy, tick + 1),
-            rand_suffix(entropy, tick),
+            rand_suffix(entropy, 1),
+            rand_suffix(entropy, 0),
             "the counter must still separate two ids"
         );
         assert_ne!(
-            rand_suffix(entropy.wrapping_add(1), tick),
-            rand_suffix(entropy, tick),
+            rand_suffix(entropy.wrapping_add(1), 0),
+            rand_suffix(entropy, 0),
             "a different seed must derive another suffix"
         );
         // Production ids still differ and stay well-formed.

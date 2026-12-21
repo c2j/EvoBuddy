@@ -2324,6 +2324,56 @@ impl Kernel {
         }
     }
 
+    /// Reclaimed records whose branch reappeared after the cleanup CAS delete
+    /// (a surviving in-flight writer): a base-only orphan is removed with the
+    /// same expected-tip CAS; a branch carrying unmerged work is kept and
+    /// surfaced as Retained with a reason and a `WorktreeReleased` event.
+    fn reconcile_reclaimed_worktree_branches(&self) {
+        let reclaimed: Vec<WorktreeRecord> = self.with_store(|s| {
+            s.state
+                .worktrees
+                .iter()
+                .filter(|w| w.status == WorktreeStatus::Reclaimed)
+                .cloned()
+                .collect()
+        });
+        if reclaimed.is_empty() {
+            return;
+        }
+        let root = self.worktree_root();
+        let _ops = self.inner.worktree_ops.lock().unwrap();
+        for record in reclaimed {
+            let outcome = match worktree::reconcile_reclaimed_branch(&root, &record) {
+                Ok(outcome) => outcome,
+                Err(_) => continue,
+            };
+            let worktree::ReclaimedBranchOutcome::Retained(reason) = outcome else {
+                continue;
+            };
+            {
+                let mut store = self.inner.store.lock().unwrap();
+                let Some(entry) = store.worktree_mut(&record.id) else {
+                    continue;
+                };
+                if entry.status != WorktreeStatus::Reclaimed {
+                    continue;
+                }
+                entry.status = WorktreeStatus::Retained;
+                entry.retained_reason = Some(reason.clone());
+                entry.released_at_ms = Some(now_ms());
+                if store.persist().is_err() {
+                    continue;
+                }
+            }
+            let _ = self.emit(KernelEvent::WorktreeReleased {
+                worktree: record.id.clone(),
+                task: record.task.clone(),
+                reclaimed: false,
+                reason: Some(reason),
+            });
+        }
+    }
+
     /// Run the safety-checked cleanup and persist the resulting record.
     fn run_cleanup_locked(&self, record: &WorktreeRecord) -> Result<WorktreeRecord, KernelError> {
         let root = self.worktree_root();
@@ -4254,6 +4304,7 @@ impl Kernel {
             for task in release_tasks {
                 self.maybe_release_worktrees_for_task(&task);
             }
+            self.reconcile_reclaimed_worktree_branches();
         }
         // W2/W3: a spawn may have happened before the crash, so every factory
         // gets a chance to reap its orphans (default: nothing).

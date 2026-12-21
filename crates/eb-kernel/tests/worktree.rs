@@ -963,3 +963,225 @@ exec \"$REAL\" \"$@\"\n",
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// Recreate the kernel branch after a clean reclaim deleted it, optionally
+/// adding an unmerged commit on top of the base.
+fn recreate_kernel_branch(repo: &Path, branch: &str, base: &str, with_commit: bool) -> String {
+    let branch_ref = format!("refs/heads/{branch}");
+    git_ok(repo, &["update-ref", &branch_ref, base]);
+    if !with_commit {
+        return base.to_string();
+    }
+    let tree = git_ok(repo, &["rev-parse", &format!("{base}^{{tree}}")])
+        .trim()
+        .to_string();
+    let commit = git_ok(
+        repo,
+        &[
+            "-c",
+            "user.email=probe@invalid",
+            "-c",
+            "user.name=Probe",
+            "commit-tree",
+            &tree,
+            "-p",
+            base,
+            "-m",
+            "reappeared work",
+        ],
+    )
+    .trim()
+    .to_string();
+    git_ok(repo, &["update-ref", &branch_ref, &commit, base]);
+    commit
+}
+
+#[test]
+fn reconcile_cleans_a_reclaimed_branch_recreated_by_a_surviving_writer() {
+    let (k, ctl, _task, rec, data, repo) = shim_repo("recon-base");
+    let reclaimed = k.reclaim_worktree(&ctl, &rec.id).unwrap();
+    assert_eq!(reclaimed.status, WorktreeStatus::Reclaimed);
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    assert!(!git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+        .status
+        .success());
+
+    // A surviving process recreates the branch after the cleanup CAS delete.
+    recreate_kernel_branch(&repo, &rec.branch, &rec.base_commit, false);
+    assert!(git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+        .status
+        .success());
+
+    drop(ctl);
+    k.shutdown();
+    drop(k);
+
+    let f2 = Arc::new(FakeFactory::new(caps()));
+    let k = Kernel::open(&data, vec![f2], config(DirPolicy::Reject)).unwrap();
+    assert!(
+        !git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .status
+            .success(),
+        "reconcile must remove a base-only branch recreated after reclaim"
+    );
+    let record = k.worktree(&rec.id).expect("record kept");
+    assert_eq!(record.status, WorktreeStatus::Reclaimed);
+    assert!(!record.path.exists());
+    k.shutdown();
+    drop(k);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn reconcile_alerts_on_a_reclaimed_branch_recreated_with_unmerged_commits() {
+    let (k, ctl, _task, rec, data, repo) = shim_repo("recon-unmerged");
+    let reclaimed = k.reclaim_worktree(&ctl, &rec.id).unwrap();
+    assert_eq!(reclaimed.status, WorktreeStatus::Reclaimed);
+    let injected = recreate_kernel_branch(&repo, &rec.branch, &rec.base_commit, true);
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+
+    drop(ctl);
+    k.shutdown();
+    drop(k);
+
+    let f2 = Arc::new(FakeFactory::new(caps()));
+    let k = Kernel::open(&data, vec![f2], config(DirPolicy::Reject)).unwrap();
+    assert!(
+        git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .status
+            .success(),
+        "unmerged work on the recreated branch must be preserved"
+    );
+    assert_eq!(
+        git_ok(&repo, &["rev-parse", &format!("{branch_ref}^{{commit}}")]).trim(),
+        injected
+    );
+    assert!(git(&repo, &["merge-base", "--is-ancestor", &injected, &branch_ref])
+        .status
+        .success());
+    let record = k.worktree(&rec.id).expect("record kept");
+    assert_eq!(record.status, WorktreeStatus::Retained);
+    assert!(
+        record
+            .retained_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("reappeared") && r.contains("unmerged")),
+        "{:?}",
+        record.retained_reason
+    );
+    let alerts = k
+        .events_since(EventCursor(0))
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                &e.event,
+                KernelEvent::WorktreeReleased {
+                    worktree,
+                    task,
+                    reclaimed: false,
+                    reason: Some(reason),
+                } if *worktree == rec.id
+                    && *task == rec.task
+                    && reason.contains("reappeared")
+            )
+        })
+        .count();
+    assert_eq!(alerts, 1, "reconcile must surface one alert event");
+    k.shutdown();
+    drop(k);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// The shim moves the recreated branch to a new commit between the check and
+/// the delete. Expected-tip CAS (`update-ref -d <ref> <tip>`) must refuse and
+/// keep the new commit; a plain `branch -D` would destroy it.
+#[test]
+fn reconcile_branch_cleanup_uses_expected_tip_cas() {
+    let _guard = SHIM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (k, ctl, _task, rec, data, repo) = shim_repo("recon-cas");
+    let reclaimed = k.reclaim_worktree(&ctl, &rec.id).unwrap();
+    assert_eq!(reclaimed.status, WorktreeStatus::Reclaimed);
+    recreate_kernel_branch(&repo, &rec.branch, &rec.base_commit, false);
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    drop(ctl);
+    k.shutdown();
+    drop(k);
+
+    let shim_dir = tmpdir("recon-cas-shim");
+    let marker = shim_dir.join("injected.sha");
+    let real = real_git().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/bash\n\
+REAL='{real}'\n\
+BRANCH_REF=\"refs/heads/$EB_RECON_BRANCH\"\n\
+if [ -n \"$EB_RECON_REPO\" ] && [ \"$2\" = \"$EB_RECON_REPO\" ]; then\n\
+  HIT=0\n\
+  if [ \"$3\" = \"update-ref\" ] && [ \"$4\" = \"-d\" ] && [ \"$5\" = \"$BRANCH_REF\" ]; then HIT=1; fi\n\
+  if [ \"$3\" = \"branch\" ] && [ \"$5\" = \"$EB_RECON_BRANCH\" ]; then\n\
+    if [ \"$4\" = \"-D\" ] || [ \"$4\" = \"-d\" ] || [ \"$4\" = \"--delete\" ]; then HIT=1; fi\n\
+  fi\n\
+  if [ \"$3\" = \"branch\" ] && [ \"$5\" = \"$BRANCH_REF\" ]; then\n\
+    if [ \"$4\" = \"-D\" ] || [ \"$4\" = \"-d\" ] || [ \"$4\" = \"--delete\" ]; then HIT=1; fi\n\
+  fi\n\
+  if [ \"$HIT\" = \"1\" ]; then\n\
+    OLD=$(\"$REAL\" -C \"$EB_RECON_REPO\" rev-parse \"$BRANCH_REF\") || exit 1\n\
+    TREE=$(\"$REAL\" -C \"$EB_RECON_REPO\" rev-parse \"$OLD^{{tree}}\") || exit 1\n\
+    NEW=$(\"$REAL\" -C \"$EB_RECON_REPO\" -c user.email=probe@invalid -c user.name=Probe commit-tree \"$TREE\" -p \"$OLD\" -m injected-during-reconcile) || exit 1\n\
+    \"$REAL\" -C \"$EB_RECON_REPO\" update-ref \"$BRANCH_REF\" \"$NEW\" \"$OLD\" || exit 1\n\
+    printf '%s' \"$NEW\" > \"$EB_RECON_MARKER\"\n\
+  fi\n\
+fi\n\
+exec \"$REAL\" \"$@\"\n",
+        real = real,
+    );
+    write_shim(&shim_dir, &script);
+    let env = ShimEnv::apply(
+        &shim_dir,
+        &[
+            ("EB_RECON_REPO", rec.repo_root.to_string_lossy().into_owned()),
+            ("EB_RECON_BRANCH", rec.branch.clone()),
+            ("EB_RECON_MARKER", marker.to_string_lossy().into_owned()),
+        ],
+    );
+    let f2 = Arc::new(FakeFactory::new(caps()));
+    let k = Kernel::open(&data, vec![f2], config(DirPolicy::Reject)).unwrap();
+    drop(env);
+
+    let injected = std::fs::read_to_string(&marker)
+        .expect("the shim must have moved the branch during reconcile cleanup")
+        .trim()
+        .to_string();
+    assert!(
+        git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            .status
+            .success(),
+        "a branch moved during reconcile cleanup must survive"
+    );
+    assert!(
+        git(&repo, &["merge-base", "--is-ancestor", &injected, &branch_ref])
+            .status
+            .success(),
+        "injected commit {injected} must stay reachable from {branch_ref}"
+    );
+    let record = k.worktree(&rec.id).expect("record kept");
+    assert_eq!(record.status, WorktreeStatus::Retained);
+    assert!(
+        record
+            .retained_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("changed after verification")),
+        "{:?}",
+        record.retained_reason
+    );
+    assert!(has_event(&k, |e| matches!(
+        e,
+        KernelEvent::WorktreeReleased { worktree, reclaimed: false, .. } if *worktree == rec.id
+    )));
+    k.shutdown();
+    drop(k);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&shim_dir);
+}
