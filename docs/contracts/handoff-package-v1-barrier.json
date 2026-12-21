@@ -1,0 +1,415 @@
+{
+  "contract": "eb-handoff.package.v1",
+  "contract_version": 1,
+  "status": "final",
+  "scope": "EvoBuddy handoff writer/unpacker + barrier capture contract consumed by EvoRemote Runner",
+  "anchors": [
+    "EvoRemote docs/14-production-plan.md rev 3.2 @ fb392f5 §2 gap 4, §6",
+    "EvoRemote docs/01-architecture.md §5.2, §5.3",
+    "EvoPlugin-Spec PR#9 §6.7, PR#10 registry",
+    "EvoBuddy #62 eb-handoff security baseline"
+  ],
+  "package_schema_version": 1,
+  "archive": {
+    "magic_ascii": "EBHOFF01",
+    "format_version": 1,
+    "header_layout": [
+      {
+        "field": "magic",
+        "bytes": 8,
+        "encoding": "ascii EBHOFF01"
+      },
+      {
+        "field": "format_version",
+        "bytes": 4,
+        "encoding": "u32 big-endian, must equal 1"
+      },
+      {
+        "field": "manifest_len",
+        "bytes": 8,
+        "encoding": "u64 big-endian, must be <= 64 MiB"
+      }
+    ],
+    "manifest_encoding": "JSON UTF-8, serde deny_unknown_fields on every struct, canonicalized before hashing",
+    "manifest_canonicalization": [
+      "handoff.files sorted by (path, sha256, size, executable)",
+      "handoff.deleted_paths sorted",
+      "categories sorted by canonical category order (task_state, provider_state, workspace, policy, secret_refs, artifacts, events)",
+      "category files sorted by (path, sha256, size, executable)"
+    ],
+    "manifest_digest_algorithm": "sha256 of canonical JSON bytes, rendered as sha256:<64 lowercase hex>",
+    "payload_layout": "raw file bytes concatenated in ascending archive-path byte order; sizes and hashes come from manifest entries; no per-entry headers",
+    "payload_paths": {
+      "workspace_files": "workspace/<handoff file logical path>",
+      "category_files": "<category>/<payload file> as listed in CategoryRecord.files",
+      "required_metadata_files": {
+        "task_state": [
+          "task_state/task.json"
+        ],
+        "provider_state": [
+          "provider_state/meta.json",
+          "provider_state/checkpoint.bin"
+        ],
+        "policy": [
+          "policy/policy.json"
+        ],
+        "events": [
+          "events/segment.json"
+        ],
+        "secret_refs": [
+          "secret_refs/secret_refs.json"
+        ],
+        "artifacts": [
+          "artifacts/artifacts.json"
+        ]
+      }
+    },
+    "limits": {
+      "manifest_bytes": 67108864,
+      "category_metadata_bytes": 16777216,
+      "stream_chunk_bytes": 65536,
+      "default_validation_limits": {
+        "max_files": 100000,
+        "max_file_size": 4294967296,
+        "max_total_size": 68719476736
+      }
+    },
+    "fail_closed": [
+      "unknown magic, unknown format_version, truncated header/manifest/payload, trailing bytes after last entry",
+      "unknown fields in manifest or payload structs",
+      "unknown category names",
+      "size/hash mismatch against manifest entry"
+    ]
+  },
+  "capture_id": {
+    "name": "capture_id",
+    "format": "cap_<32 lowercase hex characters>",
+    "regex": "^cap_[0-9a-f]{32}$",
+    "entropy_bits": 128,
+    "issuer": "barrier orchestrator only (single issuer per barrier)",
+    "generation": "cryptographically random 16 bytes rendered as lowercase hex with cap_ prefix",
+    "lifetime": "one barrier; never reused across barriers or captures",
+    "prohibited": [
+      "packer or category producers inventing or mutating capture_id",
+      "reusing a capture_id for a later capture",
+      "attaching a new capture_id to old data (no retroactive relabeling)"
+    ],
+    "issuance_api": {
+      "issue": "eb_handoff::CaptureIdIssuer::issue() -> Result<CaptureId, BarrierError> (getrandom 16 bytes -> cap_ + 32 lowercase hex)",
+      "parse": "eb_handoff::CaptureId::parse(value) -> Result<CaptureId, BarrierError> (validates ^cap_[0-9a-f]{32}$)",
+      "session_binding": "eb_handoff::BarrierSession::begin(capture_id: CaptureId, limits: ValidationLimits) -> BarrierSession",
+      "internal_generation_public": false,
+      "authority": "the barrier orchestrator supplies the CaptureId; BarrierSession never mints an identifier and uses the supplied value verbatim in the barrier record and all three bindings"
+    }
+  },
+  "capture_order": [
+    {
+      "category": "events",
+      "capture_seq": 0,
+      "required": true
+    },
+    {
+      "category": "provider_state",
+      "capture_seq": 1,
+      "required": true
+    },
+    {
+      "category": "workspace",
+      "capture_seq": 2,
+      "required": true
+    }
+  ],
+  "barrier_record": {
+    "fields": [
+      "capture_id",
+      "events",
+      "provider_state",
+      "workspace"
+    ],
+    "events_binding": [
+      "capture_id",
+      "capture_seq",
+      "content_sha256",
+      "coverage.from",
+      "coverage.to"
+    ],
+    "provider_state_binding": [
+      "capture_id",
+      "capture_seq",
+      "content_sha256",
+      "event_cursor"
+    ],
+    "workspace_binding": [
+      "capture_id",
+      "capture_seq",
+      "content_sha256"
+    ],
+    "content_sha256_definition": "category_digest: sha256 of canonical JSON {category, files sorted and NFC-normalized, deleted_paths sorted and NFC-normalized}; workspace uses handoff.files + handoff.deleted_paths; other categories use CategoryRecord.files",
+    "invariants": [
+      "BarrierRecord.capture_id and all three binding capture_ids are identical and match ^cap_[0-9a-f]{32}$",
+      "capture_seq is fixed: events=0, provider_state=1, workspace=2",
+      "barrier.events.content_sha256 == events category digest",
+      "barrier.provider_state.content_sha256 == provider_state category digest",
+      "barrier.workspace.content_sha256 == workspace category digest (derived from embedded HandoffManifest files + deleted_paths)",
+      "events coverage [from, to) is closed: from <= to, events cover seq from..to exactly with no gaps/duplicates",
+      "provider_state.event_cursor == events.coverage.to; provider meta provider_event_cursor == same cursor",
+      "an explicitly empty event segment (explicit_empty=true, from==to, events=[]) is still captured with the same capture_id and bound like a non-empty segment",
+      "no executable recovery state may pass validation merely because individual category hashes match; the three-way barrier binding, fixed order, closed coverage and provider cursor alignment are jointly required"
+    ],
+    "capture_flow_rules": [
+      "Events must be captured first; provider state second; workspace last (root must be quiescent with no writers)",
+      "capture_provider_state rejects provider_event_cursor < events.coverage.to with ProviderStateStale and > with ProviderStateAhead; the session stays at the provider stage so the orchestrator can refresh and retry after the same orchestrator-issued capture_id",
+      "capture_workspace preflights workspace forms: regular files only; rejects symlinks, hardlinks (nlink > 1), special files, non-portable paths, .git path components, .gitmodules, git-lfs pointer payloads and special permission bits (setuid/setgid/sticky) before sealing",
+      "capture_workspace snapshots ObjectIdentity (dev/ino/btime/Linux generation) after collecting content hashes; the writer reopens with O_NOFOLLOW, verifies object identity and observed-missing history, streams and re-verifies content hash/size, and aborts on any change",
+      "a SealedBarrier can only be produced by a completed BarrierSession begun with an orchestrator-supplied CaptureId; write_package accepts only SealedBarrier, so callers cannot supply labels for old data"
+    ],
+    "workspace_identity": {
+      "identity_fields": [
+        "dev",
+        "ino",
+        "created (btime when the platform provides it)",
+        "generation (Linux FS_IOC_GETVERSION when the filesystem supports it)"
+      ],
+      "observed_missing_history": "SealedBarrier records each logical path observed absent (ENOENT or symlink) at write_package reopen time; a path with observed-missing history is rejected as SourceChanged even if a file reappears with matching identity",
+      "excluded_from_identity": [
+        "size",
+        "mtime"
+      ],
+      "rules": [
+        "object identity identifies the filesystem object; content size/mtime changes are new content versions caught by exact size and SHA-256 verification, not by substituting content metadata for object identity",
+        "writer reopens with O_NOFOLLOW, compares ObjectIdentity and nlink, streams bytes, re-verifies size/hash and post-read ObjectIdentity; any mismatch or observed missing aborts with SourceChanged/WorkspaceChanged and deletes the temp archive",
+        "Linux ext4 can reuse an inode immediately after delete/recreate with coarse btime/mtime unchanged; inode generation (FS_IOC_GETVERSION) distinguishes the reused object; where the ioctl is unsupported (e.g. tmpfs) generation is None and remaining identity fields plus observed-missing history apply"
+      ]
+    }
+  },
+  "categories": [
+    {
+      "name": "task_state",
+      "disposition": "required",
+      "payload": "task_state/task.json",
+      "authority": "desktop task state whitelist export (gap 1 quiescence orchestrator)",
+      "missing_behavior": "reject import",
+      "contents": "goal, constraints, plan, current stage, completed work, remaining work, recent user instruction"
+    },
+    {
+      "name": "provider_state",
+      "disposition": "required",
+      "payloads": [
+        "provider_state/meta.json",
+        "provider_state/checkpoint.bin"
+      ],
+      "authority": "docs/11 provider adapter session_portability export",
+      "missing_behavior": "reject import",
+      "contents": "provider checkpoint slice + meta with schema_version, provider_event_cursor, provider_revision"
+    },
+    {
+      "name": "workspace",
+      "disposition": "required",
+      "authority": "gap 1 consistency snapshot after quiescence",
+      "missing_behavior": "reject import",
+      "contents": "regular files snapshot (workspace/<logical path>) with executable bit and deleted path records, encoded in embedded HandoffManifest; no Git metadata, worktrees, submodules, LFS contents, symlinks, hardlinks, special files or ACLs/ownership/xattrs/timestamps"
+    },
+    {
+      "name": "policy",
+      "disposition": "required",
+      "payload": "policy/policy.json",
+      "authority": "desktop per-task policy; Controller validates digest on import",
+      "missing_behavior": "reject import",
+      "contents": "tool class allowlist, path prefixes, resource limits, network egress allowlist, re-approval scopes"
+    },
+    {
+      "name": "secret_refs",
+      "disposition": "optional",
+      "payload": "secret_refs/secret_refs.json",
+      "authority": "source packer generates references; server resolves and injects values (references only, never secret values)",
+      "missing_behavior": "no injected credentials; task may enter WaitingApproval/Blocked",
+      "contents": "array of {name, provider} references without values"
+    },
+    {
+      "name": "artifacts",
+      "disposition": "optional",
+      "payload": "artifacts/artifacts.json",
+      "authority": "docs/11 artifact manifest",
+      "missing_behavior": "empty artifacts is legal",
+      "contents": "array of {logical_path, size, sha256, source}"
+    },
+    {
+      "name": "events",
+      "disposition": "required",
+      "payload": "events/segment.json",
+      "authority": "source event stream export captured under barrier (durability barrier)",
+      "missing_behavior": "reject import unless an explicit empty segment declaration is present",
+      "contents": "schema_version, coverage [from,to), explicit_empty, events; tool_call events carry tool_call_id, tool_class, exit_status, effect_confirmed, retry_allowed; effect_confirmed=false => NeedsReview; retry_allowed=false => never auto-replay"
+    },
+    {
+      "name": "process_handles",
+      "disposition": "rejected",
+      "authority": "not portable across container/runner boundary",
+      "missing_behavior": "presence rejects import"
+    },
+    {
+      "name": "approval_responder",
+      "disposition": "rejected",
+      "authority": "not portable across container/runner boundary",
+      "missing_behavior": "presence rejects import"
+    },
+    {
+      "name": "open_socket",
+      "disposition": "rejected",
+      "authority": "not portable across container/runner boundary",
+      "missing_behavior": "presence rejects import"
+    },
+    {
+      "name": "home",
+      "disposition": "rejected",
+      "authority": "not portable across container/runner boundary",
+      "missing_behavior": "presence rejects import"
+    }
+  ],
+  "rejected_contents": [
+    "PID and process handles",
+    "approval responder",
+    "open sockets",
+    "HOME environment/path state"
+  ],
+  "events_replaces_tool_ledger": {
+    "tool_call_fields": [
+      "tool_call_id",
+      "tool_class",
+      "exit_status",
+      "effect_confirmed",
+      "retry_allowed"
+    ],
+    "rules": [
+      "every event has seq contiguous from coverage.from",
+      "kind=tool_call requires all five fields; non-tool_call events must not carry them",
+      "effect_confirmed=false produces ReviewNotice::EffectUnconfirmed => NeedsReview on import",
+      "retry_allowed=false produces ReviewNotice::RetryDisallowed; never auto-replay",
+      "empty events with explicit_empty=false is rejected"
+    ]
+  },
+  "import_checks": [
+    "manifest schema_version == package_schema_version and handoff.validate(limits)",
+    "archive header/version/manifest length bounds before parsing",
+    "structural pre-materialization validation: manifest.validate(limits) checks categories table (required present, rejected absent, duplicates absent), path validation/NFC/case collisions, size/count limits, category digests, barrier hashes, capture_id equality/format, capture order, barrier coverage and barrier provider cursor alignment; this runs on the manifest prefix before any payload byte is consumed or written",
+    "payload streaming: entries are streamed at 64 KiB and checked against manifest size and sha256; trailing bytes rejected; unpack_package materializes each entry into staging during this phase",
+    "semantic payload validation: task_state, policy, events + review notices, provider metadata cursor == events.coverage.to, optional secret refs/artifacts; runs only after the full payload stream, so unpack_package may already have materialized files when a semantic payload error is returned and staging must be discarded by the caller; verify_package writes nothing",
+    "unpacking into staging on Unix uses openat-style directory anchoring from / (or cwd for relative paths): every staging and payload path component is opened with O_DIRECTORY|O_NOFOLLOW, created via mkdirat 0700, and any symlink component or non-directory ancestor is rejected; staging emptiness is checked through the opened directory fd (fdopendir); files are created with openat(O_CREAT|O_EXCL|O_NOFOLLOW, 0600); callers must pass a canonical staging path without symlink ancestors (e.g. resolve /var or /tmp aliases on macOS)"
+  ],
+  "misalignment_probes": [
+    {
+      "name": "all_hashes_valid_provider_data_stale_at_capture",
+      "scenario": "provider export is delayed; provider meta cursor lags events coverage.to",
+      "expected": "capture_provider_state fails with ProviderStateStale and no SealedBarrier/write succeeds despite all category hashes later matching"
+    },
+    {
+      "name": "all_hashes_valid_provider_cursor_stale_in_manifest",
+      "scenario": "tampered/handwritten package keeps capture_id equal and recomputes workspace/provider/events category digests + barrier hashes, but provider binding event_cursor or provider_state/meta.json provider_event_cursor is < events.coverage.to",
+      "expected": "PackageManifest::validate / verify_package rejects with ProviderStateStale (or BarrierHashMismatch if hashes were not recomputed); never accepts despite matching hashes"
+    },
+    {
+      "name": "all_hashes_valid_events_interval_gap",
+      "scenario": "events coverage [from,to) has a seq gap or coverage does not match barrier coverage while all three category hashes are valid",
+      "expected": "reject with EventSequenceMismatch or BarrierCoverageMismatch"
+    },
+    {
+      "name": "all_hashes_valid_capture_id_missing_or_mismatched",
+      "scenario": "one binding has a different/absent capture_id while hashes are correct",
+      "expected": "reject with InvalidCaptureId or BarrierCaptureIdMismatch"
+    },
+    {
+      "name": "all_hashes_valid_capture_order_tampered",
+      "scenario": "capture_seq values swapped while hashes and capture_id are correct",
+      "expected": "reject with BarrierCaptureOrder"
+    },
+    {
+      "name": "all_hashes_valid_explicit_empty_events_not_bound",
+      "scenario": "no events exist; sender omits explicit_empty or binds different capture_id / coverage",
+      "expected": "reject with MissingExplicitEmptyDeclaration, UnexpectedExplicitEmpty, or barrier mismatch"
+    }
+  ],
+  "consumer_obligations": {
+    "evoremote_runner": [
+      "implement barrier orchestrator issuing capture_id (CaptureIdIssuer::issue or CaptureId::parse of an externally issued value) and pass CaptureId to BarrierSession::begin; enforce Events -> ProviderState -> Workspace order after single-writer quiescence",
+      "wait until event segment is durable and provider state has persisted through events.coverage.to before provider capture",
+      "bind workspace snapshot and provider slice to the same capture_id in barrier record",
+      "validate package manifest structurally and verify archive payloads before admitting executable state; reject missing required categories and any rejected category",
+      "compute and verify category digests and barrier hashes; require capture_id consistency, fixed capture order, closed coverage and provider cursor alignment",
+      "treat import failure for misalignment as NeedsReview/block, never resume executable state on individual hash match alone; discard staging on any unpack error",
+      "on Unix pass a canonical staging path with no symlink ancestors; do not pre-create a symlink parent for staging",
+      "reject unsupported workspace forms (Git worktree/submodule/LFS/symlink/hardlink/special files/special bits) at capture time; v1 does not transport Git history or LFS contents"
+    ]
+  },
+  "workspace_forms": {
+    "accepted": [
+      "regular files (any non-zero content, empty file allowed) with executable bit represented as executable bool; receiver materializes 0600 or 0700",
+      "deleted logical paths recorded in handoff.deleted_paths with no payload entry",
+      "empty workspace with files=[] and deleted_paths=[]"
+    ],
+    "normalized": [
+      "logical paths are UTF-8, NFC-normalized for digest/collision checks, /-separated; legal POSIX backslash bytes in file names are preserved and never rewritten to /",
+      "only the executable bit is encoded; other permission bits are not represented",
+      "timestamps, ownership, ACLs and extended attributes are not encoded"
+    ],
+    "rejected_preflight": [
+      {
+        "form": "symlink",
+        "error": "CollectionError::UnsupportedEntry (BarrierError::WorkspaceCollection)"
+      },
+      {
+        "form": "hardlink (nlink > 1)",
+        "error": "CollectionError::UnsupportedEntry (BarrierError::WorkspaceCollection)"
+      },
+      {
+        "form": "FIFO/socket/device or other special file",
+        "error": "CollectionError::UnsupportedEntry (BarrierError::WorkspaceCollection)"
+      },
+      {
+        "form": "non-portable or unsafe path (absolute, traversal, control chars, Windows reserved/trailing dot-space, non-UTF8, NFC/case collision, file/dir conflict)",
+        "error": "CollectionError::Validation / ValidationError / BarrierError::WorkspaceCollection"
+      },
+      {
+        "form": "Git worktree or submodule metadata (.git path component or .gitmodules file)",
+        "error": "BarrierError::UnsupportedWorkspaceForm"
+      },
+      {
+        "form": "Git LFS pointer payload (starts with \"version https://git-lfs.github.com/spec/v1\")",
+        "error": "BarrierError::UnsupportedWorkspaceForm"
+      },
+      {
+        "form": "special permission bits (setuid/setgid/sticky, mode & 0o7000)",
+        "error": "BarrierError::UnsupportedWorkspaceForm"
+      }
+    ],
+    "not_encoded_in_v1": [
+      "Git worktrees, submodule repositories, .git object store/history, branches and reflogs",
+      "Git LFS objects (pointers are rejected preflight and never dereferenced)",
+      "symlinks, hardlinks, device/FIFO/socket entries",
+      "ownership, ACLs, xattrs, timestamps and non-executable permission bits"
+    ]
+  },
+  "validation_phases": {
+    "structural_pre_materialization": {
+      "when": "after reading the bounded manifest prefix, before consuming payload bytes or creating files",
+      "checks": [
+        "archive magic/version/manifest length",
+        "manifest schema and limits",
+        "category table/dispositions",
+        "paths/NFC/case collisions",
+        "category digests and barrier bindings/hashes/order/capture_id",
+        "barrier coverage and provider event_cursor alignment"
+      ]
+    },
+    "payload_semantic_post_stream": {
+      "when": "after all payload entries are streamed and size/sha256/trailing-byte checks pass",
+      "checks": [
+        "task_state validation",
+        "policy validation",
+        "events segment validation and ReviewNotice generation",
+        "provider_state/meta.json provider_event_cursor == events.coverage.to (ProviderStateStale/Ahead)",
+        "optional secret_refs/artifacts validation"
+      ],
+      "staging_caveat": "unpack_package writes payload entries to staging during streaming; if semantic payload validation fails (for example a stale provider_state/meta.json cursor while every manifest hash is valid), the error is returned after materialization and the caller must discard the staging directory. verify_package performs the same rejection without touching disk."
+    }
+  }
+}
