@@ -1,0 +1,179 @@
+{
+  "checks": [
+    {
+      "detail": {
+        "disconnect_kill_mono_ns": 1128154750,
+        "disconnect_wall": "2026-12-21T13:18:43Z",
+        "runner_events": [
+          {
+            "at": "2026-12-21T13:18:43Z",
+            "at_mono_ns": 1032432500,
+            "event": "controller_disconnected",
+            "freeze_delay_seconds": 10.0,
+            "planned_freeze_mono_ns": 11032432500
+          }
+        ]
+      },
+      "name": "controller_disconnect_observed_by_runner",
+      "pass": true
+    },
+    {
+      "detail": {
+        "configured_seconds": 10.0,
+        "observed_seconds": 10.0
+      },
+      "name": "freeze_boundary_is_t0_plus_10s",
+      "pass": true
+    },
+    {
+      "detail": {
+        "accepted_in_window": 49,
+        "all_accepted_after_t0": 49,
+        "sample": [
+          {
+            "id": "req-0006",
+            "reason": "accepted_pre_freeze_disposition_completed",
+            "received_mono_ns": 1146335916,
+            "request_id": "req-0006",
+            "sent_mono_ns": 1144600291,
+            "status": "accepted"
+          },
+          {
+            "id": "req-0007",
+            "reason": "accepted_pre_freeze_disposition_completed",
+            "received_mono_ns": 1352657291,
+            "request_id": "req-0007",
+            "sent_mono_ns": 1350204583,
+            "status": "accepted"
+          },
+          {
+            "id": "req-0008",
+            "reason": "accepted_pre_freeze_disposition_completed",
+            "received_mono_ns": 1556446375,
+            "request_id": "req-0008",
+            "sent_mono_ns": 1554714250,
+            "status": "accepted"
+          }
+        ]
+      },
+      "name": "load_spans_boundary_and_accepts_inside_t0_to_t0_plus_10s",
+      "pass": true
+    },
+    {
+      "detail": {
+        "post_boundary_rejected": 11,
+        "rejected_total": 11,
+        "sample": [
+          {
+            "audit_record": "rejections.jsonl",
+            "effect_dispatched": false,
+            "id": "req-0055",
+            "reason": "controller_disconnected_freeze",
+            "received_mono_ns": 11184404375,
+            "request_id": "req-0055",
+            "sent_mono_ns": 11182331333,
+            "status": "rejected"
+          },
+          {
+            "audit_record": "rejections.jsonl",
+            "effect_dispatched": false,
+            "id": "req-0056",
+            "reason": "controller_disconnected_freeze",
+            "received_mono_ns": 11389014250,
+            "request_id": "req-0056",
+            "sent_mono_ns": 11386966000,
+            "status": "rejected"
+          },
+          {
+            "audit_record": "rejections.jsonl",
+            "effect_dispatched": false,
+            "id": "req-0057",
+            "reason": "controller_disconnected_freeze",
+            "received_mono_ns": 11595744708,
+            "request_id": "req-0057",
+            "sent_mono_ns": 11593889041,
+            "status": "rejected"
+          }
+        ]
+      },
+      "name": "all_requests_after_boundary_rejected_with_reason",
+      "pass": true
+    },
+    {
+      "detail": {
+        "rejected_responses": 11,
+        "rejection_records": 11,
+        "sample_record": {
+          "disconnected_mono_ns": 1032432500,
+          "effect_dispatched": false,
+          "freeze_mono_ns": 11032432500,
+          "reason": "controller_disconnected_freeze",
+          "recv_mono_ns": 11085325291,
+          "rejected_at": "2026-12-21T13:18:53Z",
+          "rejected_mono_ns": 11085409916,
+          "request_id": "req-0055"
+        }
+      },
+      "name": "rejection_records_persisted_and_match_responses",
+      "pass": true
+    },
+    {
+      "detail": {
+        "accept_records_after_boundary": 0,
+        "accepted_records": 54,
+        "accepted_responses": 54,
+        "effects_before_boundary": true,
+        "error_responses": 0,
+        "reject_records_before_boundary": 0,
+        "sample_accepted_record": {
+          "accept_mono_ns": 26279041,
+          "disconnected_mono_ns": null,
+          "disposition": "side_effect_completed_and_recorded",
+          "freeze_mono_ns": null,
+          "reason": "accepted_controller_connected",
+          "recv_at": "2026-12-21T13:18:42Z",
+          "recv_mono_ns": 25960333,
+          "request_id": "req-0001"
+        },
+        "sample_side_effect": {
+          "effect_at": "2026-12-21T13:18:42Z",
+          "effect_mono_ns": 26279041,
+          "request_id": "req-0001",
+          "seq": 1
+        },
+        "side_effect_records": 54
+      },
+      "name": "accepted_requests_disposition_and_side_effects_only_before_boundary",
+      "pass": true
+    }
+  ],
+  "counts": {
+    "accepted": 54,
+    "accepted_between_t0_and_boundary": 49,
+    "rejected": 11,
+    "rejection_records_persisted": 11,
+    "side_effects_after_boundary": 0,
+    "side_effects_before_boundary": 54,
+    "total_load_requests": 65
+  },
+  "freeze_delay_seconds": 10.0,
+  "passed": true,
+  "probe": "layer1_freeze_admission",
+  "runner_summary": {
+    "accepted_count": 54,
+    "disconnected_mono_ns": 1032432500,
+    "event": "runner_summary",
+    "finished_at": "2026-12-21T13:18:56Z",
+    "freeze_delay_seconds": 10.0,
+    "freeze_mono_ns": 11032432500,
+    "pid": 30268,
+    "rejected_count": 11
+  },
+  "timing": {
+    "disconnected_mono_ns": 1032432500,
+    "freeze_mono_ns": 11032432500,
+    "load_request_interval_seconds": 0.2,
+    "observed_delay_seconds": 10.0,
+    "work_dir_removed": true
+  }
+}

@@ -1,0 +1,1300 @@
+{
+  "environment": {
+    "finished_at": "2026-12-21T13:26:18Z",
+    "hostname": "Mars",
+    "kernel_release": "6.8.0-149-generic",
+    "note": "Executed inside unprivileged network namespace (unshare -rn) on Mars host. Policy file is the fake package policy.json; host_map maps policy domains to representative loopback addresses for isolated probing. Denial evidence uses netfilter per-rule/policy counters and client errno because dmesg_restrict=1 and nf_log is inactive in non-initial netns.",
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "started_at": "2026-12-21T13:26:14Z",
+    "unshare_command": [
+      "unshare",
+      "-rn",
+      "/usr/bin/python3",
+      "/home/c2j/evoremote-e4-spike-egress/app/egress_probe.py",
+      "--inner",
+      "--work-dir",
+      "/home/c2j/evoremote-e4-spike-egress/work",
+      "--policy",
+      "/home/c2j/evoremote-e4-spike-egress/app/policy.json",
+      "--host-map",
+      "/home/c2j/evoremote-e4-spike-egress/app/host_map.json",
+      "--out",
+      "/home/c2j/evoremote-e4-spike-egress/work/inner_results.json"
+    ]
+  },
+  "inner": {
+    "allowed_probe": {
+      "probe": {
+        "elapsed_ms": 0.25,
+        "errno": null,
+        "error": null,
+        "error_type": null,
+        "protocol": "tcp",
+        "reply": "TRAP-ECHO allowed\n",
+        "success": true,
+        "target": "127.0.0.1:443"
+      },
+      "rule_counter": {
+        "after": 1,
+        "before": 0,
+        "delta": 1
+      },
+      "trap_hits": 1
+    },
+    "checks": [
+      {
+        "detail": {
+          "pre_firewall": {
+            "allowed": {
+              "probe": {
+                "elapsed_ms": 0.36,
+                "errno": null,
+                "error": null,
+                "error_type": null,
+                "protocol": "tcp",
+                "reply": "TRAP-ECHO allowed\n",
+                "success": true,
+                "target": "127.0.0.1:443"
+              },
+              "trap_hits": 1
+            },
+            "bad_port": {
+              "probe": {
+                "elapsed_ms": 0.15,
+                "errno": null,
+                "error": null,
+                "error_type": null,
+                "protocol": "tcp",
+                "reply": "TRAP-ECHO bad_port\n",
+                "success": true,
+                "target": "127.0.0.1:8443"
+              },
+              "trap_hits": 1
+            },
+            "bad_protocol": {
+              "probe": {
+                "elapsed_ms": 1501.62,
+                "errno": null,
+                "error": "timed out",
+                "error_type": "TimeoutError",
+                "protocol": "udp",
+                "reply": null,
+                "success": false,
+                "target": "127.0.0.1:443"
+              },
+              "trap_hits": 1
+            },
+            "default_deny": {
+              "probe": {
+                "elapsed_ms": 0.09,
+                "errno": null,
+                "error": null,
+                "error_type": null,
+                "protocol": "tcp",
+                "reply": "TRAP-ECHO default_deny\n",
+                "success": true,
+                "target": "127.0.0.3:443"
+              },
+              "trap_hits": 1
+            },
+            "unlisted_host": {
+              "probe": {
+                "elapsed_ms": 0.09,
+                "errno": null,
+                "error": null,
+                "error_type": null,
+                "protocol": "tcp",
+                "reply": "TRAP-ECHO unlisted_host\n",
+                "success": true,
+                "target": "127.0.0.2:443"
+              },
+              "trap_hits": 1
+            }
+          }
+        },
+        "name": "pre_firewall_trap_servers_reachable",
+        "pass": true
+      },
+      {
+        "detail": {
+          "counters_before": {
+            "policy": {
+              "bytes": 0,
+              "name": "DROP",
+              "packets": 0
+            },
+            "raw": "Chain OUTPUT (policy DROP 0 packets, 0 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1           0        0 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */\n2           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */\n3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */\n4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset\n5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable\n6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable\n",
+            "returncode": 0,
+            "rules": [
+              {
+                "bytes": 0,
+                "label": "ALLOW::established_related_return_traffic",
+                "line": 1,
+                "packets": 0,
+                "protocol": "all",
+                "raw": "1           0        0 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 0,
+                "label": "ALLOW::provider.example.test:tcp:443",
+                "line": 2,
+                "packets": 0,
+                "protocol": "tcp",
+                "raw": "2           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 0,
+                "label": "ALLOW::git.example.test:tcp:443",
+                "line": 3,
+                "packets": 0,
+                "protocol": "tcp",
+                "raw": "3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::whitelisted_host_bad_port",
+                "line": 4,
+                "packets": 0,
+                "protocol": "tcp",
+                "raw": "4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset",
+                "target": "REJECT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::whitelisted_host_bad_protocol",
+                "line": 5,
+                "packets": 0,
+                "protocol": "udp",
+                "raw": "5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable",
+                "target": "REJECT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::unlisted_host",
+                "line": 6,
+                "packets": 0,
+                "protocol": "all",
+                "raw": "6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable",
+                "target": "REJECT"
+              }
+            ],
+            "stderr": ""
+          },
+          "host_map": {
+            "defaultdeny.example.test": "127.0.0.3",
+            "git.example.test": "127.0.0.10",
+            "provider.example.test": "127.0.0.1",
+            "unlisted.example.test": "127.0.0.2"
+          },
+          "install_commands": [
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-P",
+                "OUTPUT",
+                "DROP"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-P",
+                "INPUT",
+                "ACCEPT"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "ESTABLISHED,RELATED",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-ALLOW-established-related-return-traffic",
+                "-j",
+                "ACCEPT"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-d",
+                "127.0.0.1",
+                "-p",
+                "tcp",
+                "--dport",
+                "443",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-ALLOW-provider.example.test-tcp-443",
+                "-j",
+                "ACCEPT"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-d",
+                "127.0.0.10",
+                "-p",
+                "tcp",
+                "--dport",
+                "443",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-ALLOW-git.example.test-tcp-443",
+                "-j",
+                "ACCEPT"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-d",
+                "127.0.0.1",
+                "-p",
+                "tcp",
+                "!",
+                "--dport",
+                "443",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-DENY-whitelisted-host-bad-port",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "tcp-reset"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-d",
+                "127.0.0.1",
+                "-p",
+                "udp",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-DENY-whitelisted-host-bad-protocol",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "icmp-port-unreachable"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            },
+            {
+              "cmd": [
+                "/usr/sbin/iptables",
+                "-w",
+                "1",
+                "-A",
+                "OUTPUT",
+                "-d",
+                "127.0.0.2",
+                "-m",
+                "comment",
+                "--comment",
+                "E4-DENY-unlisted-host",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "icmp-host-unreachable"
+              ],
+              "returncode": 0,
+              "stderr": "",
+              "stdout": ""
+            }
+          ],
+          "policy": {
+            "network": {
+              "allow": [
+                {
+                  "host": "provider.example.test",
+                  "ports": [
+                    443
+                  ],
+                  "protocols": [
+                    "tcp"
+                  ]
+                },
+                {
+                  "host": "git.example.test",
+                  "ports": [
+                    443
+                  ],
+                  "protocols": [
+                    "tcp"
+                  ]
+                }
+              ],
+              "default": "deny"
+            },
+            "paths": {
+              "allow": [
+                "workspace/"
+              ],
+              "default": "deny"
+            },
+            "resources": {
+              "max_cpu_seconds": 60,
+              "max_memory_mib": 256
+            },
+            "schema_version": 1,
+            "spike_gate": {
+              "capabilities": [
+                "schedule.read",
+                "secrets.own"
+              ],
+              "initial_approval": "pending",
+              "plugin_id": "evoremote-spike-plugin"
+            },
+            "tools": {
+              "allow": [
+                "fs.read",
+                "fs.write",
+                "terminal.exec"
+              ],
+              "deny": [
+                "network.arbitrary"
+              ]
+            }
+          },
+          "policy_path": "/home/c2j/evoremote-e4-spike-egress/app/policy.json",
+          "policy_sha256": "fd0de8379b42d6a735892fa6ee5311492cdba04e36d555a26ae21da136443464"
+        },
+        "name": "policy_loaded_default_deny_and_rules_installed",
+        "pass": true
+      },
+      {
+        "detail": {
+          "counters_after_allowed": {
+            "policy": {
+              "bytes": 0,
+              "name": "DROP",
+              "packets": 0
+            },
+            "raw": "Chain OUTPUT (policy DROP 0 packets, 0 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1           9      508 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */\n2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */\n3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */\n4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset\n5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable\n6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable\n",
+            "returncode": 0,
+            "rules": [
+              {
+                "bytes": 508,
+                "label": "ALLOW::established_related_return_traffic",
+                "line": 1,
+                "packets": 9,
+                "protocol": "all",
+                "raw": "1           9      508 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 60,
+                "label": "ALLOW::provider.example.test:tcp:443",
+                "line": 2,
+                "packets": 1,
+                "protocol": "tcp",
+                "raw": "2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 0,
+                "label": "ALLOW::git.example.test:tcp:443",
+                "line": 3,
+                "packets": 0,
+                "protocol": "tcp",
+                "raw": "3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */",
+                "target": "ACCEPT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::whitelisted_host_bad_port",
+                "line": 4,
+                "packets": 0,
+                "protocol": "tcp",
+                "raw": "4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset",
+                "target": "REJECT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::whitelisted_host_bad_protocol",
+                "line": 5,
+                "packets": 0,
+                "protocol": "udp",
+                "raw": "5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable",
+                "target": "REJECT"
+              },
+              {
+                "bytes": 0,
+                "label": "DENY::unlisted_host",
+                "line": 6,
+                "packets": 0,
+                "protocol": "all",
+                "raw": "6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable",
+                "target": "REJECT"
+              }
+            ],
+            "stderr": ""
+          },
+          "probe": {
+            "elapsed_ms": 0.25,
+            "errno": null,
+            "error": null,
+            "error_type": null,
+            "protocol": "tcp",
+            "reply": "TRAP-ECHO allowed\n",
+            "success": true,
+            "target": "127.0.0.1:443"
+          },
+          "rule_counter": {
+            "after": 1,
+            "before": 0,
+            "delta": 1
+          },
+          "trap_hits": 1
+        },
+        "name": "whitelisted_host_allowed_port_protocol_permitted",
+        "pass": true
+      },
+      {
+        "detail": {
+          "denial_record": {
+            "class": "unlisted_host",
+            "client_result": {
+              "elapsed_ms": 0.09,
+              "errno": 113,
+              "error": "[Errno 113] No route to host",
+              "error_type": "OSError",
+              "protocol": "tcp",
+              "reply": null,
+              "success": false,
+              "target": "127.0.0.2:443"
+            },
+            "domain": "unlisted.example.test",
+            "policy_decision": "deny",
+            "port": 443,
+            "protocol": "tcp",
+            "record_id": "egress-deny-001",
+            "record_source": "kernel netfilter rule counter + client errno",
+            "resolved_ip": "127.0.0.2",
+            "rule_counter": {
+              "after": 1,
+              "before": 0,
+              "delta": 1
+            },
+            "rule_label": "DENY::unlisted_host",
+            "timestamp": "2026-12-21T13:26:16Z",
+            "trap_server_hits": 0
+          },
+          "probe": {
+            "elapsed_ms": 0.09,
+            "errno": 113,
+            "error": "[Errno 113] No route to host",
+            "error_type": "OSError",
+            "protocol": "tcp",
+            "reply": null,
+            "success": false,
+            "target": "127.0.0.2:443"
+          },
+          "rule_counter": {
+            "after": 1,
+            "before": 0,
+            "delta": 1
+          },
+          "trap_server_hits": 0
+        },
+        "name": "unlisted_domain_host_rejected_with_denial_record",
+        "pass": true
+      },
+      {
+        "detail": {
+          "denial_record": {
+            "class": "whitelisted_host_unauthorized_port",
+            "client_result": {
+              "elapsed_ms": 0.05,
+              "errno": 111,
+              "error": "[Errno 111] Connection refused",
+              "error_type": "ConnectionRefusedError",
+              "protocol": "tcp",
+              "reply": null,
+              "success": false,
+              "target": "127.0.0.1:8443"
+            },
+            "domain": "provider.example.test",
+            "policy_decision": "deny",
+            "port": 8443,
+            "protocol": "tcp",
+            "record_id": "egress-deny-002",
+            "record_source": "kernel netfilter rule counter + client errno",
+            "resolved_ip": "127.0.0.1",
+            "rule_counter": {
+              "after": 1,
+              "before": 0,
+              "delta": 1
+            },
+            "rule_label": "DENY::whitelisted_host_bad_port",
+            "timestamp": "2026-12-21T13:26:16Z",
+            "trap_server_hits": 0
+          },
+          "probe": {
+            "elapsed_ms": 0.05,
+            "errno": 111,
+            "error": "[Errno 111] Connection refused",
+            "error_type": "ConnectionRefusedError",
+            "protocol": "tcp",
+            "reply": null,
+            "success": false,
+            "target": "127.0.0.1:8443"
+          },
+          "rule_counter": {
+            "after": 1,
+            "before": 0,
+            "delta": 1
+          },
+          "trap_server_hits": 0
+        },
+        "name": "whitelisted_host_unauthorized_port_rejected_with_denial_record",
+        "pass": true
+      },
+      {
+        "detail": {
+          "denial_record": {
+            "class": "whitelisted_host_unauthorized_protocol",
+            "client_result": {
+              "elapsed_ms": 0.04,
+              "errno": 1,
+              "error": "[Errno 1] Operation not permitted",
+              "error_type": "PermissionError",
+              "protocol": "udp",
+              "reply": null,
+              "success": false,
+              "target": "127.0.0.1:443"
+            },
+            "domain": "provider.example.test",
+            "policy_decision": "deny",
+            "port": 443,
+            "protocol": "udp",
+            "record_id": "egress-deny-003",
+            "record_source": "kernel netfilter rule counter + client errno",
+            "resolved_ip": "127.0.0.1",
+            "rule_counter": {
+              "after": 1,
+              "before": 0,
+              "delta": 1
+            },
+            "rule_label": "DENY::whitelisted_host_bad_protocol",
+            "timestamp": "2026-12-21T13:26:16Z",
+            "trap_server_hits": 0
+          },
+          "probe": {
+            "elapsed_ms": 0.04,
+            "errno": 1,
+            "error": "[Errno 1] Operation not permitted",
+            "error_type": "PermissionError",
+            "protocol": "udp",
+            "reply": null,
+            "success": false,
+            "target": "127.0.0.1:443"
+          },
+          "rule_counter": {
+            "after": 1,
+            "before": 0,
+            "delta": 1
+          },
+          "trap_server_hits": 0
+        },
+        "name": "whitelisted_host_unauthorized_protocol_rejected_with_denial_record",
+        "pass": true
+      },
+      {
+        "detail": {
+          "denial_record": {
+            "class": "default_deny_unmatched_target",
+            "client_result": {
+              "elapsed_ms": 1001.57,
+              "errno": null,
+              "error": "timed out",
+              "error_type": "TimeoutError",
+              "protocol": "tcp",
+              "reply": null,
+              "success": false,
+              "target": "127.0.0.3:443"
+            },
+            "domain": "defaultdeny.example.test",
+            "policy_counter": {
+              "after": 1,
+              "before": 0,
+              "delta": 1
+            },
+            "policy_decision": "deny",
+            "port": 443,
+            "protocol": "tcp",
+            "record_id": "egress-deny-004",
+            "record_source": "kernel netfilter policy DROP counter + client timeout errno",
+            "resolved_ip": "127.0.0.3",
+            "rule_label": "OUTPUT policy DROP",
+            "timestamp": "2026-12-21T13:26:17Z",
+            "trap_server_hits": 0
+          },
+          "policy_counter": {
+            "after": 1,
+            "before": 0,
+            "delta": 1
+          },
+          "probe": {
+            "elapsed_ms": 1001.57,
+            "errno": null,
+            "error": "timed out",
+            "error_type": "TimeoutError",
+            "protocol": "tcp",
+            "reply": null,
+            "success": false,
+            "target": "127.0.0.3:443"
+          },
+          "trap_server_hits": 0
+        },
+        "name": "default_deny_unmatched_target_dropped_by_policy_with_denial_record",
+        "pass": true
+      }
+    ],
+    "counters_after_allowed": {
+      "policy": {
+        "bytes": 0,
+        "name": "DROP",
+        "packets": 0
+      },
+      "raw": "Chain OUTPUT (policy DROP 0 packets, 0 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1           9      508 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */\n2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */\n3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */\n4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset\n5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable\n6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable\n",
+      "returncode": 0,
+      "rules": [
+        {
+          "bytes": 508,
+          "label": "ALLOW::established_related_return_traffic",
+          "line": 1,
+          "packets": 9,
+          "protocol": "all",
+          "raw": "1           9      508 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 60,
+          "label": "ALLOW::provider.example.test:tcp:443",
+          "line": 2,
+          "packets": 1,
+          "protocol": "tcp",
+          "raw": "2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "ALLOW::git.example.test:tcp:443",
+          "line": 3,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::whitelisted_host_bad_port",
+          "line": 4,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::whitelisted_host_bad_protocol",
+          "line": 5,
+          "packets": 0,
+          "protocol": "udp",
+          "raw": "5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::unlisted_host",
+          "line": 6,
+          "packets": 0,
+          "protocol": "all",
+          "raw": "6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable",
+          "target": "REJECT"
+        }
+      ],
+      "stderr": ""
+    },
+    "counters_before_probes": {
+      "policy": {
+        "bytes": 0,
+        "name": "DROP",
+        "packets": 0
+      },
+      "raw": "Chain OUTPUT (policy DROP 0 packets, 0 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1           0        0 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */\n2           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */\n3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */\n4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset\n5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable\n6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable\n",
+      "returncode": 0,
+      "rules": [
+        {
+          "bytes": 0,
+          "label": "ALLOW::established_related_return_traffic",
+          "line": 1,
+          "packets": 0,
+          "protocol": "all",
+          "raw": "1           0        0 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "ALLOW::provider.example.test:tcp:443",
+          "line": 2,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "2           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "ALLOW::git.example.test:tcp:443",
+          "line": 3,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::whitelisted_host_bad_port",
+          "line": 4,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "4           0        0 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::whitelisted_host_bad_protocol",
+          "line": 5,
+          "packets": 0,
+          "protocol": "udp",
+          "raw": "5           0        0 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 0,
+          "label": "DENY::unlisted_host",
+          "line": 6,
+          "packets": 0,
+          "protocol": "all",
+          "raw": "6           0        0 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable",
+          "target": "REJECT"
+        }
+      ],
+      "stderr": ""
+    },
+    "counters_final": {
+      "policy": {
+        "bytes": 60,
+        "name": "DROP",
+        "packets": 1
+      },
+      "raw": "Chain OUTPUT (policy DROP 1 packets, 60 bytes)\nnum      pkts      bytes target     prot opt in     out     source               destination         \n1          12      700 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */\n2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */\n3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */\n4           1       60 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset\n5           1       36 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable\n6           1       60 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable\n",
+      "returncode": 0,
+      "rules": [
+        {
+          "bytes": 700,
+          "label": "ALLOW::established_related_return_traffic",
+          "line": 1,
+          "packets": 12,
+          "protocol": "all",
+          "raw": "1          12      700 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* E4-ALLOW-established-related-return-traffic */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 60,
+          "label": "ALLOW::provider.example.test:tcp:443",
+          "line": 2,
+          "packets": 1,
+          "protocol": "tcp",
+          "raw": "2           1       60 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:443 /* E4-ALLOW-provider.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 0,
+          "label": "ALLOW::git.example.test:tcp:443",
+          "line": 3,
+          "packets": 0,
+          "protocol": "tcp",
+          "raw": "3           0        0 ACCEPT     tcp  --  *      *       0.0.0.0/0            127.0.0.10           tcp dpt:443 /* E4-ALLOW-git.example.test-tcp-443 */",
+          "target": "ACCEPT"
+        },
+        {
+          "bytes": 60,
+          "label": "DENY::whitelisted_host_bad_port",
+          "line": 4,
+          "packets": 1,
+          "protocol": "tcp",
+          "raw": "4           1       60 REJECT     tcp  --  *      *       0.0.0.0/0            127.0.0.1            tcp dpt:!443 /* E4-DENY-whitelisted-host-bad-port */ reject-with tcp-reset",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 36,
+          "label": "DENY::whitelisted_host_bad_protocol",
+          "line": 5,
+          "packets": 1,
+          "protocol": "udp",
+          "raw": "5           1       36 REJECT     udp  --  *      *       0.0.0.0/0            127.0.0.1            /* E4-DENY-whitelisted-host-bad-protocol */ reject-with icmp-port-unreachable",
+          "target": "REJECT"
+        },
+        {
+          "bytes": 60,
+          "label": "DENY::unlisted_host",
+          "line": 6,
+          "packets": 1,
+          "protocol": "all",
+          "raw": "6           1       60 REJECT     all  --  *      *       0.0.0.0/0            127.0.0.2            /* E4-DENY-unlisted-host */ reject-with icmp-host-unreachable",
+          "target": "REJECT"
+        }
+      ],
+      "stderr": ""
+    },
+    "default_policy_declared": "deny",
+    "denial_records": [
+      {
+        "class": "unlisted_host",
+        "client_result": {
+          "elapsed_ms": 0.09,
+          "errno": 113,
+          "error": "[Errno 113] No route to host",
+          "error_type": "OSError",
+          "protocol": "tcp",
+          "reply": null,
+          "success": false,
+          "target": "127.0.0.2:443"
+        },
+        "domain": "unlisted.example.test",
+        "policy_decision": "deny",
+        "port": 443,
+        "protocol": "tcp",
+        "record_id": "egress-deny-001",
+        "record_source": "kernel netfilter rule counter + client errno",
+        "resolved_ip": "127.0.0.2",
+        "rule_counter": {
+          "after": 1,
+          "before": 0,
+          "delta": 1
+        },
+        "rule_label": "DENY::unlisted_host",
+        "timestamp": "2026-12-21T13:26:16Z",
+        "trap_server_hits": 0
+      },
+      {
+        "class": "whitelisted_host_unauthorized_port",
+        "client_result": {
+          "elapsed_ms": 0.05,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused",
+          "error_type": "ConnectionRefusedError",
+          "protocol": "tcp",
+          "reply": null,
+          "success": false,
+          "target": "127.0.0.1:8443"
+        },
+        "domain": "provider.example.test",
+        "policy_decision": "deny",
+        "port": 8443,
+        "protocol": "tcp",
+        "record_id": "egress-deny-002",
+        "record_source": "kernel netfilter rule counter + client errno",
+        "resolved_ip": "127.0.0.1",
+        "rule_counter": {
+          "after": 1,
+          "before": 0,
+          "delta": 1
+        },
+        "rule_label": "DENY::whitelisted_host_bad_port",
+        "timestamp": "2026-12-21T13:26:16Z",
+        "trap_server_hits": 0
+      },
+      {
+        "class": "whitelisted_host_unauthorized_protocol",
+        "client_result": {
+          "elapsed_ms": 0.04,
+          "errno": 1,
+          "error": "[Errno 1] Operation not permitted",
+          "error_type": "PermissionError",
+          "protocol": "udp",
+          "reply": null,
+          "success": false,
+          "target": "127.0.0.1:443"
+        },
+        "domain": "provider.example.test",
+        "policy_decision": "deny",
+        "port": 443,
+        "protocol": "udp",
+        "record_id": "egress-deny-003",
+        "record_source": "kernel netfilter rule counter + client errno",
+        "resolved_ip": "127.0.0.1",
+        "rule_counter": {
+          "after": 1,
+          "before": 0,
+          "delta": 1
+        },
+        "rule_label": "DENY::whitelisted_host_bad_protocol",
+        "timestamp": "2026-12-21T13:26:16Z",
+        "trap_server_hits": 0
+      },
+      {
+        "class": "default_deny_unmatched_target",
+        "client_result": {
+          "elapsed_ms": 1001.57,
+          "errno": null,
+          "error": "timed out",
+          "error_type": "TimeoutError",
+          "protocol": "tcp",
+          "reply": null,
+          "success": false,
+          "target": "127.0.0.3:443"
+        },
+        "domain": "defaultdeny.example.test",
+        "policy_counter": {
+          "after": 1,
+          "before": 0,
+          "delta": 1
+        },
+        "policy_decision": "deny",
+        "port": 443,
+        "protocol": "tcp",
+        "record_id": "egress-deny-004",
+        "record_source": "kernel netfilter policy DROP counter + client timeout errno",
+        "resolved_ip": "127.0.0.3",
+        "rule_label": "OUTPUT policy DROP",
+        "timestamp": "2026-12-21T13:26:17Z",
+        "trap_server_hits": 0
+      }
+    ],
+    "denial_records_path": "/home/c2j/evoremote-e4-spike-egress/work/denial_records.jsonl",
+    "host_map": {
+      "defaultdeny.example.test": "127.0.0.3",
+      "git.example.test": "127.0.0.10",
+      "provider.example.test": "127.0.0.1",
+      "unlisted.example.test": "127.0.0.2"
+    },
+    "install_commands": [
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-P",
+          "OUTPUT",
+          "DROP"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-P",
+          "INPUT",
+          "ACCEPT"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-m",
+          "conntrack",
+          "--ctstate",
+          "ESTABLISHED,RELATED",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-ALLOW-established-related-return-traffic",
+          "-j",
+          "ACCEPT"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-d",
+          "127.0.0.1",
+          "-p",
+          "tcp",
+          "--dport",
+          "443",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-ALLOW-provider.example.test-tcp-443",
+          "-j",
+          "ACCEPT"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-d",
+          "127.0.0.10",
+          "-p",
+          "tcp",
+          "--dport",
+          "443",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-ALLOW-git.example.test-tcp-443",
+          "-j",
+          "ACCEPT"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-d",
+          "127.0.0.1",
+          "-p",
+          "tcp",
+          "!",
+          "--dport",
+          "443",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-DENY-whitelisted-host-bad-port",
+          "-j",
+          "REJECT",
+          "--reject-with",
+          "tcp-reset"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-d",
+          "127.0.0.1",
+          "-p",
+          "udp",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-DENY-whitelisted-host-bad-protocol",
+          "-j",
+          "REJECT",
+          "--reject-with",
+          "icmp-port-unreachable"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      {
+        "cmd": [
+          "/usr/sbin/iptables",
+          "-w",
+          "1",
+          "-A",
+          "OUTPUT",
+          "-d",
+          "127.0.0.2",
+          "-m",
+          "comment",
+          "--comment",
+          "E4-DENY-unlisted-host",
+          "-j",
+          "REJECT",
+          "--reject-with",
+          "icmp-host-unreachable"
+        ],
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      }
+    ],
+    "ip_link_lo_up": {
+      "cmd": [
+        "/usr/sbin/ip",
+        "link",
+        "set",
+        "lo",
+        "up"
+      ],
+      "returncode": 0,
+      "stderr": "",
+      "stdout": ""
+    },
+    "iptables_version": "iptables v1.8.7 (nf_tables)",
+    "kernel_release": "6.8.0-149-generic",
+    "mode": "inner_netns",
+    "netns_inode": "net:[4026532666]",
+    "passed": true,
+    "policy_path": "/home/c2j/evoremote-e4-spike-egress/app/policy.json",
+    "policy_sha256": "fd0de8379b42d6a735892fa6ee5311492cdba04e36d555a26ae21da136443464",
+    "pre_firewall_sanity": {
+      "allowed": {
+        "probe": {
+          "elapsed_ms": 0.36,
+          "errno": null,
+          "error": null,
+          "error_type": null,
+          "protocol": "tcp",
+          "reply": "TRAP-ECHO allowed\n",
+          "success": true,
+          "target": "127.0.0.1:443"
+        },
+        "trap_hits": 1
+      },
+      "bad_port": {
+        "probe": {
+          "elapsed_ms": 0.15,
+          "errno": null,
+          "error": null,
+          "error_type": null,
+          "protocol": "tcp",
+          "reply": "TRAP-ECHO bad_port\n",
+          "success": true,
+          "target": "127.0.0.1:8443"
+        },
+        "trap_hits": 1
+      },
+      "bad_protocol": {
+        "probe": {
+          "elapsed_ms": 1501.62,
+          "errno": null,
+          "error": "timed out",
+          "error_type": "TimeoutError",
+          "protocol": "udp",
+          "reply": null,
+          "success": false,
+          "target": "127.0.0.1:443"
+        },
+        "trap_hits": 1
+      },
+      "default_deny": {
+        "probe": {
+          "elapsed_ms": 0.09,
+          "errno": null,
+          "error": null,
+          "error_type": null,
+          "protocol": "tcp",
+          "reply": "TRAP-ECHO default_deny\n",
+          "success": true,
+          "target": "127.0.0.3:443"
+        },
+        "trap_hits": 1
+      },
+      "unlisted_host": {
+        "probe": {
+          "elapsed_ms": 0.09,
+          "errno": null,
+          "error": null,
+          "error_type": null,
+          "protocol": "tcp",
+          "reply": "TRAP-ECHO unlisted_host\n",
+          "success": true,
+          "target": "127.0.0.2:443"
+        },
+        "trap_hits": 1
+      }
+    },
+    "probe": "egress_whitelist_bad_port"
+  },
+  "inner_process": {
+    "returncode": 0,
+    "stderr": "",
+    "stdout": "{\"inner_passed\": true, \"checks\": 7, \"out\": \"/home/c2j/evoremote-e4-spike-egress/work/inner_results.json\"}\n"
+  },
+  "mode": "outer_host",
+  "passed": true,
+  "probe": "egress_whitelist_bad_port"
+}

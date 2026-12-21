@@ -1,0 +1,357 @@
+{
+  "meta": [
+    {
+      "key": "current_epoch",
+      "value": "2"
+    },
+    {
+      "key": "start_intent_epoch",
+      "value": "2"
+    },
+    {
+      "key": "start_intent_message",
+      "value": "start-e2"
+    },
+    {
+      "key": "start_intent_state",
+      "value": "committed"
+    },
+    {
+      "key": "stop_proof_id",
+      "value": "stop-proof-epoch-1"
+    },
+    {
+      "key": "commit_reply_dropped",
+      "value": "1"
+    }
+  ],
+  "epochs": [
+    {
+      "epoch": 1,
+      "credential": "cred-epoch-1",
+      "state": "fenced",
+      "stop_proof": "{\"old_epoch\": 1, \"old_pid\": 11, \"old_writer_id\": \"writer-e1\", \"process_gone\": true, \"proof_id\": \"stop-proof-epoch-1\", \"stop_method\": \"SIGKILL via docker exec + /proc liveness recheck\", \"stopped_at\": \"2026-12-21T13:23:42Z\"}",
+      "created_at": "2026-12-21T13:23:42.217327Z",
+      "fenced_at": "2026-12-21T13:23:42.497165Z"
+    },
+    {
+      "epoch": 2,
+      "credential": "cred-epoch-2",
+      "state": "active",
+      "stop_proof": null,
+      "created_at": "2026-12-21T13:23:42.497165Z",
+      "fenced_at": null
+    }
+  ],
+  "writers": [
+    {
+      "writer_id": "writer-e1",
+      "epoch": 1,
+      "credential": "cred-epoch-1",
+      "start_message_id": "start-e1",
+      "state": "fenced",
+      "pid": 11,
+      "created_at": "2026-12-21T13:23:42.339264Z",
+      "updated_at": "2026-12-21T13:23:42.497165Z"
+    },
+    {
+      "writer_id": "writer-e2",
+      "epoch": 2,
+      "credential": "cred-epoch-2",
+      "start_message_id": "start-e2",
+      "state": "superseded",
+      "pid": 44,
+      "created_at": "2026-12-21T13:23:42.744024Z",
+      "updated_at": "2026-12-21T13:23:43.387312Z"
+    },
+    {
+      "writer_id": "writer-e2-r2",
+      "epoch": 2,
+      "credential": "cred-epoch-2",
+      "start_message_id": "start-e2",
+      "state": "superseded",
+      "pid": 91,
+      "created_at": "2026-12-21T13:23:43.387312Z",
+      "updated_at": "2026-12-21T13:23:44.350153Z"
+    },
+    {
+      "writer_id": "writer-e2-r3",
+      "epoch": 2,
+      "credential": "cred-epoch-2",
+      "start_message_id": "start-e2",
+      "state": "active",
+      "pid": 23,
+      "created_at": "2026-12-21T13:23:44.350153Z",
+      "updated_at": "2026-12-21T13:23:44.350153Z"
+    }
+  ],
+  "audit": [
+    {
+      "id": 1,
+      "ts": "2026-12-21T13:23:42.217462Z",
+      "action": "bootstrap",
+      "epoch": 1,
+      "writer_id": null,
+      "credential": null,
+      "reason": null,
+      "detail": "{\"credential\": \"cred-epoch-1\", \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 2,
+      "ts": "2026-12-21T13:23:42.339389Z",
+      "action": "runner_started",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": null,
+      "detail": "{\"pid\": 11, \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 3,
+      "ts": "2026-12-21T13:23:42.347151Z",
+      "action": "write_accepted",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": null,
+      "detail": "{\"effect_inserted\": true, \"idempotency_key\": \"w-old-initial\"}"
+    },
+    {
+      "id": 4,
+      "ts": "2026-12-21T13:23:42.497432Z",
+      "action": "migration_committed",
+      "epoch": 2,
+      "writer_id": null,
+      "credential": null,
+      "reason": null,
+      "detail": "{\"commit_reply_dropped\": true, \"new_credential\": \"cred-epoch-2\", \"new_epoch\": 2, \"old_epoch\": 1, \"old_writer_id\": \"writer-e1\", \"start_message_id\": \"start-e2\", \"stop_proof_id\": \"stop-proof-epoch-1\"}"
+    },
+    {
+      "id": 5,
+      "ts": "2026-12-21T13:23:42.502376Z",
+      "action": "request_rejected",
+      "epoch": null,
+      "writer_id": null,
+      "credential": null,
+      "reason": "unknown_endpoint",
+      "detail": "{\"body\": {\"credential\": \"cred-epoch-1\", \"epoch\": 1}, \"path\": \"/v1/epoch/unfreeze\"}"
+    },
+    {
+      "id": 6,
+      "ts": "2026-12-21T13:23:42.504936Z",
+      "action": "write_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"idempotency_key\": \"w-old-after-lost-reply\"}"
+    },
+    {
+      "id": 7,
+      "ts": "2026-12-21T13:23:42.615067Z",
+      "action": "start_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1-resurrect-lost-reply",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"pid\": 36, \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 8,
+      "ts": "2026-12-21T13:23:42.744194Z",
+      "action": "runner_started",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"pid\": 44, \"start_message_id\": \"start-e2\"}"
+    },
+    {
+      "id": 9,
+      "ts": "2026-12-21T13:23:42.752385Z",
+      "action": "write_accepted",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"effect_inserted\": true, \"idempotency_key\": \"w-new-initial\"}"
+    },
+    {
+      "id": 10,
+      "ts": "2026-12-21T13:23:43.001002Z",
+      "action": "write_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"idempotency_key\": \"w-replay-daemon-old\"}"
+    },
+    {
+      "id": 11,
+      "ts": "2026-12-21T13:23:43.114490Z",
+      "action": "start_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1-resurrect-daemon",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"pid\": 69, \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 12,
+      "ts": "2026-12-21T13:23:43.132905Z",
+      "action": "write_accepted",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"effect_inserted\": true, \"idempotency_key\": \"w-daemon-restart-new-ok\"}"
+    },
+    {
+      "id": 13,
+      "ts": "2026-12-21T13:23:43.387431Z",
+      "action": "writer_superseded",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "credential": null,
+      "reason": null,
+      "detail": "{\"superseded_by\": \"writer-e2-r2\"}"
+    },
+    {
+      "id": 14,
+      "ts": "2026-12-21T13:23:43.387518Z",
+      "action": "runner_started",
+      "epoch": 2,
+      "writer_id": "writer-e2-r2",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"pid\": 91, \"start_message_id\": \"start-e2\"}"
+    },
+    {
+      "id": 15,
+      "ts": "2026-12-21T13:23:43.397202Z",
+      "action": "write_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"idempotency_key\": \"w-replay-runner-old\"}"
+    },
+    {
+      "id": 16,
+      "ts": "2026-12-21T13:23:43.507138Z",
+      "action": "start_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1-resurrect-runner",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"pid\": 100, \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 17,
+      "ts": "2026-12-21T13:23:43.527369Z",
+      "action": "write_accepted",
+      "epoch": 2,
+      "writer_id": "writer-e2-r2",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"effect_inserted\": true, \"idempotency_key\": \"w-runner-restart-new-ok\"}"
+    },
+    {
+      "id": 18,
+      "ts": "2026-12-21T13:23:44.350317Z",
+      "action": "writer_superseded",
+      "epoch": 2,
+      "writer_id": "writer-e2-r2",
+      "credential": null,
+      "reason": null,
+      "detail": "{\"superseded_by\": \"writer-e2-r3\"}"
+    },
+    {
+      "id": 19,
+      "ts": "2026-12-21T13:23:44.350431Z",
+      "action": "runner_started",
+      "epoch": 2,
+      "writer_id": "writer-e2-r3",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"pid\": 23, \"start_message_id\": \"start-e2\"}"
+    },
+    {
+      "id": 20,
+      "ts": "2026-12-21T13:23:44.362255Z",
+      "action": "request_rejected",
+      "epoch": null,
+      "writer_id": null,
+      "credential": null,
+      "reason": "unknown_endpoint",
+      "detail": "{\"body\": {\"credential\": \"cred-epoch-1\", \"epoch\": 1}, \"path\": \"/v1/epoch/unfreeze\"}"
+    },
+    {
+      "id": 21,
+      "ts": "2026-12-21T13:23:44.364934Z",
+      "action": "write_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"idempotency_key\": \"w-replay-server-old\"}"
+    },
+    {
+      "id": 22,
+      "ts": "2026-12-21T13:23:44.478973Z",
+      "action": "start_rejected",
+      "epoch": 1,
+      "writer_id": "writer-e1-resurrect-server",
+      "credential": "cred-epoch-1",
+      "reason": "epoch_fenced",
+      "detail": "{\"pid\": 33, \"start_message_id\": \"start-e1\"}"
+    },
+    {
+      "id": 23,
+      "ts": "2026-12-21T13:23:44.497569Z",
+      "action": "write_accepted",
+      "epoch": 2,
+      "writer_id": "writer-e2-r3",
+      "credential": "cred-epoch-2",
+      "reason": null,
+      "detail": "{\"effect_inserted\": true, \"idempotency_key\": \"w-server-restart-new-ok\"}"
+    }
+  ],
+  "effects": [
+    {
+      "idempotency_key": "w-old-initial",
+      "epoch": 1,
+      "writer_id": "writer-e1",
+      "body": "old-epoch-effect",
+      "created_at": "2026-12-21T13:23:42.347062Z"
+    },
+    {
+      "idempotency_key": "w-new-initial",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "body": "new-epoch-effect",
+      "created_at": "2026-12-21T13:23:42.752302Z"
+    },
+    {
+      "idempotency_key": "w-daemon-restart-new-ok",
+      "epoch": 2,
+      "writer_id": "writer-e2",
+      "body": "new-epoch-effect-after-daemon-restart",
+      "created_at": "2026-12-21T13:23:43.132781Z"
+    },
+    {
+      "idempotency_key": "w-runner-restart-new-ok",
+      "epoch": 2,
+      "writer_id": "writer-e2-r2",
+      "body": "new-epoch-effect-after-runner-restart",
+      "created_at": "2026-12-21T13:23:43.527208Z"
+    },
+    {
+      "idempotency_key": "w-server-restart-new-ok",
+      "epoch": 2,
+      "writer_id": "writer-e2-r3",
+      "body": "new-epoch-effect-after-container-restart",
+      "created_at": "2026-12-21T13:23:44.497435Z"
+    }
+  ]
+}

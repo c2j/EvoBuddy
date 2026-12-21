@@ -1,0 +1,127 @@
+{
+  "checks": [
+    {
+      "detail": {
+        "client_sent": {
+          "event": "client_sent",
+          "id": "net-inflight-001",
+          "sent_at": "2026-12-21T13:19:29Z"
+        },
+        "received": {
+          "commit_delay_seconds": 0.5,
+          "endpoint": "allowed-network-endpoint",
+          "event": "effect_request_received",
+          "id": "net-inflight-001",
+          "payload_bytes": 61440,
+          "received_at": "2026-12-21T13:19:29Z",
+          "received_mono_ns": 43866250
+        }
+      },
+      "name": "client_sent_and_server_received_in_flight_effect",
+      "pass": true
+    },
+    {
+      "detail": {
+        "ack_delivered": false,
+        "ack_error": "peer closed connection before acknowledgement (sender dead)",
+        "client_exit": -9,
+        "committed_mono_ns": 550775041,
+        "kill_mono_ns": 95263333,
+        "peer_closed_before_ack": true
+      },
+      "name": "sender_terminated_before_commit_without_receiving_ack",
+      "pass": true
+    },
+    {
+      "detail": {
+        "bytes": 61440,
+        "expected_bytes": 61440,
+        "server_events": [
+          {
+            "commit_delay_seconds": 0.5,
+            "endpoint": "allowed-network-endpoint",
+            "event": "effect_request_received",
+            "id": "net-inflight-001",
+            "payload_bytes": 61440,
+            "received_at": "2026-12-21T13:19:29Z",
+            "received_mono_ns": 43866250
+          },
+          {
+            "bytes": 61440,
+            "committed_at": "2026-12-21T13:19:30Z",
+            "committed_mono_ns": 550775041,
+            "event": "effect_committed",
+            "id": "net-inflight-001",
+            "target": "effect_target.txt"
+          }
+        ],
+        "target_present": true
+      },
+      "name": "effect_committed_despite_sender_death",
+      "pass": true
+    },
+    {
+      "detail": {
+        "review_record": {
+          "ack_delivered": false,
+          "ack_error": "peer closed connection before acknowledgement (sender dead)",
+          "admission": "dispatched_before_freeze_boundary",
+          "committed_at": "2026-12-21T13:19:30Z",
+          "disposition": "unknown_effect_review_required",
+          "effect_id": "net-inflight-001",
+          "layer": "network",
+          "reason": "effect committed on remote endpoint after sender was terminated; no acknowledgement observed",
+          "review_decision": "pending_operator_review",
+          "sender_exit": -9,
+          "sender_killed_at": "2026-12-21T13:19:29Z",
+          "server_committed": true
+        }
+      },
+      "name": "unknown_effect_review_record_emitted_not_zero_increment",
+      "pass": true
+    }
+  ],
+  "commit_delay_seconds": 0.5,
+  "honest_verdict": "In-flight network effect cannot be paused/rolled back by the host freeze gate: the remote endpoint committed after the sender was SIGKILLed and its acknowledgement was never observed. Disposition is unknown-effect review, not zero-increment. eb-plugin-acp-agent exposes no file/network pause or cancellation hook; the freeze layer only closes new side-effect admission.",
+  "passed": true,
+  "probe": "layer2_inflight_network_effect",
+  "server_summary": {
+    "ack_delivered": false,
+    "ack_error": "peer closed connection before acknowledgement (sender dead)",
+    "committed": {
+      "bytes": 61440,
+      "committed_at": "2026-12-21T13:19:30Z",
+      "committed_mono_ns": 550775041,
+      "event": "effect_committed",
+      "id": "net-inflight-001",
+      "target": "effect_target.txt"
+    },
+    "event": "server_summary",
+    "finished_at": "2026-12-21T13:19:30Z",
+    "peer_closed_before_ack": true,
+    "pid": 31314,
+    "received": {
+      "commit_delay_seconds": 0.5,
+      "endpoint": "allowed-network-endpoint",
+      "event": "effect_request_received",
+      "id": "net-inflight-001",
+      "payload_bytes": 61440,
+      "received_at": "2026-12-21T13:19:29Z",
+      "received_mono_ns": 43866250
+    }
+  },
+  "unknown_effect_review": {
+    "ack_delivered": false,
+    "ack_error": "peer closed connection before acknowledgement (sender dead)",
+    "admission": "dispatched_before_freeze_boundary",
+    "committed_at": "2026-12-21T13:19:30Z",
+    "disposition": "unknown_effect_review_required",
+    "effect_id": "net-inflight-001",
+    "layer": "network",
+    "reason": "effect committed on remote endpoint after sender was terminated; no acknowledgement observed",
+    "review_decision": "pending_operator_review",
+    "sender_exit": -9,
+    "sender_killed_at": "2026-12-21T13:19:29Z",
+    "server_committed": true
+  }
+}

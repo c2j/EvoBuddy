@@ -1,0 +1,7 @@
+{
+  "passed": true,
+  "inner_returncode": 0,
+  "checks": 7,
+  "failed": 0,
+  "out": "/home/c2j/evoremote-e4-spike-egress/results/egress_probe_results.json"
+}
