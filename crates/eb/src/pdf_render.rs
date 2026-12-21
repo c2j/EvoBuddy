@@ -285,23 +285,30 @@ mod scratch {
     /// plantable.
     fn random_name() -> String {
         use std::io::Read;
-        let mut bytes = [0u8; 16];
-        if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-            if source.read_exact(&mut bytes).is_ok() {
-                return hex(&bytes);
+        #[cfg(test)]
+        let force_fallback = std::env::var_os("EB_PDF_RENDER_RAND_TEST_FALLBACK").is_some();
+        #[cfg(not(test))]
+        let force_fallback = false;
+        if !force_fallback {
+            let mut bytes = [0u8; 16];
+            if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
+                if source.read_exact(&mut bytes).is_ok() {
+                    return hex(&bytes);
+                }
             }
         }
-        // No CSPRNG to read: mix what still differs between two renders and
-        // let the existence check reject a collision.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default() as u64;
-        let mut state = nanos
-            ^ (u64::from(std::process::id()) << 32)
+        // No CSPRNG to read: mix what still differs between two renders
+        // (clock, stack address, counter) and let the existence check reject a
+        // collision. The process id stays out, matching the kernel's fallback.
+        let nanos = fallback_nanos();
+        let stack = fallback_stack_address();
+        let mut state = (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(29)
+            ^ stack.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ COUNTER
                 .fetch_add(1, Ordering::Relaxed)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut bytes = [0u8; 16];
         for chunk in bytes.chunks_mut(8) {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -309,6 +316,32 @@ mod scratch {
             chunk.copy_from_slice(&state.to_le_bytes());
         }
         hex(&bytes)
+    }
+
+    fn fallback_nanos() -> u128 {
+        #[cfg(test)]
+        if let Some(nanos) = std::env::var("EB_PDF_RENDER_RAND_TEST_NANOS")
+            .ok()
+            .and_then(|value| value.parse::<u128>().ok())
+        {
+            return nanos;
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    }
+
+    fn fallback_stack_address() -> u64 {
+        #[cfg(test)]
+        if let Some(stack) = std::env::var("EB_PDF_RENDER_RAND_TEST_STACK")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return stack;
+        }
+        let probe = 0u8;
+        std::hint::black_box(&probe) as *const u8 as u64
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -527,6 +560,70 @@ mod scratch_tests {
         assert!(
             names.iter().all(|name| name.len() >= "evobuddy-pdf-".len() + 32),
             "128 bits of entropy in the name"
+        );
+    }
+
+    /// The fallback name must carry no process id. Child processes run the
+    /// real `Scratch::new` -> `random_name` path with the same clock/stack
+    /// inputs; a pid mixed into the fallback makes their names diverge.
+    #[test]
+    fn scratch_names_carry_no_process_id_in_the_fallback() {
+        const TEST: &str = "pdf_render::scratch_tests::scratch_names_carry_no_process_id_in_the_fallback";
+        const NANOS: &str = "1700000000123456789";
+        const STACK: &str = "987654321";
+        if std::env::var_os("EB_PDF_RENDER_RAND_TEST_FALLBACK").is_some() {
+            let scratch = Scratch::new().expect("a scratch directory");
+            let name = scratch
+                .path()
+                .file_name()
+                .expect("a name")
+                .to_string_lossy()
+                .into_owned();
+            println!("RAND_PID={}", std::process::id());
+            println!("RAND_NAME={name}");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut seen: Vec<(u32, String)> = Vec::new();
+        for _ in 0..6 {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", TEST, "--nocapture"])
+                .env("EB_PDF_RENDER_RAND_TEST_FALLBACK", "1")
+                .env("EB_PDF_RENDER_RAND_TEST_NANOS", NANOS)
+                .env("EB_PDF_RENDER_RAND_TEST_STACK", STACK)
+                .output()
+                .expect("the child test binary runs");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("the child printed no {key}: {text}"))
+                    .to_string()
+            };
+            seen.push((field("RAND_PID=").parse().unwrap(), field("RAND_NAME=")));
+            if seen.iter().any(|(pid, _)| *pid != seen[0].0) {
+                break;
+            }
+        }
+        let first = seen[0].clone();
+        assert!(
+            seen.iter().any(|(pid, _)| *pid != first.0),
+            "the probe needs two different processes: {seen:?}"
+        );
+        for (pid, name) in &seen {
+            assert_eq!(name, &first.1, "pid {pid} derived another name: {seen:?}");
+        }
+        assert!(
+            first.1.starts_with("evobuddy-pdf-")
+                && first.1.len() == "evobuddy-pdf-".len() + 32,
+            "unexpected scratch name: {}",
+            first.1
         );
     }
 }

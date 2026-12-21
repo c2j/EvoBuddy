@@ -1,7 +1,7 @@
 //! Regression tests for issue #69 items 1/2 (§13.15 audit symmetry).
 //!
-//! Item 1: `audit_ok` for `resolve_review` fires only after the verdict has
-//! been fully processed and settled (event ordering).
+//! Item 1: the accepted `resolve_review` audit line fires only after the
+//! verdict has been fully processed and settled (event ordering).
 //! Item 2: refused `respond_approval` / `resolve_review` calls leave one
 //! `EntryAudited` line each, exactly like accepted ones.
 
@@ -81,6 +81,20 @@ fn audit_lines(k: &Kernel, op: &str) -> Vec<(u64, bool, Option<String>)> {
         .filter_map(|e| match e.event {
             KernelEvent::EntryAudited { op: entry_op, allowed, reason, .. } if entry_op == op => {
                 Some((e.seq, allowed, reason))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn audit_entries(k: &Kernel, op: &str) -> Vec<(String, bool, Option<String>)> {
+    k.events_since(EventCursor(0))
+        .into_iter()
+        .filter_map(|e| match e.event {
+            KernelEvent::EntryAudited { op: entry_op, target, allowed, reason, .. }
+                if entry_op == op =>
+            {
+                Some((target, allowed, reason))
             }
             _ => None,
         })
@@ -276,4 +290,248 @@ fn refused_respond_approval_leaves_one_entry_audited_line_per_call() {
     k.shutdown();
     std::fs::remove_dir_all(&data).ok();
     std::fs::remove_dir_all(&work).ok();
+}
+
+/// §13.15: the four entries that only audited their success path now leave
+/// one metadata-only `EntryAudited` line for their own errors too.
+#[test]
+fn run_task_and_resume_entries_audit_their_own_errors() {
+    let data = tmpdir("entries-data");
+    let work = tmpdir("entries-work");
+    let k = open(&data, Arc::new(FakeFactory::new(caps())));
+    let ctl = k.control_session();
+
+    let run = k.create_run(&ctl, "goal", IdempotencyKey::new("run-ok")).unwrap();
+    assert_eq!(
+        k.create_run(&ctl, "goal", IdempotencyKey::new("run-ok")).unwrap(),
+        run
+    );
+    let rows = audit_entries(&k, "create_run");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|(target, allowed, reason)| {
+            target == run.as_str() && *allowed && reason.is_none()
+        }),
+        "{rows:?}"
+    );
+
+    let task = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-ok"))
+        .unwrap();
+    let err = k
+        .create_run(&ctl, "goal", IdempotencyKey::new("task-ok"))
+        .unwrap_err();
+    assert!(matches!(err, KernelError::IdempotencyConflict { .. }), "{err}");
+    let rows = audit_entries(&k, "create_run");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(!rows[2].1, "{rows:?}");
+    assert!(
+        rows[2].2.as_deref().is_some_and(|reason| reason.contains("conflict")),
+        "{rows:?}"
+    );
+
+    assert_eq!(
+        k.add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-ok"))
+            .unwrap(),
+        task
+    );
+    let err = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("run-ok"))
+        .unwrap_err();
+    assert!(matches!(err, KernelError::IdempotencyConflict { .. }), "{err}");
+    let rows = audit_entries(&k, "add_task");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows[0].1 && rows[1].1 && rows[0].0 == task.as_str() && rows[1].0 == task.as_str(),
+        "{rows:?}"
+    );
+    assert!(!rows[2].1 && rows[2].0 == run.as_str(), "{rows:?}");
+    assert!(
+        rows[2].2.as_deref().is_some_and(|reason| reason.contains("conflict")),
+        "{rows:?}"
+    );
+
+    let done = k.create_run(&ctl, "done", IdempotencyKey::new("run-done")).unwrap();
+    k.cancel_run(&ctl, &done).unwrap();
+    let err = k
+        .add_task(&ctl, &done, task_spec(&work), IdempotencyKey::new("task-done"))
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Forbidden(_)), "{err}");
+    let rows = audit_entries(&k, "add_task");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(!rows[3].1 && rows[3].0 == done.as_str(), "{rows:?}");
+    assert!(
+        rows[3].2.as_deref().is_some_and(|reason| reason.contains("Cancelled")),
+        "{rows:?}"
+    );
+
+    k.resume_control(&ctl, &run).unwrap();
+    let missing = RunId::new();
+    let err = k.resume_control(&ctl, &missing).unwrap_err();
+    assert!(matches!(err, KernelError::NotFound(_)), "{err}");
+    let err = k.resume_control(&ctl, &done).unwrap_err();
+    assert!(matches!(err, KernelError::Forbidden(_)), "{err}");
+    let rows = audit_entries(&k, "resume_control");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[0].1 && rows[0].0 == run.as_str(), "{rows:?}");
+    assert!(!rows[1].1 && rows[1].0 == missing.as_str(), "{rows:?}");
+    assert!(
+        rows[1].2.as_deref().is_some_and(|reason| reason.contains("not found")),
+        "{rows:?}"
+    );
+    assert!(!rows[2].1 && rows[2].0 == done.as_str(), "{rows:?}");
+    assert!(
+        rows[2].2.as_deref().is_some_and(|reason| reason.contains("terminal")),
+        "{rows:?}"
+    );
+
+    k.shutdown();
+    let err = k
+        .create_run(&ctl, "late", IdempotencyKey::new("run-late"))
+        .unwrap_err();
+    assert!(matches!(err, KernelError::ShuttingDown(_)), "{err}");
+    let err = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-late"))
+        .unwrap_err();
+    assert!(matches!(err, KernelError::ShuttingDown(_)), "{err}");
+    let rows = audit_entries(&k, "create_run");
+    assert!(!rows.last().unwrap().1, "{rows:?}");
+    assert!(
+        rows.last().unwrap().2.as_deref().is_some_and(|reason| reason.contains("shutting down")),
+        "{rows:?}"
+    );
+    let rows = audit_entries(&k, "add_task");
+    assert!(!rows.last().unwrap().1, "{rows:?}");
+    assert!(
+        rows.last().unwrap().2.as_deref().is_some_and(|reason| reason.contains("shutting down")),
+        "{rows:?}"
+    );
+
+    drop(ctl);
+    drop(k);
+    std::fs::remove_dir_all(&data).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn revoke_approval_audits_not_found_and_accepted_replays() {
+    let data = tmpdir("revoke-data");
+    let work = tmpdir("revoke-work");
+    let f = Arc::new(FakeFactory::new(caps()));
+    f.push_script(vec![
+        FakeStep::Ask(ApprovalScope {
+            tool_class: "fs.write".into(),
+            path_prefix: None,
+            description: "write file".into(),
+        }),
+        FakeStep::AskQuestion("hold the attempt open".into()),
+        FakeStep::Emit(vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "wrote".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ]),
+    ]);
+    let k = open(&data, f);
+    let ctl = k.control_session();
+    let obs = k.observer_session();
+    let run = k.create_run(&ctl, "goal", IdempotencyKey::new("run-rev")).unwrap();
+    let task = k
+        .add_task(&ctl, &run, task_spec(&work), IdempotencyKey::new("task-rev"))
+        .unwrap();
+    k.dispatch(&ctl, &task, IdempotencyKey::new("d-rev")).unwrap();
+    assert!(wait_for(
+        || !k.list_pending_approvals(&obs).is_empty(),
+        Duration::from_secs(3)
+    ));
+    let appr = k.list_pending_approvals(&obs)[0].clone();
+
+    let missing = ApprovalId::new();
+    let err = k.revoke_approval(&ctl, &missing, "missing").unwrap_err();
+    assert!(matches!(err, KernelError::Approval(ApprovalError::NotFound(_))), "{err}");
+    let rows = audit_entries(&k, "revoke_approval");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(!rows[0].1 && rows[0].0 == missing.as_str(), "{rows:?}");
+    assert!(
+        rows[0].2.as_deref().is_some_and(|reason| reason.contains("not found")),
+        "{rows:?}"
+    );
+
+    k.revoke_approval(&ctl, &appr.id, "revoke").unwrap();
+    k.revoke_approval(&ctl, &appr.id, "revoke again").unwrap();
+    assert_eq!(k.approval(&appr.id).unwrap().status, ApprovalStatus::Invalidated);
+    let rows = audit_entries(&k, "revoke_approval");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[1].1 && rows[1].0 == appr.id.as_str(), "{rows:?}");
+    assert!(rows[2].1 && rows[2].0 == appr.id.as_str(), "{rows:?}");
+    assert!(rows[1].2.is_none() && rows[2].2.is_none(), "{rows:?}");
+
+    assert!(wait_for(|| !k.open_questions().is_empty(), Duration::from_secs(3)));
+    let q = k.open_questions()[0].clone();
+    k.answer_question(&ctl, &q.id, q.version, "go").unwrap();
+    assert!(wait_for(
+        || k.task(&task).map(|t| t.status == TaskStatus::Settled).unwrap_or(false),
+        Duration::from_secs(5)
+    ));
+    drop(ctl);
+    drop(obs);
+    k.shutdown();
+    std::fs::remove_dir_all(&data).ok();
+    std::fs::remove_dir_all(&work).ok();
+}
+
+/// §13.15: `require_run_owner` audits its NotFound refusal like its Forbidden
+/// one, while owner/observer acceptance adds no `run_owner` refusal line.
+#[test]
+fn require_run_owner_audits_not_found_and_accepts_owner_or_observer() {
+    let data = tmpdir("owner-data");
+    let k = open(&data, Arc::new(FakeFactory::new(caps())));
+    let ctl = k.control_session();
+    let obs = k.observer_session();
+
+    let owned = k.create_run(&ctl, "owned", IdempotencyKey::new("owned-run")).unwrap();
+    k.cancel_run(&ctl, &owned).unwrap();
+    assert!(audit_entries(&k, "run_owner").is_empty());
+    let cancels = audit_entries(&k, "cancel_run");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert!(cancels[0].1 && cancels[0].0 == owned.as_str(), "{cancels:?}");
+
+    let observed = k
+        .create_run(&ctl, "observed", IdempotencyKey::new("observed-run"))
+        .unwrap();
+    k.cancel_run(&obs, &observed).unwrap();
+    let cancels = audit_entries(&k, "cancel_run");
+    assert_eq!(cancels.len(), 2, "{cancels:?}");
+    assert!(cancels[1].1 && cancels[1].0 == observed.as_str(), "{cancels:?}");
+    assert!(audit_entries(&k, "run_owner").is_empty());
+
+    let missing = RunId::new();
+    let err = k.cancel_run(&ctl, &missing).unwrap_err();
+    assert!(matches!(err, KernelError::NotFound(_)), "{err}");
+    let rows = audit_entries(&k, "run_owner");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(!rows[0].1 && rows[0].0 == missing.as_str(), "{rows:?}");
+    assert!(
+        rows[0].2.as_deref().is_some_and(|reason| reason.contains("not found")),
+        "{rows:?}"
+    );
+    let cancels = audit_entries(&k, "cancel_run");
+    assert_eq!(cancels.len(), 3, "{cancels:?}");
+    assert!(!cancels[2].1 && cancels[2].0 == missing.as_str(), "{cancels:?}");
+
+    let other = k.control_session();
+    let foreign = k
+        .create_run(&other, "foreign", IdempotencyKey::new("foreign-run"))
+        .unwrap();
+    let err = k.cancel_run(&ctl, &foreign).unwrap_err();
+    assert!(matches!(err, KernelError::Forbidden(_)), "{err}");
+    let rows = audit_entries(&k, "run_owner");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(!rows[1].1 && rows[1].0 == foreign.as_str(), "{rows:?}");
+
+    drop(ctl);
+    drop(obs);
+    drop(other);
+    drop(k);
+    std::fs::remove_dir_all(&data).ok();
 }

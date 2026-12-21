@@ -977,8 +977,14 @@ fn base64_encode(data: &[u8]) -> String {
 
 fn random_bytes(length: usize) -> Vec<u8> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    if let Some(bytes) = csprng_bytes(length) {
-        return bytes;
+    #[cfg(test)]
+    let force_fallback = std::env::var_os("EB_LINGMA_RAND_TEST_FALLBACK").is_some();
+    #[cfg(not(test))]
+    let force_fallback = false;
+    if !force_fallback {
+        if let Some(bytes) = csprng_bytes(length) {
+            return bytes;
+        }
     }
     let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
     fallback_bytes(fallback_seed(tick), length)
@@ -1013,16 +1019,38 @@ fn csprng_bytes(_length: usize) -> Option<Vec<u8>> {
 
 /// Fallback seed without a process id: clock, stack address and a counter.
 fn fallback_seed(tick: u64) -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let probe = 0u8;
-    let stack = std::hint::black_box(&probe) as *const u8 as u64;
+    let nanos = fallback_nanos();
+    let stack = fallback_stack_address();
     (nanos as u64)
         ^ ((nanos >> 64) as u64).rotate_left(29)
         ^ stack.wrapping_mul(0x9e3779b97f4a7c15)
         ^ tick.wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
+fn fallback_nanos() -> u128 {
+    #[cfg(test)]
+    if let Some(nanos) = std::env::var("EB_LINGMA_RAND_TEST_NANOS")
+        .ok()
+        .and_then(|value| value.parse::<u128>().ok())
+    {
+        return nanos;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn fallback_stack_address() -> u64 {
+    #[cfg(test)]
+    if let Some(stack) = std::env::var("EB_LINGMA_RAND_TEST_STACK")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return stack;
+    }
+    let probe = 0u8;
+    std::hint::black_box(&probe) as *const u8 as u64
 }
 
 /// Deterministic SplitMix64 stream for the seed; takes no process id so the
@@ -1349,22 +1377,21 @@ mod tests {
         assert!(Options::parse(&["--port".to_string(), "36510".to_string()]).is_ok());
         assert!(Options::parse(&["--bogus".to_string()]).is_err());
     }
-    /// The random stream must not derive from the process id: with an injected
-    /// seed two different processes emit the same bytes. A child of this test
-    /// binary plays the second process so the pids really differ.
+    /// The production random entry must not derive from the process id.
+    /// Two child processes run the real `random_bytes` -> `fallback_seed`
+    /// path with the same clock/stack inputs; any pid mixed into either
+    /// production function makes their outputs diverge.
     #[test]
     fn random_bytes_carries_no_process_id() {
         const TEST: &str = "lingma_bridge::tests::random_bytes_carries_no_process_id";
-        const SEED: &str = "1700000000123456789";
-        if let Ok(seed) = std::env::var("EB_LINGMA_RAND_SEED") {
-            let seed = seed.parse::<u64>().unwrap();
+        const NANOS: &str = "1700000000123456789";
+        const STACK: &str = "987654321";
+        if std::env::var_os("EB_LINGMA_RAND_TEST_FALLBACK").is_some() {
+            let bytes = random_bytes(16);
             println!("RAND_PID={}", std::process::id());
             println!(
                 "RAND_BYTES={}",
-                fallback_bytes(seed, 16)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
             );
             return;
         }
@@ -1374,10 +1401,16 @@ mod tests {
         for _ in 0..6 {
             let out = std::process::Command::new(&exe)
                 .args(["--exact", TEST, "--nocapture"])
-                .env("EB_LINGMA_RAND_SEED", SEED)
+                .env("EB_LINGMA_RAND_TEST_FALLBACK", "1")
+                .env("EB_LINGMA_RAND_TEST_NANOS", NANOS)
+                .env("EB_LINGMA_RAND_TEST_STACK", STACK)
                 .output()
                 .expect("the child test binary runs");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let text = String::from_utf8_lossy(&out.stdout);
             let field = |key: &str| {
                 text.lines()
@@ -1399,13 +1432,20 @@ mod tests {
             assert_eq!(bytes, &first.1, "pid {pid} derived another stream: {seen:?}");
         }
 
-        let seed = 1_700_000_000_123_456_789u64;
+        let nanos: u128 = NANOS.parse().unwrap();
+        let stack: u64 = STACK.parse().unwrap();
+        let seed = (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(29)
+            ^ stack.wrapping_mul(0x9e3779b97f4a7c15);
         let hex = |bytes: Vec<u8>| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        assert_eq!(hex(fallback_bytes(seed, 16)), first.1);
+        assert_eq!(
+            hex(fallback_bytes(seed, 16)),
+            first.1,
+            "the child must have used the production fallback seed path"
+        );
         assert_ne!(hex(fallback_bytes(seed.wrapping_add(1), 16)), first.1);
         assert_eq!(fallback_bytes(seed, 4).len(), 4);
         // Production bytes still differ between calls.
         assert_ne!(random_bytes(16), random_bytes(16));
     }
-
 }

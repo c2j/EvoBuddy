@@ -290,6 +290,149 @@ fn an_operator_console_answers_a_live_ask_and_both_entries_are_audited() {
     cleanup(&[&data, &work]);
 }
 
+/// §13.15: the CLI `approve` entry audits its own short-circuit refusals
+/// (missing flags, unknown approval), while an accepted answer delegates to
+/// `respond_approval` and leaves exactly that one accepted audit line.
+#[test]
+fn approve_short_circuits_are_audited_and_a_normal_answer_delegates() {
+    let data = tmpdir("approve-audit-data");
+    let work = tmpdir("approve-audit-work");
+    let factory = Arc::new(FakeFactory::new(caps()));
+    factory.push_script(vec![
+        FakeStep::Ask(scope()),
+        FakeStep::AskQuestion("hold the attempt open".into()),
+        FakeStep::Emit(vec![
+            WorkerEvent::Result {
+                outcome: DispatchOutcome::Succeeded { output: "done".into() },
+            },
+            WorkerEvent::Exited { code: Some(0) },
+        ]),
+    ]);
+    let kernel = Kernel::open(&data, vec![factory], KernelConfig::default()).unwrap();
+    let ctl = kernel.control_session();
+    let obs = kernel.observer_session();
+    let (_, task) = pending_run(&kernel, &ctl, &work, "approve-audit");
+    kernel
+        .dispatch(&ctl, &task, IdempotencyKey::new("d-approve-audit"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let appr = loop {
+        if let Some(appr) = kernel.list_pending_approvals(&obs).into_iter().next() {
+            break appr;
+        }
+        assert!(Instant::now() < deadline, "the ask must become pending");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let mut out = Vec::new();
+    let missing_flags = eb_kernel_cli::operator::Request {
+        command: eb_kernel_cli::operator::Command::Approve,
+        ..Default::default()
+    };
+    let code = eb_kernel_cli::operator::execute(&kernel, &obs, &missing_flags, &mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("approve needs --approval and --verdict"), "{text}");
+
+    out.clear();
+    let missing_id = ApprovalId::new();
+    let unknown = eb_kernel_cli::operator::Request {
+        command: eb_kernel_cli::operator::Command::Approve,
+        approval: Some(missing_id.clone()),
+        verdict: Some(true),
+        ..Default::default()
+    };
+    let code = eb_kernel_cli::operator::execute(&kernel, &obs, &unknown, &mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&format!("approval {missing_id} not found")), "{text}");
+    assert_eq!(
+        kernel.approval(&appr.id).unwrap().status,
+        ApprovalStatus::Pending,
+        "a short-circuited refusal must not mutate any approval"
+    );
+
+    out.clear();
+    let answer = eb_kernel_cli::operator::Request {
+        command: eb_kernel_cli::operator::Command::Approve,
+        approval: Some(appr.id.clone()),
+        verdict: Some(true),
+        ..Default::default()
+    };
+    let code = eb_kernel_cli::operator::execute(&kernel, &obs, &answer, &mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(kernel.approval(&appr.id).unwrap().status, ApprovalStatus::Granted);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(question) = kernel.open_questions().into_iter().next() {
+            kernel
+                .answer_question(&ctl, &question.id, question.version, "go")
+                .unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "the worker must ask to be released");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kernel.task(&task).map(|t| t.status != TaskStatus::Settled).unwrap_or(true) {
+        assert!(Instant::now() < deadline, "the answered task must settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let audits: Vec<(String, String, String, bool, Option<String>)> = kernel
+        .events_since(EventCursor(0))
+        .into_iter()
+        .filter_map(|persisted| match persisted.event {
+            KernelEvent::EntryAudited { op, target, kind, allowed, reason, .. } => {
+                Some((op, target, kind, allowed, reason))
+            }
+            _ => None,
+        })
+        .collect();
+    let approve: Vec<_> = audits
+        .iter()
+        .filter(|(op, ..)| op == "approve")
+        .collect();
+    assert_eq!(approve.len(), 2, "{approve:?}");
+    assert_eq!(approve[0].1, "", "{approve:?}");
+    assert_eq!(approve[0].2, "observer", "{approve:?}");
+    assert!(!approve[0].3, "{approve:?}");
+    assert!(
+        approve[0]
+            .4
+            .as_deref()
+            .is_some_and(|reason| reason.contains("approve needs")),
+        "{approve:?}"
+    );
+    assert_eq!(approve[1].1, missing_id.to_string(), "{approve:?}");
+    assert_eq!(approve[1].2, "observer", "{approve:?}");
+    assert!(!approve[1].3, "{approve:?}");
+    assert!(
+        approve[1]
+            .4
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not found")),
+        "{approve:?}"
+    );
+
+    let respond: Vec<_> = audits
+        .iter()
+        .filter(|(op, ..)| op == "respond_approval")
+        .collect();
+    assert_eq!(respond.len(), 1, "{respond:?}");
+    assert_eq!(respond[0].1, appr.id.to_string(), "{respond:?}");
+    assert_eq!(respond[0].2, "observer", "{respond:?}");
+    assert!(respond[0].3, "{respond:?}");
+    assert!(respond[0].4.is_none(), "{respond:?}");
+
+    drop(obs);
+    drop(ctl);
+    kernel.shutdown();
+    cleanup(&[&data, &work]);
+}
+
 // ---------- standalone operator entries ----------
 
 /// A crashed owner leaves an `Active` run, mail for its coordinator and a lock

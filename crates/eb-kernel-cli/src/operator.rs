@@ -385,6 +385,23 @@ fn mailbox(kernel: &Kernel, request: &Request, out: &mut dyn Write) -> i32 {
     0
 }
 
+fn audit_approve_refusal(
+    kernel: &Kernel,
+    session: &SessionHandle,
+    approval: Option<&ApprovalId>,
+    reason: &str,
+    out: &mut dyn Write,
+) {
+    let target = approval.map(|id| id.to_string()).unwrap_or_default();
+    match kernel.audit_entry(session, "approve", &target, false, Some(reason.to_string())) {
+        Ok(()) => note(out, reason),
+        Err(error) => note(
+            out,
+            format!("{reason}; the audit line could not be recorded ({error})"),
+        ),
+    }
+}
+
 fn approve(
     kernel: &Kernel,
     session: &SessionHandle,
@@ -392,7 +409,13 @@ fn approve(
     out: &mut dyn Write,
 ) -> i32 {
     let (Some(approval), Some(allow)) = (&request.approval, request.verdict) else {
-        note(out, "approve needs --approval and --verdict");
+        audit_approve_refusal(
+            kernel,
+            session,
+            request.approval.as_ref(),
+            "approve needs --approval and --verdict",
+            out,
+        );
         return 1;
     };
     // The version is the record's current one unless the caller pins it: a
@@ -403,7 +426,8 @@ fn approve(
         None => match kernel.approval(approval) {
             Some(record) => record.grant_version,
             None => {
-                note(out, format!("approval {approval} not found"));
+                let reason = format!("approval {approval} not found");
+                audit_approve_refusal(kernel, session, Some(approval), &reason, out);
                 write_line(
                     out,
                     &json!({ "cli": "summary", "command": "approve", "ok": false }),
