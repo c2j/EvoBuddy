@@ -610,6 +610,7 @@ name = "eb-handoff"
 version = "0.7.42"
 dependencies = [
  "getrandom",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

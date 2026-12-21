@@ -12,9 +12,22 @@ mod archive;
 mod barrier;
 mod package;
 
-pub use archive::{unpack_package, verify_package, write_package, PackagedHandoff, PackageIdentity, PackageInputs, UnpackedPackage, ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC};
-pub use barrier::{generate_capture_id, is_valid_capture_id, BarrierCategory, BarrierError, BarrierRecord, BarrierSession, EventsBinding, ProviderStateBinding, SealedBarrier, WorkspaceBinding};
-pub use package::{category_digest, metadata_paths, validate_events_segment, validate_provider_state_meta, ArtifactEntry, CategoryDisposition, CategoryRecord, EventCoverage, EventRecord, EventsSegment, PackageCategory, PackageError, PackageManifest, PackageReview, PackageValidationError, ProviderStateMeta, ResourceLimits, ReviewNotice, SecretRef, TaskPolicy, TaskState, ARTIFACTS_PATH, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES, PACKAGE_SCHEMA_VERSION, POLICY_PATH, PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH, SECRET_REFS_PATH, TASK_STATE_PATH};
+pub use archive::{
+    unpack_package, verify_package, write_package, PackageIdentity, PackageInputs, PackagedHandoff,
+    UnpackedPackage, ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC,
+};
+pub use barrier::{
+    is_valid_capture_id, BarrierCategory, BarrierError, BarrierRecord, BarrierSession, CaptureId,
+    CaptureIdIssuer, EventsBinding, ProviderStateBinding, SealedBarrier, WorkspaceBinding,
+};
+pub use package::{
+    category_digest, metadata_paths, validate_events_segment, validate_provider_state_meta,
+    ArtifactEntry, CategoryDisposition, CategoryRecord, EventCoverage, EventRecord, EventsSegment,
+    PackageCategory, PackageError, PackageManifest, PackageReview, PackageValidationError,
+    ProviderStateMeta, ResourceLimits, ReviewNotice, SecretRef, TaskPolicy, TaskState,
+    ARTIFACTS_PATH, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES, PACKAGE_SCHEMA_VERSION, POLICY_PATH,
+    PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH, SECRET_REFS_PATH, TASK_STATE_PATH,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -70,7 +83,10 @@ pub enum ValidationError {
     InvalidDigest(String),
     InvalidPath(String),
     DuplicatePath(String),
-    ConflictingDeletedPath { deleted: String, file: String },
+    ConflictingDeletedPath {
+        deleted: String,
+        file: String,
+    },
     TooManyFiles {
         actual: usize,
         limit: usize,
@@ -258,7 +274,12 @@ impl HandoffManifest {
     /// order, which made two manifests with the same entries hash differently.
     pub fn canonicalize(&mut self) {
         self.files.sort_by(|a, b| {
-            (&a.path, &a.sha256, a.size, a.executable).cmp(&(&b.path, &b.sha256, b.size, b.executable))
+            (&a.path, &a.sha256, a.size, a.executable).cmp(&(
+                &b.path,
+                &b.sha256,
+                b.size,
+                b.executable,
+            ))
         });
         self.deleted_paths.sort();
     }
@@ -290,7 +311,9 @@ impl HandoffManifest {
         }
         let manifest: HandoffManifest =
             serde_json::from_slice(bytes).map_err(ManifestError::Parse)?;
-        manifest.validate(limits).map_err(ManifestError::Validation)?;
+        manifest
+            .validate(limits)
+            .map_err(ManifestError::Validation)?;
         Ok(manifest)
     }
 }
@@ -306,7 +329,10 @@ pub fn file_entry(path: impl Into<String>, bytes: &[u8], executable: bool) -> Fi
 
 #[derive(Debug)]
 pub enum CollectionError {
-    Io { path: PathBuf, source: std::io::Error },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     InvalidRoot(PathBuf),
     UnsupportedEntry(PathBuf),
     SourceChanged(PathBuf),
@@ -318,8 +344,12 @@ impl fmt::Display for CollectionError {
         match self {
             Self::Io { path, source } => write!(f, "reading {}: {source}", path.display()),
             Self::InvalidRoot(path) => write!(f, "invalid handoff root {}", path.display()),
-            Self::UnsupportedEntry(path) => write!(f, "unsupported filesystem entry {}", path.display()),
-            Self::SourceChanged(path) => write!(f, "source changed while reading {}", path.display()),
+            Self::UnsupportedEntry(path) => {
+                write!(f, "unsupported filesystem entry {}", path.display())
+            }
+            Self::SourceChanged(path) => {
+                write!(f, "source changed while reading {}", path.display())
+            }
             Self::Validation(error) => error.fmt(f),
         }
     }
@@ -354,7 +384,10 @@ impl std::error::Error for CollectionError {}
 /// alter or resolve to a device (see `is_portable_component`), and names holding
 /// a backslash byte, which a logical path cannot express without becoming a
 /// separator on Windows.
-pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec<FileEntry>, CollectionError> {
+pub fn collect_file_entries(
+    root: &Path,
+    limits: ValidationLimits,
+) -> Result<Vec<FileEntry>, CollectionError> {
     let root_meta = std::fs::symlink_metadata(root).map_err(|source| CollectionError::Io {
         path: root.to_path_buf(),
         source,
@@ -365,7 +398,8 @@ pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec
 
     // Explicit worklist instead of recursion: a deep tree must not grow the
     // call stack, and every directory is re-checked when it is popped.
-    let mut pending: Vec<(PathBuf, FileIdentity)> = vec![(root.to_path_buf(), identity_of(&root_meta))];
+    let mut pending: Vec<(PathBuf, FileIdentity)> =
+        vec![(root.to_path_buf(), identity_of(&root_meta))];
     let mut entries: Vec<FileEntry> = Vec::new();
     let mut collected_total = 0u64;
 
@@ -390,10 +424,11 @@ pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec
                 source,
             })?;
             let path = item.path();
-            let metadata = std::fs::symlink_metadata(&path).map_err(|source| CollectionError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let metadata =
+                std::fs::symlink_metadata(&path).map_err(|source| CollectionError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
             if metadata.file_type().is_symlink() {
                 return Err(CollectionError::UnsupportedEntry(path));
             }
@@ -430,10 +465,12 @@ pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec
                 .checked_add(identity.size)
                 .ok_or(CollectionError::Validation(ValidationError::SizeOverflow))?;
             if projected > limits.max_total_size {
-                return Err(CollectionError::Validation(ValidationError::PackageTooLarge {
-                    actual: projected,
-                    limit: limits.max_total_size,
-                }));
+                return Err(CollectionError::Validation(
+                    ValidationError::PackageTooLarge {
+                        actual: projected,
+                        limit: limits.max_total_size,
+                    },
+                ));
             }
 
             let entry = read_entry(&path, &relative, &identity, collected_total, limits)?;
@@ -455,7 +492,9 @@ pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec
         files: entries.clone(),
         deleted_paths: Vec::new(),
     };
-    manifest.validate(limits).map_err(CollectionError::Validation)?;
+    manifest
+        .validate(limits)
+        .map_err(CollectionError::Validation)?;
     Ok(entries)
 }
 
@@ -494,6 +533,65 @@ pub(crate) fn identity_of(metadata: &Metadata) -> FileIdentity {
 
 pub(crate) fn same_inode(left: &FileIdentity, right: &FileIdentity) -> bool {
     left.dev == right.dev && left.ino == right.ino
+}
+
+/// Object identity used by the handoff package barrier. Unlike content
+/// metadata (`size`/`mtime`), this tuple identifies the filesystem object:
+/// `(dev, ino, btime)` plus the Linux inode generation when the filesystem
+/// exposes it. A delete/recreate that reuses an inode must change at least one
+/// component; `BarrierSession` additionally records observed-missing history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectIdentity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) created: Option<SystemTime>,
+    pub(crate) generation: Option<u64>,
+}
+
+pub(crate) fn object_identity_of(metadata: &Metadata, file: Option<&File>) -> ObjectIdentity {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    ObjectIdentity {
+        dev,
+        ino,
+        created: metadata.created().ok(),
+        generation: file.and_then(inode_generation),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inode_generation(file: &File) -> Option<u64> {
+    use std::os::unix::io::AsRawFd as _;
+    #[cfg(target_pointer_width = "64")]
+    const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
+    #[cfg(target_pointer_width = "32")]
+    const FS_IOC_GETVERSION: libc::c_ulong = 0x8004_7601;
+    let mut generation: libc::c_ulong = 0;
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETVERSION, &mut generation) };
+    (result == 0).then_some(generation as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inode_generation(_file: &File) -> Option<u64> {
+    None
+}
+
+pub(crate) fn metadata_nlink(metadata: &Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        1
+    }
 }
 
 #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
@@ -638,10 +736,12 @@ fn read_entry(
             .checked_add(read_bytes)
             .ok_or(CollectionError::Validation(ValidationError::SizeOverflow))?;
         if running > limits.max_total_size {
-            return Err(CollectionError::Validation(ValidationError::PackageTooLarge {
-                actual: running,
-                limit: limits.max_total_size,
-            }));
+            return Err(CollectionError::Validation(
+                ValidationError::PackageTooLarge {
+                    actual: running,
+                    limit: limits.max_total_size,
+                },
+            ));
         }
         hasher.update(&buffer[..count]);
     }
@@ -728,9 +828,37 @@ fn is_portable_component(component: &str) -> bool {
 /// followed by an extension (`NUL.txt`) still resolves to the device. The
 /// console pseudo-devices CONIN$/CONOUT$ are included for the same reason.
 const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5",
-    "COM6", "COM7", "COM8", "COM9", "COM\u{00b9}", "COM\u{00b2}", "COM\u{00b3}", "LPT0", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u{00b9}", "LPT\u{00b2}",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{00b9}",
+    "COM\u{00b2}",
+    "COM\u{00b3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{00b9}",
+    "LPT\u{00b2}",
     "LPT\u{00b3}",
 ];
 
@@ -747,7 +875,10 @@ pub(crate) fn nfc_normalized(path: &str) -> String {
 }
 
 pub(crate) fn portable_path_key(path: &str) -> String {
-    let normalized: String = nfc_normalized(path).chars().flat_map(char::to_lowercase).collect();
+    let normalized: String = nfc_normalized(path)
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
     // Trailing dots and spaces are stripped by Win32 normalization, so the key
     // has to collapse them even though `validate_logical_path` refuses them.
     normalized
@@ -924,8 +1055,17 @@ mod tests {
         std::fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
         std::fs::write(root.join("README"), b"read me").unwrap();
         let entries = collect_file_entries(&root, ValidationLimits::default()).unwrap();
-        assert_eq!(entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), vec!["README", "src/main.rs"]);
-        assert_eq!(entries[1].sha256, file_entry("x", b"fn main() {}", false).sha256);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["README", "src/main.rs"]
+        );
+        assert_eq!(
+            entries[1].sha256,
+            file_entry("x", b"fn main() {}", false).sha256
+        );
 
         #[cfg(unix)]
         {
@@ -944,10 +1084,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a"), b"123456").unwrap();
-        let limits = ValidationLimits { max_file_size: 5, ..ValidationLimits::default() };
+        let limits = ValidationLimits {
+            max_file_size: 5,
+            ..ValidationLimits::default()
+        };
         assert!(matches!(
             collect_file_entries(&root, limits),
-            Err(CollectionError::Validation(ValidationError::FileTooLarge { .. }))
+            Err(CollectionError::Validation(
+                ValidationError::FileTooLarge { .. }
+            ))
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1011,13 +1156,22 @@ mod tests {
         std::fs::write(&in_place, vec![b'a'; 4096]).unwrap();
         let expected = identity_at(&in_place);
         std::fs::write(&in_place, vec![b'b'; 4096]).unwrap();
-        let handle = std::fs::OpenOptions::new().write(true).open(&in_place).unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&in_place)
+            .unwrap();
         handle
             .set_modified(expected.modified.expect("mtime") + std::time::Duration::from_secs(60))
             .unwrap();
         drop(handle);
         assert!(matches!(
-            read_entry(&in_place, "in-place", &expected, 0, ValidationLimits::default()),
+            read_entry(
+                &in_place,
+                "in-place",
+                &expected,
+                0,
+                ValidationLimits::default()
+            ),
             Err(CollectionError::SourceChanged(_))
         ));
 
@@ -1083,7 +1237,9 @@ mod tests {
         };
         assert!(matches!(
             collect_file_entries(&root, limits),
-            Err(CollectionError::Validation(ValidationError::FileTooLarge { .. }))
+            Err(CollectionError::Validation(
+                ValidationError::FileTooLarge { .. }
+            ))
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1099,7 +1255,9 @@ mod tests {
         };
         assert!(matches!(
             collect_file_entries(&root, limits),
-            Err(CollectionError::Validation(ValidationError::PackageTooLarge { .. }))
+            Err(CollectionError::Validation(
+                ValidationError::PackageTooLarge { .. }
+            ))
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1113,7 +1271,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &payload).unwrap();
         let identity = identity_at(&path);
-        let entry = read_entry(&path, "big.bin", &identity, 0, ValidationLimits::default()).unwrap();
+        let entry =
+            read_entry(&path, "big.bin", &identity, 0, ValidationLimits::default()).unwrap();
         assert_eq!(entry.size, payload.len() as u64);
         assert_eq!(entry.sha256, file_entry("big.bin", &payload, false).sha256);
         let _ = std::fs::remove_dir_all(&root);
@@ -1153,9 +1312,18 @@ mod tests {
             Err(ValidationError::InvalidPath(_))
         ));
 
-        assert_eq!(portable_path_key("docs/readme."), portable_path_key("docs/readme"));
-        assert_eq!(portable_path_key("docs/readme "), portable_path_key("docs/readme"));
-        assert_eq!(portable_path_key("Docs/ReadMe"), portable_path_key("docs/readme"));
+        assert_eq!(
+            portable_path_key("docs/readme."),
+            portable_path_key("docs/readme")
+        );
+        assert_eq!(
+            portable_path_key("docs/readme "),
+            portable_path_key("docs/readme")
+        );
+        assert_eq!(
+            portable_path_key("Docs/ReadMe"),
+            portable_path_key("docs/readme")
+        );
     }
 
     #[test]
@@ -1189,10 +1357,10 @@ mod tests {
             r#"{{"schema_version":1,"task_id":"t","execution_id":"e","migration_id":"m","source_platform":"p","image_digest":"sha256:{zeros}","agent_id":"a","agent_version":"v","files":[],"deleted_paths":[]"#
         );
         assert!(serde_json::from_str::<HandoffManifest>(&format!("{base}}}")).is_ok());
-        assert!(
-            serde_json::from_str::<HandoffManifest>(&format!(r#"{base},"injected_field":true}}"#))
-                .is_err()
-        );
+        assert!(serde_json::from_str::<HandoffManifest>(&format!(
+            r#"{base},"injected_field":true}}"#
+        ))
+        .is_err());
         let entry = format!(
             r#"{{"path":"a","size":1,"sha256":"sha256:{zeros}","executable":false,"injected":1}}"#
         );
@@ -1232,7 +1400,10 @@ mod tests {
         // The literal name keeps its backslash byte instead of being rewritten
         // into a separator, so it can never collide with the real `a/file`.
         assert_eq!(logical_relative_path(&root, &literal).unwrap(), "a\\b");
-        assert_eq!(logical_relative_path(&root, &root.join("a/file")).unwrap(), "a/file");
+        assert_eq!(
+            logical_relative_path(&root, &root.join("a/file")).unwrap(),
+            "a/file"
+        );
 
         // It is refused as unrepresentable rather than mislabelled, and never
         // reported as a duplicate of `a/file`.
@@ -1255,7 +1426,10 @@ mod tests {
         );
         assert!(matches!(
             over.validate(limits),
-            Err(ValidationError::TooManyFiles { actual: 3, limit: 2 })
+            Err(ValidationError::TooManyFiles {
+                actual: 3,
+                limit: 2
+            })
         ));
 
         let within = manifest(vec![file_entry("a", b"x", false)], vec!["gone/a".into()]);

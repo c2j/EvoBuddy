@@ -92,9 +92,11 @@ impl PackageCategory {
     /// v1 category table (EvoRemote docs/14 §2 gap 4).
     pub fn disposition(self) -> CategoryDisposition {
         match self {
-            Self::TaskState | Self::ProviderState | Self::Workspace | Self::Policy | Self::Events => {
-                CategoryDisposition::Required
-            }
+            Self::TaskState
+            | Self::ProviderState
+            | Self::Workspace
+            | Self::Policy
+            | Self::Events => CategoryDisposition::Required,
             Self::SecretRefs | Self::Artifacts => CategoryDisposition::Optional,
             Self::ProcessHandles | Self::ApprovalResponder | Self::OpenSocket | Self::Home => {
                 CategoryDisposition::Rejected
@@ -557,7 +559,11 @@ impl fmt::Display for PackageError {
                 write!(f, "archive entry {path:?} sha256 mismatch")
             }
             Self::SourceChanged(path) => {
-                write!(f, "workspace source changed after barrier capture: {}", path.display())
+                write!(
+                    f,
+                    "workspace source changed after barrier capture: {}",
+                    path.display()
+                )
             }
             Self::WorkspaceChanged { detail } => {
                 write!(f, "workspace changed after barrier capture: {detail}")
@@ -595,14 +601,18 @@ pub fn category_digest(
     entries.sort_by(|a, b| {
         (&a.path, &a.sha256, a.size, a.executable).cmp(&(&b.path, &b.sha256, b.size, b.executable))
     });
-    let mut deleted: Vec<String> = deleted_paths.iter().map(|path| nfc_normalized(path)).collect();
+    let mut deleted: Vec<String> = deleted_paths
+        .iter()
+        .map(|path| nfc_normalized(path))
+        .collect();
     deleted.sort();
     let input = CategoryDigestInput {
         category: category.as_str(),
         files: &entries,
         deleted_paths: &deleted,
     };
-    let bytes = serde_json::to_vec(&input).expect("category digest input serialization cannot fail");
+    let bytes =
+        serde_json::to_vec(&input).expect("category digest input serialization cannot fail");
     format!("sha256:{}", sha256_hex(&bytes))
 }
 
@@ -640,7 +650,10 @@ fn validate_task_state(task: &TaskState) -> Result<(), PackageValidationError> {
     for (field, value) in [
         ("goal", task.goal.as_str()),
         ("current_stage", task.current_stage.as_str()),
-        ("recent_user_instruction", task.recent_user_instruction.as_str()),
+        (
+            "recent_user_instruction",
+            task.recent_user_instruction.as_str(),
+        ),
     ] {
         if value.trim().is_empty() {
             return Err(PackageValidationError::InvalidCategoryPayload {
@@ -800,9 +813,8 @@ pub fn validate_events_segment(
             let id = event.tool_call_id.as_deref().unwrap_or("");
             let class = event.tool_class.as_deref().unwrap_or("");
             let exit = event.exit_status.as_deref().unwrap_or("");
-            let clean = |value: &str| {
-                !value.trim().is_empty() && !value.chars().any(char::is_control)
-            };
+            let clean =
+                |value: &str| !value.trim().is_empty() && !value.chars().any(char::is_control);
             if !clean(id) || !clean(class) || !clean(exit) {
                 return Err(PackageValidationError::InvalidEvent {
                     index,
@@ -844,13 +856,14 @@ pub fn validate_events_segment(
                 detail: "tool_call fields are only valid on kind=tool_call events".to_string(),
             });
         }
-        next_expected = next_expected.checked_add(1).ok_or(
-            PackageValidationError::BarrierCoverageInvalid {
-                from: coverage.from,
-                to: coverage.to,
-                reason: "event sequence overflow",
-            },
-        )?;
+        next_expected =
+            next_expected
+                .checked_add(1)
+                .ok_or(PackageValidationError::BarrierCoverageInvalid {
+                    from: coverage.from,
+                    to: coverage.to,
+                    reason: "event sequence overflow",
+                })?;
     }
     if next_expected != coverage.to {
         return Err(PackageValidationError::EventSequenceMismatch {
@@ -954,11 +967,17 @@ impl PackageManifest {
     pub fn canonicalized(&self) -> Self {
         let mut canonical = self.clone();
         canonical.handoff.canonicalize();
-        canonical.categories.sort_by_key(|record| record.category.canonical_order());
+        canonical
+            .categories
+            .sort_by_key(|record| record.category.canonical_order());
         for record in &mut canonical.categories {
             record.files.sort_by(|a, b| {
-                (&a.path, &a.sha256, a.size, a.executable)
-                    .cmp(&(&b.path, &b.sha256, b.size, b.executable))
+                (&a.path, &a.sha256, a.size, a.executable).cmp(&(
+                    &b.path,
+                    &b.sha256,
+                    b.size,
+                    b.executable,
+                ))
             });
         }
         canonical
@@ -971,10 +990,7 @@ impl PackageManifest {
         format!("sha256:{}", sha256_hex(&bytes))
     }
 
-    pub fn from_json_bytes(
-        bytes: &[u8],
-        limits: ValidationLimits,
-    ) -> Result<Self, PackageError> {
+    pub fn from_json_bytes(bytes: &[u8], limits: ValidationLimits) -> Result<Self, PackageError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(PackageError::ManifestTooLarge {
                 actual: bytes.len(),
@@ -1021,7 +1037,9 @@ impl PackageManifest {
 
     pub fn validate(&self, limits: ValidationLimits) -> Result<(), PackageValidationError> {
         if self.schema_version != PACKAGE_SCHEMA_VERSION {
-            return Err(PackageValidationError::UnsupportedSchema(self.schema_version));
+            return Err(PackageValidationError::UnsupportedSchema(
+                self.schema_version,
+            ));
         }
         self.handoff
             .validate(limits)
@@ -1052,7 +1070,11 @@ impl PackageManifest {
         }
 
         let mut archive_keys = HashSet::new();
-        let mut entry_count = self.handoff.files.len().saturating_add(self.handoff.deleted_paths.len());
+        let mut entry_count = self
+            .handoff
+            .files
+            .len()
+            .saturating_add(self.handoff.deleted_paths.len());
         let mut total_size = 0u64;
         for file in &self.handoff.files {
             let archive_path = format!("workspace/{}", file.path);
@@ -1061,9 +1083,12 @@ impl PackageManifest {
                     ValidationError::DuplicatePath(archive_path),
                 ));
             }
-            total_size = total_size
-                .checked_add(file.size)
-                .ok_or(PackageValidationError::Manifest(ValidationError::SizeOverflow))?;
+            total_size =
+                total_size
+                    .checked_add(file.size)
+                    .ok_or(PackageValidationError::Manifest(
+                        ValidationError::SizeOverflow,
+                    ))?;
         }
 
         let ordered: Vec<&CategoryRecord> = {
@@ -1167,9 +1192,12 @@ impl PackageManifest {
                         },
                     ));
                 }
-                total_size = total_size
-                    .checked_add(file.size)
-                    .ok_or(PackageValidationError::Manifest(ValidationError::SizeOverflow))?;
+                total_size =
+                    total_size
+                        .checked_add(file.size)
+                        .ok_or(PackageValidationError::Manifest(
+                            ValidationError::SizeOverflow,
+                        ))?;
                 if total_size > limits.max_total_size {
                     return Err(PackageValidationError::Manifest(
                         ValidationError::PackageTooLarge {
@@ -1253,33 +1281,38 @@ impl PackageManifest {
             .map(|record| (record.category, record))
             .collect();
 
-        let task_bytes = metadata.get(TASK_STATE_PATH).ok_or(
-            PackageValidationError::MissingCategoryFile {
-                category: PackageCategory::TaskState,
-                path: TASK_STATE_PATH,
-            },
-        )?;
-        let task: TaskState = parse_metadata(PackageCategory::TaskState, TASK_STATE_PATH, task_bytes)?;
+        let task_bytes =
+            metadata
+                .get(TASK_STATE_PATH)
+                .ok_or(PackageValidationError::MissingCategoryFile {
+                    category: PackageCategory::TaskState,
+                    path: TASK_STATE_PATH,
+                })?;
+        let task: TaskState =
+            parse_metadata(PackageCategory::TaskState, TASK_STATE_PATH, task_bytes)?;
         validate_task_state(&task)?;
 
-        let policy_bytes = metadata.get(POLICY_PATH).ok_or(
-            PackageValidationError::MissingCategoryFile {
-                category: PackageCategory::Policy,
-                path: POLICY_PATH,
-            },
-        )?;
-        let policy: TaskPolicy = parse_metadata(PackageCategory::Policy, POLICY_PATH, policy_bytes)?;
+        let policy_bytes =
+            metadata
+                .get(POLICY_PATH)
+                .ok_or(PackageValidationError::MissingCategoryFile {
+                    category: PackageCategory::Policy,
+                    path: POLICY_PATH,
+                })?;
+        let policy: TaskPolicy =
+            parse_metadata(PackageCategory::Policy, POLICY_PATH, policy_bytes)?;
         validate_policy(&policy)?;
 
-        let events_bytes = metadata.get(EVENTS_PATH).ok_or(
-            PackageValidationError::MissingCategoryFile {
-                category: PackageCategory::Events,
-                path: EVENTS_PATH,
-            },
-        )?;
-        let segment: EventsSegment = parse_metadata(PackageCategory::Events, EVENTS_PATH, events_bytes)?;
-        let events_review =
-            validate_events_segment(&segment, Some(self.barrier.events.coverage))?;
+        let events_bytes =
+            metadata
+                .get(EVENTS_PATH)
+                .ok_or(PackageValidationError::MissingCategoryFile {
+                    category: PackageCategory::Events,
+                    path: EVENTS_PATH,
+                })?;
+        let segment: EventsSegment =
+            parse_metadata(PackageCategory::Events, EVENTS_PATH, events_bytes)?;
+        let events_review = validate_events_segment(&segment, Some(self.barrier.events.coverage))?;
         review.notices.extend(events_review.notices);
 
         let meta_bytes = metadata.get(PROVIDER_META_PATH).ok_or(
@@ -1288,8 +1321,11 @@ impl PackageManifest {
                 path: PROVIDER_META_PATH,
             },
         )?;
-        let meta: ProviderStateMeta =
-            parse_metadata(PackageCategory::ProviderState, PROVIDER_META_PATH, meta_bytes)?;
+        let meta: ProviderStateMeta = parse_metadata(
+            PackageCategory::ProviderState,
+            PROVIDER_META_PATH,
+            meta_bytes,
+        )?;
         validate_provider_state_meta(&meta, self.barrier.provider_state.event_cursor)?;
 
         if let Some(_record) = categories.get(&PackageCategory::SecretRefs) {
@@ -1321,7 +1357,9 @@ impl PackageManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::barrier::{is_valid_capture_id, BarrierRecord, EventsBinding, ProviderStateBinding, WorkspaceBinding};
+    use crate::barrier::{
+        is_valid_capture_id, BarrierRecord, EventsBinding, ProviderStateBinding, WorkspaceBinding,
+    };
     use crate::file_entry;
     use crate::SCHEMA_VERSION;
 
@@ -1411,11 +1449,8 @@ mod tests {
         let policy_digest = category_digest(PackageCategory::Policy, &policy_files, &[]);
         let events_digest = category_digest(PackageCategory::Events, &events_files, &[]);
         let provider_digest = category_digest(PackageCategory::ProviderState, &provider_files, &[]);
-        let workspace_digest = category_digest(
-            PackageCategory::Workspace,
-            &workspace_files,
-            &deleted_paths,
-        );
+        let workspace_digest =
+            category_digest(PackageCategory::Workspace, &workspace_files, &deleted_paths);
 
         let categories = vec![
             CategoryRecord {
@@ -1502,28 +1537,74 @@ mod tests {
     #[test]
     fn category_table_matches_v1_contract() {
         let expected = [
-            (PackageCategory::TaskState, CategoryDisposition::Required, "task_state"),
-            (PackageCategory::ProviderState, CategoryDisposition::Required, "provider_state"),
-            (PackageCategory::Workspace, CategoryDisposition::Required, "workspace"),
-            (PackageCategory::Policy, CategoryDisposition::Required, "policy"),
-            (PackageCategory::SecretRefs, CategoryDisposition::Optional, "secret_refs"),
-            (PackageCategory::Artifacts, CategoryDisposition::Optional, "artifacts"),
-            (PackageCategory::Events, CategoryDisposition::Required, "events"),
-            (PackageCategory::ProcessHandles, CategoryDisposition::Rejected, "process_handles"),
-            (PackageCategory::ApprovalResponder, CategoryDisposition::Rejected, "approval_responder"),
-            (PackageCategory::OpenSocket, CategoryDisposition::Rejected, "open_socket"),
+            (
+                PackageCategory::TaskState,
+                CategoryDisposition::Required,
+                "task_state",
+            ),
+            (
+                PackageCategory::ProviderState,
+                CategoryDisposition::Required,
+                "provider_state",
+            ),
+            (
+                PackageCategory::Workspace,
+                CategoryDisposition::Required,
+                "workspace",
+            ),
+            (
+                PackageCategory::Policy,
+                CategoryDisposition::Required,
+                "policy",
+            ),
+            (
+                PackageCategory::SecretRefs,
+                CategoryDisposition::Optional,
+                "secret_refs",
+            ),
+            (
+                PackageCategory::Artifacts,
+                CategoryDisposition::Optional,
+                "artifacts",
+            ),
+            (
+                PackageCategory::Events,
+                CategoryDisposition::Required,
+                "events",
+            ),
+            (
+                PackageCategory::ProcessHandles,
+                CategoryDisposition::Rejected,
+                "process_handles",
+            ),
+            (
+                PackageCategory::ApprovalResponder,
+                CategoryDisposition::Rejected,
+                "approval_responder",
+            ),
+            (
+                PackageCategory::OpenSocket,
+                CategoryDisposition::Rejected,
+                "open_socket",
+            ),
             (PackageCategory::Home, CategoryDisposition::Rejected, "home"),
         ];
         assert_eq!(PackageCategory::all().len(), expected.len());
         for (category, disposition, name) in expected {
             assert_eq!(category.disposition(), disposition, "{name}");
             assert_eq!(category.as_str(), name);
-            assert_eq!(category.is_rejected(), disposition == CategoryDisposition::Rejected);
-            assert_eq!(disposition.as_str(), match disposition {
-                CategoryDisposition::Required => "required",
-                CategoryDisposition::Optional => "optional",
-                CategoryDisposition::Rejected => "rejected",
-            });
+            assert_eq!(
+                category.is_rejected(),
+                disposition == CategoryDisposition::Rejected
+            );
+            assert_eq!(
+                disposition.as_str(),
+                match disposition {
+                    CategoryDisposition::Required => "required",
+                    CategoryDisposition::Optional => "optional",
+                    CategoryDisposition::Rejected => "rejected",
+                }
+            );
             let roundtrip: PackageCategory =
                 serde_json::from_value(serde_json::to_value(category).unwrap()).unwrap();
             assert_eq!(roundtrip, category);
@@ -1585,7 +1666,9 @@ mod tests {
             .retain(|record| record.category != PackageCategory::TaskState);
         assert!(matches!(
             manifest.validate(ValidationLimits::default()),
-            Err(PackageValidationError::MissingRequiredCategory(PackageCategory::TaskState))
+            Err(PackageValidationError::MissingRequiredCategory(
+                PackageCategory::TaskState
+            ))
         ));
 
         for rejected in [
@@ -1611,7 +1694,9 @@ mod tests {
         manifest.categories.push(duplicate);
         assert!(matches!(
             manifest.validate(ValidationLimits::default()),
-            Err(PackageValidationError::DuplicateCategory(PackageCategory::TaskState))
+            Err(PackageValidationError::DuplicateCategory(
+                PackageCategory::TaskState
+            ))
         ));
 
         let (mut manifest, mut metadata) = fixture();
@@ -1667,11 +1752,14 @@ mod tests {
 
         let (mut manifest, _) = fixture();
         let task = record_mut(&mut manifest, PackageCategory::TaskState);
-        task.files.push(file_entry("task_state/task.json/child", b"x", false));
+        task.files
+            .push(file_entry("task_state/task.json/child", b"x", false));
         task.digest = category_digest(PackageCategory::TaskState, &task.files, &[]);
         assert!(matches!(
             manifest.validate(ValidationLimits::default()),
-            Err(PackageValidationError::Manifest(ValidationError::DuplicatePath(_)))
+            Err(PackageValidationError::Manifest(
+                ValidationError::DuplicatePath(_)
+            ))
         ));
 
         let (mut manifest, _) = fixture();
@@ -1713,7 +1801,9 @@ mod tests {
         };
         assert!(matches!(
             manifest.validate(tiny_files),
-            Err(PackageValidationError::Manifest(ValidationError::TooManyFiles { .. }))
+            Err(PackageValidationError::Manifest(
+                ValidationError::TooManyFiles { .. }
+            ))
         ));
         let tiny_size = ValidationLimits {
             max_total_size: 8,
@@ -1721,7 +1811,9 @@ mod tests {
         };
         assert!(matches!(
             manifest.validate(tiny_size),
-            Err(PackageValidationError::Manifest(ValidationError::PackageTooLarge { .. }))
+            Err(PackageValidationError::Manifest(
+                ValidationError::PackageTooLarge { .. }
+            ))
         ));
     }
 
@@ -1817,7 +1909,8 @@ mod tests {
     #[test]
     fn events_segment_validation_rules_and_review_notices() {
         let valid = sample_events();
-        let review = validate_events_segment(&valid, Some(EventCoverage { from: 0, to: 1 })).unwrap();
+        let review =
+            validate_events_segment(&valid, Some(EventCoverage { from: 0, to: 1 })).unwrap();
         assert!(!review.requires_review());
 
         let mut needs_review = valid.clone();
@@ -1827,8 +1920,12 @@ mod tests {
         assert_eq!(
             review.notices,
             vec![
-                ReviewNotice::EffectUnconfirmed { tool_call_id: "call-0".to_string() },
-                ReviewNotice::RetryDisallowed { tool_call_id: "call-0".to_string() },
+                ReviewNotice::EffectUnconfirmed {
+                    tool_call_id: "call-0".to_string()
+                },
+                ReviewNotice::RetryDisallowed {
+                    tool_call_id: "call-0".to_string()
+                },
             ]
         );
 
@@ -1871,7 +1968,10 @@ mod tests {
         non_tool_ok.events[0].seq = 1;
         assert!(matches!(
             validate_events_segment(&non_tool_ok, None),
-            Err(PackageValidationError::EventSequenceMismatch { expected: 0, actual: 1 })
+            Err(PackageValidationError::EventSequenceMismatch {
+                expected: 0,
+                actual: 1
+            })
         ));
 
         let mut gap = sample_events();
@@ -1879,20 +1979,23 @@ mod tests {
         gap.events = vec![sample_event(0), sample_event(2)];
         assert!(matches!(
             validate_events_segment(&gap, None),
-            Err(PackageValidationError::EventSequenceMismatch { expected: 1, actual: 2 })
+            Err(PackageValidationError::EventSequenceMismatch {
+                expected: 1,
+                actual: 2
+            })
         ));
 
         let mut short = sample_events();
         short.coverage = EventCoverage { from: 0, to: 2 };
         assert!(matches!(
             validate_events_segment(&short, None),
-            Err(PackageValidationError::EventSequenceMismatch { expected: 2, actual: 1 })
+            Err(PackageValidationError::EventSequenceMismatch {
+                expected: 2,
+                actual: 1
+            })
         ));
 
-        let mismatch = validate_events_segment(
-            &valid,
-            Some(EventCoverage { from: 0, to: 2 }),
-        );
+        let mismatch = validate_events_segment(&valid, Some(EventCoverage { from: 0, to: 2 }));
         assert!(matches!(
             mismatch,
             Err(PackageValidationError::BarrierCoverageMismatch {
@@ -2002,7 +2105,10 @@ mod tests {
         let mut bad_task = metadata.clone();
         let mut task = sample_task_state();
         task.goal = "   ".to_string();
-        bad_task.insert(TASK_STATE_PATH.to_string(), serde_json::to_vec(&task).unwrap());
+        bad_task.insert(
+            TASK_STATE_PATH.to_string(),
+            serde_json::to_vec(&task).unwrap(),
+        );
         assert!(matches!(
             manifest.validate_payload_metadata(&bad_task),
             Err(PackageValidationError::InvalidCategoryPayload {
@@ -2014,7 +2120,10 @@ mod tests {
         let mut bad_policy = metadata.clone();
         let mut policy = sample_policy();
         policy.resource_limits.max_total_bytes = 1;
-        bad_policy.insert(POLICY_PATH.to_string(), serde_json::to_vec(&policy).unwrap());
+        bad_policy.insert(
+            POLICY_PATH.to_string(),
+            serde_json::to_vec(&policy).unwrap(),
+        );
         assert!(matches!(
             manifest.validate_payload_metadata(&bad_policy),
             Err(PackageValidationError::InvalidPolicy { .. })
@@ -2023,7 +2132,10 @@ mod tests {
         let mut bad_prefix = metadata.clone();
         let mut policy = sample_policy();
         policy.path_prefixes = vec!["../escape".to_string()];
-        bad_prefix.insert(POLICY_PATH.to_string(), serde_json::to_vec(&policy).unwrap());
+        bad_prefix.insert(
+            POLICY_PATH.to_string(),
+            serde_json::to_vec(&policy).unwrap(),
+        );
         assert!(matches!(
             manifest.validate_payload_metadata(&bad_prefix),
             Err(PackageValidationError::InvalidCategoryPayload {
@@ -2045,7 +2157,10 @@ mod tests {
         let mut stale_provider = metadata.clone();
         let mut meta = sample_provider_meta();
         meta.provider_event_cursor = 0;
-        stale_provider.insert(PROVIDER_META_PATH.to_string(), serde_json::to_vec(&meta).unwrap());
+        stale_provider.insert(
+            PROVIDER_META_PATH.to_string(),
+            serde_json::to_vec(&meta).unwrap(),
+        );
         assert!(matches!(
             manifest.validate_payload_metadata(&stale_provider),
             Err(PackageValidationError::ProviderStateStale {
@@ -2199,8 +2314,79 @@ mod tests {
             ValidationLimits::default().max_total_size
         );
         assert_eq!(doc["capture_id"]["regex"], "^cap_[0-9a-f]{32}$");
-        let id = crate::barrier::generate_capture_id().unwrap();
-        assert!(is_valid_capture_id(&id));
+        assert_eq!(
+            doc["capture_id"]["issuance_api"]["internal_generation_public"],
+            false
+        );
+        let session_binding = doc["capture_id"]["issuance_api"]["session_binding"]
+            .as_str()
+            .unwrap();
+        assert!(session_binding.contains("BarrierSession::begin"));
+        assert!(session_binding.contains("CaptureId"));
+        let workspace_identity = &doc["barrier_record"]["workspace_identity"];
+        let identity_fields = workspace_identity["identity_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(identity_fields.iter().any(|field| field.starts_with("dev")));
+        assert!(identity_fields.iter().any(|field| field.starts_with("ino")));
+        assert!(identity_fields
+            .iter()
+            .any(|field| field.contains("created")));
+        assert!(identity_fields
+            .iter()
+            .any(|field| field.contains("generation")));
+        let excluded = workspace_identity["excluded_from_identity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(excluded.contains(&"size"));
+        assert!(excluded.contains(&"mtime"));
+
+        let workspace_forms = &doc["workspace_forms"];
+        assert!(!workspace_forms["accepted"].as_array().unwrap().is_empty());
+        let rejected_forms: Vec<&str> = workspace_forms["rejected_preflight"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["form"].as_str().unwrap())
+            .collect();
+        assert!(rejected_forms
+            .iter()
+            .any(|form| form.contains("Git worktree")));
+        assert!(rejected_forms.iter().any(|form| form.contains("LFS")));
+        assert!(rejected_forms.iter().any(|form| form.contains("symlink")));
+        assert!(rejected_forms
+            .iter()
+            .any(|form| form.contains("permission bits")));
+        assert!(!workspace_forms["not_encoded_in_v1"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let phases = &doc["validation_phases"];
+        assert!(phases["structural_pre_materialization"]["when"]
+            .as_str()
+            .unwrap()
+            .contains("before consuming payload bytes"));
+        let semantic_caveat = phases["payload_semantic_post_stream"]["staging_caveat"]
+            .as_str()
+            .unwrap();
+        assert!(semantic_caveat.contains("discard"));
+        assert!(semantic_caveat.contains("staging"));
+        let import_checks = doc["import_checks"].as_array().unwrap();
+        assert!(import_checks
+            .iter()
+            .any(|check| check.as_str().unwrap().contains("O_NOFOLLOW")));
+
+        let issued = crate::barrier::CaptureIdIssuer::issue().unwrap();
+        let id = issued.as_str();
+        assert!(is_valid_capture_id(id));
+        assert_eq!(crate::barrier::CaptureId::parse(id).unwrap(), issued);
         assert!(is_valid_capture_id(&capture_id('f')));
         assert!(!is_valid_capture_id("cap_abc"));
         assert!(!is_valid_capture_id(&format!("cap_{}", "A".repeat(32))));

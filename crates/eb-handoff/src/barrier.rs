@@ -1,17 +1,19 @@
 use crate::package::{
     category_digest, validate_events_segment, EventCoverage, EventsSegment, PackageCategory,
-    PackageValidationError, ProviderStateMeta, MAX_CATEGORY_METADATA_BYTES,
-    EVENTS_PATH, PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH,
+    PackageValidationError, ProviderStateMeta, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES,
+    PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH,
 };
 use crate::{
-    collect_file_entries, file_entry, hex_of, open_source_file, validate_logical_path,
-    CollectionError, FileEntry, FileIdentity, HandoffManifest, ValidationError, ValidationLimits,
-    SCHEMA_VERSION,
+    collect_file_entries, file_entry, hex_of, metadata_nlink, object_identity_of, open_source_file,
+    validate_logical_path, CollectionError, FileEntry, HandoffManifest, ObjectIdentity,
+    ValidationError, ValidationLimits, SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const CAPTURE_ID_PREFIX: &str = "cap_";
 const CAPTURE_ID_RANDOM_BYTES: usize = 16;
@@ -88,10 +90,46 @@ pub fn is_valid_capture_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub fn generate_capture_id() -> Result<String, BarrierError> {
-    let mut bytes = [0u8; CAPTURE_ID_RANDOM_BYTES];
-    getrandom::fill(&mut bytes).map_err(|error| BarrierError::GenerateRandom(error.to_string()))?;
-    Ok(format!("{CAPTURE_ID_PREFIX}{}", hex_of(&bytes)))
+/// An orchestrator-issued barrier correlation identifier. Construct it either
+/// by parsing an externally issued value or through [`CaptureIdIssuer::issue`];
+/// [`BarrierSession`] only binds an already-issued identifier and never invents
+/// one for the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureId(String);
+
+impl CaptureId {
+    pub fn parse(value: impl Into<String>) -> Result<Self, BarrierError> {
+        let value = value.into();
+        if is_valid_capture_id(&value) {
+            Ok(Self(value))
+        } else {
+            Err(BarrierError::InvalidCaptureId(value))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CaptureId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Orchestrator-side issuer for fresh `capture_id` values. This is the only
+/// public way to mint a new identifier; the session receives a [`CaptureId`]
+/// value supplied by the orchestrator.
+pub struct CaptureIdIssuer;
+
+impl CaptureIdIssuer {
+    pub fn issue() -> Result<CaptureId, BarrierError> {
+        let mut bytes = [0u8; CAPTURE_ID_RANDOM_BYTES];
+        getrandom::fill(&mut bytes)
+            .map_err(|error| BarrierError::GenerateRandom(error.to_string()))?;
+        Ok(CaptureId(format!("{CAPTURE_ID_PREFIX}{}", hex_of(&bytes))))
+    }
 }
 
 #[derive(Debug)]
@@ -122,6 +160,10 @@ pub enum BarrierError {
     WorkspaceCollection(CollectionError),
     WorkspaceInvalid(ValidationError),
     InvalidDeletedPath(String),
+    UnsupportedWorkspaceForm {
+        path: String,
+        form: &'static str,
+    },
     SourceChanged(PathBuf),
     Io {
         path: PathBuf,
@@ -164,6 +206,9 @@ impl fmt::Display for BarrierError {
             Self::InvalidDeletedPath(path) => {
                 write!(f, "invalid deleted workspace path {path:?}")
             }
+            Self::UnsupportedWorkspaceForm { path, form } => {
+                write!(f, "unsupported workspace form {form} at {path:?}")
+            }
             Self::SourceChanged(path) => {
                 write!(f, "workspace source changed during capture: {}", path.display())
             }
@@ -196,7 +241,7 @@ struct CapturedWorkspace {
     root: PathBuf,
     files: Vec<FileEntry>,
     deleted_paths: Vec<String>,
-    identities: HashMap<String, FileIdentity>,
+    identities: HashMap<String, ObjectIdentity>,
     digest: String,
 }
 
@@ -222,16 +267,15 @@ pub struct BarrierSession {
 }
 
 impl BarrierSession {
-    pub fn begin(limits: ValidationLimits) -> Result<Self, BarrierError> {
-        let capture_id = generate_capture_id()?;
-        Ok(Self {
-            capture_id,
+    pub fn begin(capture_id: CaptureId, limits: ValidationLimits) -> Self {
+        Self {
+            capture_id: capture_id.0,
             limits,
             next: NextCapture::Events,
             events: None,
             provider: None,
             workspace: None,
-        })
+        }
     }
 
     pub fn capture_id(&self) -> &str {
@@ -336,7 +380,9 @@ impl BarrierSession {
         self.check_stage(
             NextCapture::ProviderState,
             BarrierCategory::ProviderState,
-            self.provider.as_ref().map(|_| BarrierCategory::ProviderState),
+            self.provider
+                .as_ref()
+                .map(|_| BarrierCategory::ProviderState),
         )?;
         let events = self
             .events
@@ -439,10 +485,19 @@ impl BarrierSession {
             self.workspace.as_ref().map(|_| BarrierCategory::Workspace),
         )?;
         for path in &deleted_paths {
-            validate_logical_path(path).map_err(|_| BarrierError::InvalidDeletedPath(path.clone()))?;
+            validate_logical_path(path)
+                .map_err(|_| BarrierError::InvalidDeletedPath(path.clone()))?;
         }
-        let files = collect_file_entries(root, self.limits)
-            .map_err(BarrierError::WorkspaceCollection)?;
+        let files =
+            collect_file_entries(root, self.limits).map_err(BarrierError::WorkspaceCollection)?;
+        for entry in &files {
+            if let Some(form) = unsupported_workspace_path_form(&entry.path) {
+                return Err(BarrierError::UnsupportedWorkspaceForm {
+                    path: entry.path.clone(),
+                    form,
+                });
+            }
+        }
         let manifest = HandoffManifest {
             schema_version: SCHEMA_VERSION,
             task_id: "workspace".to_string(),
@@ -461,7 +516,7 @@ impl BarrierSession {
         let mut identities = HashMap::new();
         for entry in &files {
             let path = workspace_path(root, &entry.path);
-            let file = open_source_file(&path).map_err(|source| BarrierError::Io {
+            let mut file = open_source_file(&path).map_err(|source| BarrierError::Io {
                 path: path.clone(),
                 source,
             })?;
@@ -472,10 +527,31 @@ impl BarrierSession {
             if !metadata.is_file() {
                 return Err(BarrierError::SourceChanged(path));
             }
-            let identity = crate::identity_of(&metadata);
-            if identity.nlink > 1 || identity.size != entry.size {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if metadata.permissions().mode() & 0o7000 != 0 {
+                    return Err(BarrierError::UnsupportedWorkspaceForm {
+                        path: entry.path.clone(),
+                        form: "special permission bits (setuid/setgid/sticky)",
+                    });
+                }
+            }
+            if metadata_nlink(&metadata) > 1 || metadata.len() != entry.size {
                 return Err(BarrierError::SourceChanged(path));
             }
+            let mut prefix = [0u8; 64];
+            let read = file.read(&mut prefix).map_err(|source| BarrierError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if prefix[..read].starts_with(LFS_POINTER_PREFIX) {
+                return Err(BarrierError::UnsupportedWorkspaceForm {
+                    path: entry.path.clone(),
+                    form: "git-lfs pointer",
+                });
+            }
+            let identity = object_identity_of(&metadata, Some(&file));
             identities.insert(entry.path.clone(), identity);
         }
         let digest = category_digest(PackageCategory::Workspace, &files, &deleted_paths);
@@ -532,8 +608,22 @@ impl BarrierSession {
             workspace_files: workspace.files,
             workspace_deleted_paths: workspace.deleted_paths,
             workspace_identities: workspace.identities,
+            workspace_missing: Mutex::new(HashSet::new()),
         })
     }
+}
+
+const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1";
+
+fn unsupported_workspace_path_form(logical_path: &str) -> Option<&'static str> {
+    let components: Vec<&str> = logical_path.split('/').collect();
+    if components.iter().any(|component| *component == ".git") {
+        return Some("git metadata / worktree or submodule .git entry");
+    }
+    if components.last() == Some(&".gitmodules") {
+        return Some("git submodule configuration (.gitmodules)");
+    }
+    None
 }
 
 pub(crate) fn workspace_path(root: &Path, logical_path: &str) -> PathBuf {
@@ -557,7 +647,8 @@ pub struct SealedBarrier {
     pub(crate) workspace_root: PathBuf,
     pub(crate) workspace_files: Vec<FileEntry>,
     pub(crate) workspace_deleted_paths: Vec<String>,
-    pub(crate) workspace_identities: HashMap<String, FileIdentity>,
+    pub(crate) workspace_identities: HashMap<String, ObjectIdentity>,
+    pub(crate) workspace_missing: Mutex<HashSet<String>>,
 }
 
 impl SealedBarrier {
@@ -567,6 +658,20 @@ impl SealedBarrier {
 
     pub fn record(&self) -> &BarrierRecord {
         &self.record
+    }
+
+    pub(crate) fn workspace_was_missing(&self, logical_path: &str) -> bool {
+        self.workspace_missing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(logical_path)
+    }
+
+    pub(crate) fn mark_workspace_missing(&self, logical_path: &str) {
+        self.workspace_missing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(logical_path.to_string());
     }
 }
 
@@ -613,7 +718,11 @@ mod tests {
         for seq in from..to {
             records.push(EventRecord {
                 seq,
-                kind: if seq % 2 == 0 { "tool_call".to_string() } else { "user_message".to_string() },
+                kind: if seq % 2 == 0 {
+                    "tool_call".to_string()
+                } else {
+                    "user_message".to_string()
+                },
                 tool_call_id: (seq % 2 == 0).then(|| format!("call-{seq}")),
                 tool_class: (seq % 2 == 0).then(|| "read".to_string()),
                 exit_status: (seq % 2 == 0).then(|| "ok".to_string()),
@@ -637,10 +746,11 @@ mod tests {
         }
     }
 
-    fn capture_events_and_provider(
-        session: &mut BarrierSession,
-        coverage_to: u64,
-    ) {
+    fn issue_capture_id() -> CaptureId {
+        CaptureIdIssuer::issue().unwrap()
+    }
+
+    fn capture_events_and_provider(session: &mut BarrierSession, coverage_to: u64) {
         session.capture_events(events(0, coverage_to)).unwrap();
         session
             .capture_provider_state(meta(coverage_to), b"checkpoint".to_vec())
@@ -651,11 +761,25 @@ mod tests {
     fn capture_id_format_uniqueness_and_validation() {
         let mut seen = HashSet::new();
         for _ in 0..64 {
-            let id = generate_capture_id().unwrap();
-            assert!(is_valid_capture_id(&id), "{id}");
+            let issued = CaptureIdIssuer::issue().unwrap();
+            let id = issued.as_str();
+            assert!(is_valid_capture_id(id), "{id}");
             assert_eq!(id.len(), 36);
             assert!(id.starts_with("cap_"));
-            assert!(seen.insert(id));
+            assert_eq!(CaptureId::parse(id).unwrap(), issued);
+            assert!(seen.insert(id.to_string()));
+        }
+        for invalid in [
+            "",
+            "cap_",
+            "cap_ABCDEF",
+            "not-a-cap",
+            "cap_0000000000000000000000000000000g",
+        ] {
+            assert!(matches!(
+                CaptureId::parse(invalid),
+                Err(BarrierError::InvalidCaptureId(value)) if value == invalid
+            ));
         }
         assert!(is_valid_capture_id(&format!("cap_{}", "0".repeat(32))));
         for bad in [
@@ -675,7 +799,7 @@ mod tests {
     #[test]
     fn session_enforces_fixed_capture_order_and_duplicates() {
         let root = TempRoot::new("order");
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         let id = session.capture_id().to_string();
         assert!(is_valid_capture_id(&id));
         assert!(matches!(
@@ -710,7 +834,9 @@ mod tests {
             .unwrap();
         assert!(matches!(
             session.capture_provider_state(meta(1), b"cp".to_vec()),
-            Err(BarrierError::AlreadyCaptured(BarrierCategory::ProviderState))
+            Err(BarrierError::AlreadyCaptured(
+                BarrierCategory::ProviderState
+            ))
         ));
         assert!(matches!(
             session.capture_events(events(0, 1)),
@@ -746,7 +872,7 @@ mod tests {
             category_digest(PackageCategory::Workspace, &sealed.workspace_files, &[])
         );
 
-        let early = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let early = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         assert!(matches!(
             early.seal(),
             Err(BarrierError::MissingCapture(BarrierCategory::Events))
@@ -757,7 +883,7 @@ mod tests {
     fn stale_provider_blocks_capture_and_retries_with_same_capture_id() {
         let root = TempRoot::new("stale");
         std::fs::write(root.path().join("a.txt"), b"a").unwrap();
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         let id = session.capture_id().to_string();
         session.capture_events(events(0, 2)).unwrap();
         let stale = session.capture_provider_state(meta(1), b"checkpoint".to_vec());
@@ -783,10 +909,13 @@ mod tests {
         let sealed = session.seal().unwrap();
         assert_eq!(sealed.capture_id(), id);
         assert_eq!(sealed.record().provider_state.event_cursor, 2);
-        assert_eq!(sealed.record().events.coverage, EventCoverage { from: 0, to: 2 });
+        assert_eq!(
+            sealed.record().events.coverage,
+            EventCoverage { from: 0, to: 2 }
+        );
         assert_eq!(sealed.workspace_files.len(), 1);
 
-        let mut ahead = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut ahead = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         ahead.capture_events(events(0, 1)).unwrap();
         assert!(matches!(
             ahead.capture_provider_state(meta(2), b"cp".to_vec()),
@@ -811,7 +940,7 @@ mod tests {
     #[test]
     fn explicit_empty_events_are_bound_to_the_same_barrier() {
         let root = TempRoot::new("empty");
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         let id = session.capture_id().to_string();
         let empty = EventsSegment {
             schema_version: 1,
@@ -844,7 +973,9 @@ mod tests {
         });
         assert!(matches!(
             session.capture_events(bad_empty),
-            Err(BarrierError::Events(PackageValidationError::UnexpectedExplicitEmpty))
+            Err(BarrierError::Events(
+                PackageValidationError::UnexpectedExplicitEmpty
+            ))
         ));
         session.capture_events(empty).unwrap();
         session
@@ -875,7 +1006,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("dir")).unwrap();
         std::fs::write(root.path().join("keep.txt"), b"data").unwrap();
         std::fs::write(root.path().join("dir/f.txt"), b"nested").unwrap();
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         capture_events_and_provider(&mut session, 1);
 
         for bad in ["../escape", "/abs", "a\\b", "a//b"] {
@@ -888,17 +1019,13 @@ mod tests {
             );
         }
         assert!(matches!(
-            session.capture_workspace(
-                root.path(),
-                vec!["keep.txt".to_string()],
-            ),
-            Err(BarrierError::WorkspaceInvalid(ValidationError::DuplicatePath(_)))
+            session.capture_workspace(root.path(), vec!["keep.txt".to_string()],),
+            Err(BarrierError::WorkspaceInvalid(
+                ValidationError::DuplicatePath(_)
+            ))
         ));
         assert!(matches!(
-            session.capture_workspace(
-                root.path(),
-                vec!["keep.txt/sub".to_string()],
-            ),
+            session.capture_workspace(root.path(), vec!["keep.txt/sub".to_string()],),
             Err(BarrierError::WorkspaceInvalid(
                 ValidationError::ConflictingDeletedPath { .. }
             ))
@@ -908,7 +1035,9 @@ mod tests {
                 root.path(),
                 vec!["gone.txt".to_string(), "gone.txt".to_string()],
             ),
-            Err(BarrierError::WorkspaceInvalid(ValidationError::DuplicatePath(_)))
+            Err(BarrierError::WorkspaceInvalid(
+                ValidationError::DuplicatePath(_)
+            ))
         ));
 
         #[cfg(unix)]
@@ -917,7 +1046,9 @@ mod tests {
             std::os::unix::fs::symlink(root.path().join("keep.txt"), &link).unwrap();
             assert!(matches!(
                 session.capture_workspace(root.path(), Vec::new()),
-                Err(BarrierError::WorkspaceCollection(CollectionError::UnsupportedEntry(_)))
+                Err(BarrierError::WorkspaceCollection(
+                    CollectionError::UnsupportedEntry(_)
+                ))
             ));
             std::fs::remove_file(link).unwrap();
         }
@@ -954,7 +1085,7 @@ mod tests {
     fn workspace_capture_rejects_invalid_root_limits_and_metadata_caps() {
         let root = TempRoot::new("rooterrors");
         let missing = root.path().join("missing");
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
         capture_events_and_provider(&mut session, 1);
         assert!(matches!(
             session.capture_workspace(&missing, Vec::new()),
@@ -964,14 +1095,16 @@ mod tests {
         std::fs::write(&file_root, b"x").unwrap();
         assert!(matches!(
             session.capture_workspace(&file_root, Vec::new()),
-            Err(BarrierError::WorkspaceCollection(CollectionError::InvalidRoot(_)))
+            Err(BarrierError::WorkspaceCollection(
+                CollectionError::InvalidRoot(_)
+            ))
         ));
 
         let tiny_limits = ValidationLimits {
             max_file_size: 16,
             ..ValidationLimits::default()
         };
-        let mut tiny = BarrierSession::begin(tiny_limits).unwrap();
+        let mut tiny = BarrierSession::begin(issue_capture_id(), tiny_limits);
         assert!(matches!(
             tiny.capture_events(events(0, 1)),
             Err(BarrierError::Events(PackageValidationError::Manifest(
@@ -984,22 +1117,97 @@ mod tests {
             max_file_size: 300,
             ..ValidationLimits::default()
         };
-        let mut small = BarrierSession::begin(limits).unwrap();
+        let mut small = BarrierSession::begin(issue_capture_id(), limits);
         small.capture_events(events(0, 1)).unwrap();
         assert!(matches!(
             small.capture_provider_state(meta(1), vec![b'c'; 301]),
-            Err(BarrierError::ProviderState(PackageValidationError::Manifest(
-                ValidationError::FileTooLarge { .. }
-            )))
+            Err(BarrierError::ProviderState(
+                PackageValidationError::Manifest(ValidationError::FileTooLarge { .. })
+            ))
         ));
         small
             .capture_provider_state(meta(1), b"checkpoint".to_vec())
             .unwrap();
         assert!(matches!(
             small.capture_workspace(root.path(), Vec::new()),
-            Err(BarrierError::WorkspaceCollection(CollectionError::Validation(
-                ValidationError::FileTooLarge { .. }
-            )))
+            Err(BarrierError::WorkspaceCollection(
+                CollectionError::Validation(ValidationError::FileTooLarge { .. })
+            ))
         ));
+    }
+
+    #[test]
+    fn orchestrator_supplied_capture_id_is_used_verbatim() {
+        let root = TempRoot::new("supplied");
+        let supplied = "cap_0123456789abcdef0123456789abcdef";
+        let id = CaptureId::parse(supplied).unwrap();
+        assert_eq!(id.as_str(), supplied);
+        assert_eq!(id.to_string(), supplied);
+        let mut session = BarrierSession::begin(id.clone(), ValidationLimits::default());
+        assert_eq!(session.capture_id(), supplied);
+        capture_events_and_provider(&mut session, 1);
+        session.capture_workspace(root.path(), Vec::new()).unwrap();
+        let sealed = session.seal().unwrap();
+        assert_eq!(sealed.capture_id(), supplied);
+        let record = sealed.record();
+        assert_eq!(record.capture_id, supplied);
+        assert_eq!(record.events.capture_id, supplied);
+        assert_eq!(record.provider_state.capture_id, supplied);
+        assert_eq!(record.workspace.capture_id, supplied);
+    }
+
+    #[test]
+    fn workspace_capture_preflight_rejects_unsupported_forms() {
+        let reject = |root: &Path, expected: &str| {
+            let mut session =
+                BarrierSession::begin(issue_capture_id(), ValidationLimits::default());
+            capture_events_and_provider(&mut session, 1);
+            match session.capture_workspace(root, Vec::new()) {
+                Err(BarrierError::UnsupportedWorkspaceForm { form, .. }) => {
+                    assert!(form.contains(expected), "form {form:?} lacks {expected:?}");
+                }
+                other => panic!("expected UnsupportedWorkspaceForm, got {other:?}"),
+            }
+        };
+
+        let git_dir = TempRoot::new("gitdir");
+        std::fs::create_dir_all(git_dir.path().join(".git")).unwrap();
+        std::fs::write(git_dir.path().join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        reject(git_dir.path(), "git metadata");
+
+        let nested_git = TempRoot::new("nestedgit");
+        std::fs::create_dir_all(nested_git.path().join("sub")).unwrap();
+        std::fs::write(
+            nested_git.path().join("sub/.git"),
+            b"gitdir: ../.git/modules/sub\n",
+        )
+        .unwrap();
+        reject(nested_git.path(), "git metadata");
+
+        let gitmodules = TempRoot::new("gitmodules");
+        std::fs::write(
+            gitmodules.path().join(".gitmodules"),
+            b"[submodule \"sub\"]\n\tpath = sub\n",
+        )
+        .unwrap();
+        reject(gitmodules.path(), "submodule");
+
+        let lfs = TempRoot::new("lfs");
+        std::fs::write(
+            lfs.path().join("model.bin"),
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 3\n",
+        )
+        .unwrap();
+        reject(lfs.path(), "git-lfs");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let special = TempRoot::new("specialmode");
+            let path = special.path().join("setuid");
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4755)).unwrap();
+            reject(special.path(), "permission bits");
+        }
     }
 }

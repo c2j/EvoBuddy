@@ -1,14 +1,14 @@
 use crate::barrier::{workspace_path, SealedBarrier};
 use crate::package::{
-    category_digest, metadata_paths, ArtifactEntry, CategoryRecord, PackageCategory,
-    PackageError, PackageManifest, PackageReview, PackageValidationError,
-    SecretRef, TaskPolicy, TaskState, ARTIFACTS_PATH, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES,
-    PACKAGE_SCHEMA_VERSION, POLICY_PATH, PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH,
-    SECRET_REFS_PATH, TASK_STATE_PATH,
+    category_digest, metadata_paths, ArtifactEntry, CategoryRecord, PackageCategory, PackageError,
+    PackageManifest, PackageReview, PackageValidationError, SecretRef, TaskPolicy, TaskState,
+    ARTIFACTS_PATH, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES, PACKAGE_SCHEMA_VERSION, POLICY_PATH,
+    PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH, SECRET_REFS_PATH, TASK_STATE_PATH,
 };
 use crate::{
-    file_entry, hex_of, identity_of, open_flags, open_source_file, FileEntry, HandoffManifest,
-    ValidationLimits, MAX_MANIFEST_BYTES, READ_CHUNK_BYTES, SCHEMA_VERSION,
+    file_entry, hex_of, metadata_nlink, object_identity_of, open_flags, open_source_file,
+    FileEntry, HandoffManifest, ValidationLimits, MAX_MANIFEST_BYTES, READ_CHUNK_BYTES,
+    SCHEMA_VERSION,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -83,8 +83,7 @@ fn metadata_record(
 ) -> Result<CategoryRecord, PackageError> {
     let mut files = files;
     files.sort_by(|a, b| {
-        (&a.path, &a.sha256, a.size, a.executable)
-            .cmp(&(&b.path, &b.sha256, b.size, b.executable))
+        (&a.path, &a.sha256, a.size, a.executable).cmp(&(&b.path, &b.sha256, b.size, b.executable))
     });
     let digest = category_digest(category, &files, &[]);
     Ok(CategoryRecord {
@@ -97,7 +96,8 @@ fn metadata_record(
 fn create_temp_file(parent: &Path, dest_name: &str) -> Result<(File, PathBuf), PackageError> {
     for _ in 0..8 {
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|error| PackageError::RandomSource(error.to_string()))?;
+        getrandom::fill(&mut random)
+            .map_err(|error| PackageError::RandomSource(error.to_string()))?;
         let name = format!(".{dest_name}.tmp-{}", hex_of(&random));
         let path = parent.join(name);
         let mut options = OpenOptions::new();
@@ -188,8 +188,7 @@ pub fn write_package(
         TASK_STATE_PATH,
         &inputs.task_state,
     )?;
-    let policy_bytes =
-        serialize_payload(PackageCategory::Policy, POLICY_PATH, &inputs.policy)?;
+    let policy_bytes = serialize_payload(PackageCategory::Policy, POLICY_PATH, &inputs.policy)?;
     let events_bytes = sealed.events_bytes.clone();
     let mut metadata_bytes: HashMap<String, Vec<u8>> = HashMap::new();
     metadata_bytes.insert(TASK_STATE_PATH.to_string(), task_bytes);
@@ -205,7 +204,9 @@ pub fn write_package(
         PackageCategory::TaskState,
         vec![file_entry(
             TASK_STATE_PATH,
-            metadata_bytes.get(TASK_STATE_PATH).expect("task bytes inserted"),
+            metadata_bytes
+                .get(TASK_STATE_PATH)
+                .expect("task bytes inserted"),
             false,
         )],
     )?;
@@ -232,7 +233,9 @@ pub fn write_package(
         PackageCategory::Policy,
         vec![file_entry(
             POLICY_PATH,
-            metadata_bytes.get(POLICY_PATH).expect("policy bytes inserted"),
+            metadata_bytes
+                .get(POLICY_PATH)
+                .expect("policy bytes inserted"),
             false,
         )],
     )?;
@@ -257,16 +260,12 @@ pub fn write_package(
         categories.push(record);
     }
 
-    let events_record = metadata_record(
-        PackageCategory::Events,
-        sealed.events_files.clone(),
-    )?;
+    let events_record = metadata_record(PackageCategory::Events, sealed.events_files.clone())?;
     categories.push(events_record);
 
     let mut files = sealed.workspace_files.clone();
     files.sort_by(|a, b| {
-        (&a.path, &a.sha256, a.size, a.executable)
-            .cmp(&(&b.path, &b.sha256, b.size, b.executable))
+        (&a.path, &a.sha256, a.size, a.executable).cmp(&(&b.path, &b.sha256, b.size, b.executable))
     });
     let mut deleted_paths = sealed.workspace_deleted_paths.clone();
     deleted_paths.sort();
@@ -300,9 +299,8 @@ pub fn write_package(
     manifest
         .validate(limits)
         .map_err(PackageError::Validation)?;
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|error| {
-        PackageError::ManifestParse(error)
-    })?;
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|error| PackageError::ManifestParse(error))?;
     if manifest_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(PackageError::ManifestTooLarge {
             actual: manifest_bytes.len(),
@@ -350,13 +348,17 @@ pub fn write_package(
                     detail: format!("missing captured identity for {logical_path:?}"),
                 })?;
             let source_path = workspace_path(&sealed.workspace_root, logical_path);
+            if sealed.workspace_was_missing(logical_path) {
+                return Err(PackageError::SourceChanged(source_path));
+            }
             let mut file = match open_source_file(&source_path) {
                 Ok(file) => file,
                 Err(source) => {
                     let is_symlink = std::fs::symlink_metadata(&source_path)
                         .map(|meta| meta.file_type().is_symlink())
                         .unwrap_or(false);
-                    if is_symlink {
+                    if is_symlink || source.kind() == std::io::ErrorKind::NotFound {
+                        sealed.mark_workspace_missing(logical_path);
                         return Err(PackageError::SourceChanged(source_path));
                     }
                     return Err(PackageError::Io {
@@ -371,8 +373,8 @@ pub fn write_package(
             if !opened.is_file() {
                 return Err(PackageError::SourceChanged(source_path));
             }
-            let opened_identity = identity_of(&opened);
-            if opened_identity != *identity || opened_identity.nlink > 1 {
+            let opened_identity = object_identity_of(&opened, Some(&file));
+            if opened_identity != *identity || metadata_nlink(&opened) > 1 {
                 return Err(PackageError::SourceChanged(source_path));
             }
             let mut hasher = Sha256::new();
@@ -403,22 +405,29 @@ pub fn write_package(
             let after = file
                 .metadata()
                 .map_err(|source| io_at(&source_path, source))?;
-            if identity_of(&after) != opened_identity {
+            if object_identity_of(&after, Some(&file)) != opened_identity
+                || metadata_nlink(&after) > 1
+                || after.len() != opened.len()
+            {
                 return Err(PackageError::SourceChanged(source_path));
             }
             let actual = format!("sha256:{}", hex_of(&hasher.finalize()));
             if actual != entry.sha256 {
                 return Err(PackageError::WorkspaceChanged {
-                    detail: format!("workspace file {logical_path:?} content changed after capture"),
+                    detail: format!(
+                        "workspace file {logical_path:?} content changed after capture"
+                    ),
                 });
             }
         } else {
             let bytes = if archive_path == PROVIDER_CHECKPOINT_PATH {
                 &sealed.provider_checkpoint
             } else {
-                metadata_bytes.get(archive_path).ok_or(
-                    PackageError::ArchiveCorrupt("metadata entry missing from writer state"),
-                )?
+                metadata_bytes
+                    .get(archive_path)
+                    .ok_or(PackageError::ArchiveCorrupt(
+                        "metadata entry missing from writer state",
+                    ))?
             };
             let actual = format!("sha256:{}", crate::sha256_hex(bytes));
             if bytes.len() as u64 != entry.size || actual != entry.sha256 {
@@ -518,9 +527,322 @@ fn split_safe_archive_path(archive_path: &str) -> Result<Vec<&str>, PackageError
 
 struct Extractor {
     root: PathBuf,
+    #[cfg(unix)]
+    root_dir: File,
+}
+
+#[cfg(unix)]
+mod unix_extract {
+    use super::{PackageError, Path};
+    use std::ffi::{CStr, CString, OsStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, PathBuf};
+
+    fn c_name(name: &OsStr, display: &Path) -> Result<CString, PackageError> {
+        CString::new(name.as_bytes())
+            .map_err(|_| PackageError::InvalidDestination(display.to_path_buf()))
+    }
+
+    pub(super) fn stat_kind_at(dir_fd: RawFd, name: &CStr) -> Option<u32> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let result =
+            unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
+        (result == 0).then_some((stat.st_mode as u32) & (libc::S_IFMT as u32))
+    }
+
+    fn open_anchor(absolute: bool) -> Result<File, PackageError> {
+        let (raw, path) = if absolute {
+            (b"/\0".as_ptr().cast::<libc::c_char>(), PathBuf::from("/"))
+        } else {
+            (b".\0".as_ptr().cast::<libc::c_char>(), PathBuf::from("."))
+        };
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(raw, flags) };
+        if fd < 0 {
+            return Err(PackageError::Io {
+                path,
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn mkdirat_component(dir_fd: RawFd, name: &CStr) -> Result<bool, io::Error> {
+        let result = unsafe { libc::mkdirat(dir_fd, name.as_ptr(), 0o700) };
+        if result == 0 {
+            Ok(true)
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    fn openat_dir(dir_fd: RawFd, name: &CStr) -> Result<File, io::Error> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    fn classify_dir_error(
+        dir_fd: RawFd,
+        name: &CStr,
+        display: PathBuf,
+        source: io::Error,
+        staging: bool,
+    ) -> PackageError {
+        match stat_kind_at(dir_fd, name) {
+            Some(kind) if kind == libc::S_IFLNK as u32 => {
+                if staging {
+                    PackageError::StagingSymlink(display)
+                } else {
+                    PackageError::SymlinkDestination(display)
+                }
+            }
+            Some(kind) if kind != libc::S_IFDIR as u32 => {
+                if staging {
+                    PackageError::InvalidDestination(display)
+                } else {
+                    PackageError::SymlinkDestination(display)
+                }
+            }
+            Some(_) => PackageError::Io {
+                path: display,
+                source,
+            },
+            None => PackageError::Io {
+                path: display,
+                source,
+            },
+        }
+    }
+
+    pub(super) fn dir_is_empty(dir: &File, path: &Path) -> Result<bool, PackageError> {
+        let duplicate = unsafe { libc::dup(dir.as_raw_fd()) };
+        if duplicate < 0 {
+            return Err(PackageError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        let handle = unsafe { libc::fdopendir(duplicate) };
+        if handle.is_null() {
+            let source = io::Error::last_os_error();
+            unsafe { libc::close(duplicate) };
+            return Err(PackageError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        let mut empty = true;
+        loop {
+            clear_errno();
+            let entry = unsafe { libc::readdir(handle) };
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error().unwrap_or(0) != 0 {
+                    unsafe { libc::closedir(handle) };
+                    return Err(PackageError::Io {
+                        path: path.to_path_buf(),
+                        source: error,
+                    });
+                }
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                empty = false;
+                break;
+            }
+        }
+        unsafe { libc::closedir(handle) };
+        Ok(empty)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn clear_errno() {
+        unsafe { *libc::__errno_location() = 0 };
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    fn clear_errno() {
+        unsafe { *libc::__error() = 0 };
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    fn clear_errno() {}
+
+    pub(super) fn prepare(staging: &Path) -> Result<File, PackageError> {
+        let absolute = staging.is_absolute();
+        let mut anchor: Option<File> = None;
+        let mut display = PathBuf::new();
+        let mut last_created = false;
+        if absolute {
+            display.push("/");
+        }
+        for component in staging.components() {
+            match component {
+                Component::RootDir => {
+                    if anchor.is_none() {
+                        anchor = Some(open_anchor(true)?);
+                    }
+                    continue;
+                }
+                Component::CurDir => continue,
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(PackageError::InvalidDestination(staging.to_path_buf()));
+                }
+                Component::Normal(name) => {
+                    display.push(name);
+                    if anchor.is_none() {
+                        anchor = Some(open_anchor(absolute)?);
+                    }
+                    let parent = anchor.as_ref().expect("anchor initialized");
+                    let parent_fd = parent.as_raw_fd();
+                    let name = c_name(name, &display)?;
+                    let created =
+                        mkdirat_component(parent_fd, &name).map_err(|source| PackageError::Io {
+                            path: display.clone(),
+                            source,
+                        })?;
+                    match openat_dir(parent_fd, &name) {
+                        Ok(next) => {
+                            anchor = Some(next);
+                            last_created = created;
+                        }
+                        Err(source) => {
+                            return Err(classify_dir_error(
+                                parent_fd,
+                                &name,
+                                display.clone(),
+                                source,
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let dir = anchor.ok_or_else(|| PackageError::InvalidDestination(staging.to_path_buf()))?;
+        if !last_created && !dir_is_empty(&dir, staging)? {
+            return Err(PackageError::StagingNotEmpty(staging.to_path_buf()));
+        }
+        let result = unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
+        if result != 0 {
+            return Err(PackageError::Io {
+                path: staging.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn create_file(
+        root_dir: &File,
+        root: &Path,
+        archive_path: &str,
+    ) -> Result<File, PackageError> {
+        let parts = super::split_safe_archive_path(archive_path)?;
+        let root_fd = root_dir.as_raw_fd();
+        let duplicate = unsafe { libc::dup(root_fd) };
+        if duplicate < 0 {
+            return Err(PackageError::Io {
+                path: root.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        let mut current = unsafe { File::from_raw_fd(duplicate) };
+        let mut display = root.to_path_buf();
+        for part in &parts[..parts.len() - 1] {
+            display.push(part);
+            let name = c_name(OsStr::new(part), &display)?;
+            let parent_fd = current.as_raw_fd();
+            mkdirat_component(parent_fd, &name).map_err(|source| PackageError::Io {
+                path: display.clone(),
+                source,
+            })?;
+            match openat_dir(parent_fd, &name) {
+                Ok(next) => current = next,
+                Err(source) => {
+                    return Err(classify_dir_error(
+                        parent_fd,
+                        &name,
+                        display.clone(),
+                        source,
+                        false,
+                    ));
+                }
+            }
+        }
+        let last = parts[parts.len() - 1];
+        display.push(last);
+        let name = c_name(OsStr::new(last), &display)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let source = io::Error::last_os_error();
+            if stat_kind_at(current.as_raw_fd(), &name) == Some(libc::S_IFLNK as u32) {
+                return Err(PackageError::SymlinkDestination(display));
+            }
+            return Err(PackageError::Io {
+                path: display,
+                source,
+            });
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
 }
 
 impl Extractor {
+    #[cfg(unix)]
+    fn prepare(staging: &Path) -> Result<Self, PackageError> {
+        let root_dir = unix_extract::prepare(staging)?;
+        Ok(Self {
+            root: staging.to_path_buf(),
+            root_dir,
+        })
+    }
+
+    #[cfg(unix)]
+    fn create_file(&self, archive_path: &str, _entry: &FileEntry) -> Result<File, PackageError> {
+        unix_extract::create_file(&self.root_dir, &self.root, archive_path)
+    }
+
+    #[cfg(not(unix))]
     fn prepare(staging: &Path) -> Result<Self, PackageError> {
         match std::fs::symlink_metadata(staging) {
             Ok(metadata) => {
@@ -530,21 +852,13 @@ impl Extractor {
                 if !metadata.is_dir() {
                     return Err(PackageError::InvalidDestination(staging.to_path_buf()));
                 }
-                let mut entries = std::fs::read_dir(staging).map_err(|source| PackageError::Io {
-                    path: staging.to_path_buf(),
-                    source,
-                })?;
+                let mut entries =
+                    std::fs::read_dir(staging).map_err(|source| PackageError::Io {
+                        path: staging.to_path_buf(),
+                        source,
+                    })?;
                 if entries.next().is_some() {
                     return Err(PackageError::StagingNotEmpty(staging.to_path_buf()));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|source| PackageError::Io {
-                            path: staging.to_path_buf(),
-                            source,
-                        })?;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -552,18 +866,6 @@ impl Extractor {
                     path: staging.to_path_buf(),
                     source,
                 })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        staging,
-                        std::fs::Permissions::from_mode(0o700),
-                    )
-                    .map_err(|source| PackageError::Io {
-                        path: staging.to_path_buf(),
-                        source,
-                    })?;
-                }
             }
             Err(source) => {
                 return Err(PackageError::Io {
@@ -577,7 +879,8 @@ impl Extractor {
         })
     }
 
-    fn create_file(&self, archive_path: &str, entry: &FileEntry) -> Result<File, PackageError> {
+    #[cfg(not(unix))]
+    fn create_file(&self, archive_path: &str, _entry: &FileEntry) -> Result<File, PackageError> {
         let parts = split_safe_archive_path(archive_path)?;
         let mut parent = self.root.clone();
         for part in &parts[..parts.len() - 1] {
@@ -589,21 +892,16 @@ impl Extractor {
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let mut builder = std::fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt as _;
-                        builder.mode(0o700);
-                    }
-                    match builder.create(&parent) {
+                    match std::fs::create_dir(&parent) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let metadata = std::fs::symlink_metadata(&parent).map_err(|source| {
-                                PackageError::Io {
-                                    path: parent.clone(),
-                                    source,
-                                }
-                            })?;
+                            let metadata =
+                                std::fs::symlink_metadata(&parent).map_err(|source| {
+                                    PackageError::Io {
+                                        path: parent.clone(),
+                                        source,
+                                    }
+                                })?;
                             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                                 return Err(PackageError::SymlinkDestination(parent));
                             }
@@ -627,12 +925,6 @@ impl Extractor {
         let file_path = parent.join(parts[parts.len() - 1]);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-            options.custom_flags(open_flags());
-        }
         match options.open(&file_path) {
             Ok(file) => Ok(file),
             Err(error) => {
@@ -644,7 +936,6 @@ impl Extractor {
                         return Err(PackageError::SymlinkDestination(file_path));
                     }
                 }
-                let _ = entry;
                 Err(PackageError::Io {
                     path: file_path,
                     source: error,
@@ -688,9 +979,7 @@ fn process_archive<R: Read>(
                     source,
                 })?;
             if count == 0 {
-                return Err(PackageError::Truncated {
-                    path: archive_path,
-                });
+                return Err(PackageError::Truncated { path: archive_path });
             }
             hasher.update(&buffer[..count]);
             if let Some(bytes) = captured.as_mut() {
@@ -729,9 +1018,7 @@ fn process_archive<R: Read>(
         }
         let actual = format!("sha256:{}", hex_of(&hasher.finalize()));
         if actual != entry.sha256 {
-            return Err(PackageError::ContentHashMismatch {
-                path: archive_path,
-            });
+            return Err(PackageError::ContentHashMismatch { path: archive_path });
         }
         if let Some(bytes) = captured {
             metadata.insert(archive_path, bytes);
@@ -784,7 +1071,7 @@ pub fn unpack_package<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::barrier::{generate_capture_id, is_valid_capture_id, BarrierSession, SealedBarrier};
+    use crate::barrier::{is_valid_capture_id, BarrierSession, CaptureIdIssuer, SealedBarrier};
     use crate::package::{
         ArtifactEntry, CategoryRecord, EventCoverage, EventRecord, EventsSegment, PackageCategory,
         PackageValidationError, ProviderStateMeta, ResourceLimits, ReviewNotice, SecretRef,
@@ -810,6 +1097,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
+            let path = std::fs::canonicalize(&path).unwrap();
             Self { path }
         }
 
@@ -851,7 +1139,7 @@ mod tests {
     fn sample_policy() -> TaskPolicy {
         TaskPolicy {
             tool_class_allowlist: vec!["read".to_string(), "write".to_string()],
-            path_prefixes: vec!["src".to_string(), "." .to_string()],
+            path_prefixes: vec!["src".to_string(), ".".to_string()],
             resource_limits: ResourceLimits {
                 max_file_bytes: 1024,
                 max_total_bytes: 4096,
@@ -929,7 +1217,10 @@ mod tests {
         meta: ProviderStateMeta,
         deleted_paths: Vec<String>,
     ) -> SealedBarrier {
-        let mut session = BarrierSession::begin(ValidationLimits::default()).unwrap();
+        let mut session = BarrierSession::begin(
+            CaptureIdIssuer::issue().unwrap(),
+            ValidationLimits::default(),
+        );
         let cursor = events.coverage.to;
         assert_eq!(meta.provider_event_cursor, cursor);
         session.capture_events(events).unwrap();
@@ -1106,10 +1397,7 @@ mod tests {
         assert_eq!(packaged.manifest_digest.len(), 7 + 64);
         assert_eq!(packaged.manifest.schema_version, PACKAGE_SCHEMA_VERSION);
         assert_eq!(packaged.manifest.categories.len(), 7);
-        assert_eq!(
-            packaged.manifest.barrier.capture_id,
-            sealed.capture_id()
-        );
+        assert_eq!(packaged.manifest.barrier.capture_id, sealed.capture_id());
         assert!(is_valid_capture_id(&packaged.manifest.barrier.capture_id));
         assert_eq!(
             packaged
@@ -1121,7 +1409,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["README.md", "caf\u{e9}.txt", "src/main.rs"]
         );
-        assert_eq!(packaged.manifest.handoff.deleted_paths, vec!["old/deleted.txt"]);
+        assert_eq!(
+            packaged.manifest.handoff.deleted_paths,
+            vec!["old/deleted.txt"]
+        );
         assert_eq!(
             packaged.manifest.barrier.events.content_sha256,
             packaged
@@ -1142,8 +1433,7 @@ mod tests {
         assert_eq!(bytes, bytes2);
         assert_eq!(packaged.manifest_digest, packaged2.manifest_digest);
 
-        let verified =
-            verify_package(Cursor::new(&bytes), ValidationLimits::default()).unwrap();
+        let verified = verify_package(Cursor::new(&bytes), ValidationLimits::default()).unwrap();
         assert_eq!(verified.manifest, packaged.manifest);
         assert_eq!(verified.manifest_digest, packaged.manifest_digest);
         assert!(!verified.review.requires_review());
@@ -1315,7 +1605,9 @@ mod tests {
                 &invalid_refs,
                 ValidationLimits::default()
             ),
-            Err(PackageError::Validation(PackageValidationError::InvalidSecretRef { .. }))
+            Err(PackageError::Validation(
+                PackageValidationError::InvalidSecretRef { .. }
+            ))
         ));
         assert!(!fresh.exists());
 
@@ -1330,7 +1622,9 @@ mod tests {
                 &invalid_policy,
                 ValidationLimits::default()
             ),
-            Err(PackageError::Validation(PackageValidationError::InvalidPolicy { .. }))
+            Err(PackageError::Validation(
+                PackageValidationError::InvalidPolicy { .. }
+            ))
         ));
         assert!(!fresh.exists());
     }
@@ -1373,6 +1667,8 @@ mod tests {
         let root2 = base_workspace("replaced");
         let sealed2 = seal_session(root2.path(), sample_events(), sample_meta(), Vec::new());
         let dest2 = out.path().join("replaced.ebh");
+        #[cfg(unix)]
+        let pinned_inode = File::open(root2.path().join("src/main.rs")).unwrap();
         std::fs::remove_file(root2.path().join("src/main.rs")).unwrap();
         write_workspace_file(root2.path(), "src/main.rs", b"fn main() {}\n", true);
         let result = write_package(
@@ -1382,12 +1678,112 @@ mod tests {
             &sample_inputs(),
             ValidationLimits::default(),
         );
+        #[cfg(unix)]
+        {
+            drop(pinned_inode);
+            assert!(matches!(result, Err(PackageError::SourceChanged(_))));
+        }
+        #[cfg(not(unix))]
         assert!(matches!(
             result,
             Err(PackageError::SourceChanged(_)) | Err(PackageError::WorkspaceChanged { .. })
         ));
         assert!(!dest2.exists());
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn writer_tracks_object_identity_and_observed_missing_history() {
+        let root = base_workspace("identity");
+        let sealed = seal_session(root.path(), sample_events(), sample_meta(), Vec::new());
+        let readme = root.path().join("README.md");
+        let before = File::open(&readme).unwrap();
+        let before_meta = before.metadata().unwrap();
+        let before_identity = object_identity_of(&before_meta, Some(&before));
+        {
+            use std::io::Write as _;
+            let mut file = OpenOptions::new().write(true).open(&readme).unwrap();
+            file.write_all(b"# other!!\n").unwrap();
+            file.flush().unwrap();
+        }
+        let after = File::open(&readme).unwrap();
+        let after_meta = after.metadata().unwrap();
+        let after_identity = object_identity_of(&after_meta, Some(&after));
+        assert_eq!(
+            before_identity, after_identity,
+            "in-place content changes keep object identity; content is a new version"
+        );
+        let base_identity = crate::ObjectIdentity {
+            dev: 1,
+            ino: 2,
+            created: Some(std::time::SystemTime::UNIX_EPOCH),
+            generation: Some(7),
+        };
+        assert_ne!(
+            base_identity,
+            crate::ObjectIdentity {
+                generation: Some(8),
+                ..base_identity
+            },
+            "inode generation distinguishes reused inode objects"
+        );
+        assert_ne!(
+            base_identity,
+            crate::ObjectIdentity {
+                created: Some(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1)
+                ),
+                ..base_identity
+            },
+            "creation time distinguishes replacement objects"
+        );
+        let _ = sealed;
+
+        let out = TempRoot::new("missingout");
+        let dest = out.path().join("marked.ebh");
+        let marked_root = base_workspace("markedroot");
+        let marked_sealed = seal_session(
+            marked_root.path(),
+            sample_events(),
+            sample_meta(),
+            Vec::new(),
+        );
+        marked_sealed.mark_workspace_missing("README.md");
+        assert!(marked_sealed.workspace_was_missing("README.md"));
+        assert!(matches!(
+            write_package(
+                &dest,
+                sample_identity(),
+                &marked_sealed,
+                &sample_inputs(),
+                ValidationLimits::default()
+            ),
+            Err(PackageError::SourceChanged(_))
+        ));
+        assert!(!dest.exists());
+
+        let actual_root = base_workspace("actualmissing");
+        let actual_sealed = seal_session(
+            actual_root.path(),
+            sample_events(),
+            sample_meta(),
+            Vec::new(),
+        );
+        std::fs::remove_file(actual_root.path().join("README.md")).unwrap();
+        assert!(!actual_sealed.workspace_was_missing("README.md"));
+        let dest2 = out.path().join("actual.ebh");
+        assert!(matches!(
+            write_package(
+                &dest2,
+                sample_identity(),
+                &actual_sealed,
+                &sample_inputs(),
+                ValidationLimits::default()
+            ),
+            Err(PackageError::SourceChanged(_))
+        ));
+        assert!(actual_sealed.workspace_was_missing("README.md"));
+        assert!(!dest2.exists());
     }
 
     #[test]
@@ -1518,10 +1914,7 @@ mod tests {
             ("folder", "folder/child"),
         ] {
             let mut tampered = manifest.clone();
-            tampered.handoff.files = vec![
-                file_entry(a, b"a", false),
-                file_entry(b, b"b", false),
-            ];
+            tampered.handoff.files = vec![file_entry(a, b"a", false), file_entry(b, b"b", false)];
             assert!(matches!(
                 verify_package(Cursor::new(&raw_archive(&tampered)), limits),
                 Err(PackageError::Validation(PackageValidationError::Manifest(
@@ -1667,6 +2060,10 @@ mod tests {
                 }
             ))
         ));
+        assert!(
+            staging.join("workspace/README.md").exists(),
+            "structural validation passes before payload streaming; semantic payload rejection happens after staging materialization and the caller must discard staging"
+        );
 
         // Probe 2: barrier binding cursor is stale while hashes are all correct.
         let (mut manifest, payloads) = split_archive(&bytes);
@@ -1704,7 +2101,7 @@ mod tests {
 
         // Probe 4: capture_id mismatched on one binding, hashes untouched.
         let (mut manifest, payloads) = split_archive(&bytes);
-        let other_id = generate_capture_id().unwrap();
+        let other_id = CaptureIdIssuer::issue().unwrap().as_str().to_string();
         assert_ne!(other_id, original_id);
         manifest.barrier.events.capture_id = other_id.clone();
         manifest.validate(limits).unwrap_err();
@@ -1772,8 +2169,7 @@ mod tests {
             &sample_inputs(),
             ValidationLimits::default(),
         );
-        let verified =
-            verify_package(Cursor::new(&bytes), ValidationLimits::default()).unwrap();
+        let verified = verify_package(Cursor::new(&bytes), ValidationLimits::default()).unwrap();
         assert_eq!(
             verified.manifest.barrier.events.coverage,
             EventCoverage { from: 4, to: 4 }
@@ -1795,8 +2191,7 @@ mod tests {
             &sample_inputs(),
             ValidationLimits::default(),
         );
-        let verified =
-            verify_package(Cursor::new(&bytes2), ValidationLimits::default()).unwrap();
+        let verified = verify_package(Cursor::new(&bytes2), ValidationLimits::default()).unwrap();
         assert!(verified.review.requires_review());
         assert_eq!(
             verified.review.notices,
@@ -1864,6 +2259,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn unpack_rejects_symlink_parent_component_even_when_staging_absent() {
+        let root = base_workspace("symlinkparent");
+        let sealed = seal_session(root.path(), sample_events(), sample_meta(), Vec::new());
+        let (bytes, _) = write_bytes(
+            sample_identity(),
+            &sealed,
+            &sample_inputs(),
+            ValidationLimits::default(),
+        );
+        let limits = ValidationLimits::default();
+        let base = TempRoot::new("symlinkbase");
+        let outside = TempRoot::new("symlinkoutside");
+        std::fs::write(outside.path().join("keep.txt"), b"keep").unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let staging = base.path().join("link/child");
+        assert!(!staging.exists());
+        assert!(matches!(
+            unpack_package(Cursor::new(&bytes), &staging, limits),
+            Err(PackageError::StagingSymlink(_))
+        ));
+        assert!(!outside.path().join("child").exists());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        assert!(std::fs::symlink_metadata(&staging).is_err());
+
+        let existing_child = outside.path().join("child2");
+        std::fs::create_dir(&existing_child).unwrap();
+        let existing_staging = base.path().join("link/child2");
+        assert!(matches!(
+            unpack_package(Cursor::new(&bytes), &existing_staging, limits),
+            Err(PackageError::StagingSymlink(_))
+        ));
+        assert_eq!(std::fs::read_dir(&existing_child).unwrap().count(), 0);
+    }
+
+    #[test]
     fn extractor_rejects_symlink_destinations_and_unsafe_paths() {
         let staging = TempRoot::new("extractor");
         let extractor = Extractor::prepare(staging.path()).unwrap();
@@ -1917,7 +2350,10 @@ mod tests {
                 extractor.create_file("filelink", &entry),
                 Err(PackageError::SymlinkDestination(_))
             ));
-            assert_eq!(std::fs::read(outside.path().join("secret.txt")).unwrap(), b"keep");
+            assert_eq!(
+                std::fs::read(outside.path().join("secret.txt")).unwrap(),
+                b"keep"
+            );
 
             std::fs::write(staging.path().join("blocker"), b"file").unwrap();
             assert!(matches!(
