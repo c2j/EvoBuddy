@@ -1854,9 +1854,16 @@ mod tests {
         });
         let (is_error, payload) = outcome.unwrap();
         assert!(is_error, "{payload}");
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].op, "wake_coordinator");
+        // The owner guard audits its own NotFound refusal, then the called
+        // entry audits its refusal: two exact metadata lines, not one.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].op, "run_owner");
+        assert_eq!(lines[0].target, "run_missing");
+        assert_eq!(lines[0].kind, "observer");
         assert!(!lines[0].allowed);
+        assert!(lines[0].reason.is_some());
+        assert_eq!(lines[1].op, "wake_coordinator");
+        assert!(!lines[1].allowed);
 
         // refused by the entry: a wake without a run never reaches the kernel
         let mut outcome = None;
@@ -1937,9 +1944,12 @@ mod tests {
         });
         let (is_error, _) = outcome.unwrap();
         assert!(is_error);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].op, "cancel_run");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].op, "run_owner");
+        assert_eq!(lines[0].target, "run_missing");
         assert!(!lines[0].allowed);
+        assert_eq!(lines[1].op, "cancel_run");
+        assert!(!lines[1].allowed);
 
         drop(entry);
         kernel.shutdown();

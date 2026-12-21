@@ -551,6 +551,18 @@ impl Kernel {
         key: IdempotencyKey,
     ) -> Result<RunId, KernelError> {
         self.require_control(session, "create_run")?;
+        let result = self.create_run_inner(session, goal, key);
+        let target = result.as_ref().map(|run| run.to_string()).unwrap_or_default();
+        self.audit(session, "create_run", target, &result);
+        result
+    }
+
+    fn create_run_inner(
+        &self,
+        session: &SessionHandle,
+        goal: &str,
+        key: IdempotencyKey,
+    ) -> Result<RunId, KernelError> {
         self.require_live("create_run")?;
         if let Some((target, _)) = self.with_store(|s| s.idem_lookup(&key)) {
             // A replay is only a replay for the session that owns the entity;
@@ -589,7 +601,6 @@ impl Kernel {
             from: RunStatus::Created,
             to: RunStatus::Active,
         })?;
-        self.audit_ok(session, "create_run", run.to_string());
         Ok(run)
     }
 
@@ -620,6 +631,23 @@ impl Kernel {
         key: IdempotencyKey,
     ) -> Result<TaskId, KernelError> {
         self.require_control(session, "add_task")?;
+        let result = self.add_task_with_inner(session, run, spec, sched, key);
+        let target = match &result {
+            Ok(task) => task.to_string(),
+            Err(_) => run.to_string(),
+        };
+        self.audit(session, "add_task", target, &result);
+        result
+    }
+
+    fn add_task_with_inner(
+        &self,
+        session: &SessionHandle,
+        run: &RunId,
+        spec: TaskSpec,
+        sched: TaskScheduling,
+        key: IdempotencyKey,
+    ) -> Result<TaskId, KernelError> {
         self.require_live("add_task")?;
         self.require_run_owner(session, run)?;
         // `Completed`/`Cancelled` are terminal: a finished run takes no new work.
@@ -683,7 +711,6 @@ impl Kernel {
         self.emit(KernelEvent::TaskAdded { task: task.clone(), run: run.clone() })?;
         // A dependency that already failed blocks the newcomer immediately.
         self.refresh_dependencies_of(&task);
-        self.audit_ok(session, "add_task", task.to_string());
         Ok(task)
     }
 
@@ -1749,17 +1776,20 @@ impl Kernel {
     /// Adopt a frozen run under a new live control session.
     pub fn resume_control(&self, session: &SessionHandle, run: &RunId) -> Result<(), KernelError> {
         self.require_control(session, "resume_control")?;
-        {
-            let mut store = self.inner.store.lock().unwrap();
-            let r = store.run_mut(run).ok_or_else(|| KernelError::NotFound(run.to_string()))?;
-            if r.status.is_terminal() {
-                return Err(KernelError::Forbidden(format!("run {run} is terminal")));
-            }
-            r.control_session = session.id.clone();
-            r.frozen = false;
-            store.persist()?;
+        let result = self.resume_control_inner(session, run);
+        self.audit(session, "resume_control", run.to_string(), &result);
+        result
+    }
+
+    fn resume_control_inner(&self, session: &SessionHandle, run: &RunId) -> Result<(), KernelError> {
+        let mut store = self.inner.store.lock().unwrap();
+        let r = store.run_mut(run).ok_or_else(|| KernelError::NotFound(run.to_string()))?;
+        if r.status.is_terminal() {
+            return Err(KernelError::Forbidden(format!("run {run} is terminal")));
         }
-        self.audit_ok(session, "resume_control", run.to_string());
+        r.control_session = session.id.clone();
+        r.frozen = false;
+        store.persist()?;
         Ok(())
     }
 
@@ -1835,6 +1865,12 @@ impl Kernel {
         reason: &str,
     ) -> Result<(), KernelError> {
         self.require_control(session, "revoke_approval")?;
+        let result = self.revoke_approval_inner(approval, reason);
+        self.audit(session, "revoke_approval", approval.to_string(), &result);
+        result
+    }
+
+    fn revoke_approval_inner(&self, approval: &ApprovalId, reason: &str) -> Result<(), KernelError> {
         let appended = {
             let mut store = self.inner.store.lock().unwrap();
             let status = store
@@ -1860,7 +1896,6 @@ impl Kernel {
             appended
         };
         self.inner.bus.publish(&appended);
-        self.audit_ok(session, "revoke_approval", approval.to_string());
         Ok(())
     }
 
@@ -4096,19 +4131,6 @@ impl Kernel {
         .ok();
     }
 
-    /// Audit line for an accepted entry point.
-    fn audit_ok(&self, session: &SessionHandle, op: &str, target: impl Into<String>) {
-        self.emit(KernelEvent::EntryAudited {
-            op: op.to_string(),
-            target: target.into(),
-            session: session.id.clone(),
-            kind: session.kind.as_str().to_string(),
-            allowed: true,
-            reason: None,
-        })
-        .ok();
-    }
-
     /// A stopping kernel admits no new work: anything created now would only
     /// be cancelled immediately.
     fn require_live(&self, op: &str) -> Result<(), KernelError> {
@@ -4124,7 +4146,11 @@ impl Kernel {
     fn require_run_owner(&self, session: &SessionHandle, run: &RunId) -> Result<(), KernelError> {
         let owner = self.with_store(|s| s.run(run).map(|r| r.control_session.clone()));
         match owner {
-            None => Err(KernelError::NotFound(run.to_string())),
+            None => {
+                let error = KernelError::NotFound(run.to_string());
+                self.audit_refused(session, "run_owner", &run.to_string(), &error);
+                Err(error)
+            }
             Some(o) if o == session.id => Ok(()),
             Some(_) if session.kind == SessionKind::Observer => Ok(()),
             Some(_) => {
