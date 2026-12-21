@@ -1,0 +1,7 @@
+{
+  "instance_id": "ctrl-8c3d4f813c4344ce",
+  "pid": 8,
+  "started_at": "2026-12-21T13:23:43.980716Z",
+  "port": 8443,
+  "db_path": "/state/fence.db"
+}

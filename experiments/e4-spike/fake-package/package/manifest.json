@@ -1,0 +1,75 @@
+{
+  "agent_id": "spike-agent",
+  "agent_version": "0.7.42",
+  "deleted_paths": [
+    "workspace/obsolete.txt"
+  ],
+  "execution_id": "exec-e4-spike-0001",
+  "files": [
+    {
+      "executable": false,
+      "path": "artifacts.json",
+      "sha256": "sha256:22746901da073112cf4c5777ff6f1473f9e8b0daf2ee33bbb29ada252dd6fd67",
+      "size": 98
+    },
+    {
+      "executable": false,
+      "path": "events.jsonl",
+      "sha256": "sha256:6efa151392533f04cacb2b2ff9f49f835a44a6163a4cdce224fec622fe2e3d9f",
+      "size": 288
+    },
+    {
+      "executable": false,
+      "path": "policy.json",
+      "sha256": "sha256:fd0de8379b42d6a735892fa6ee5311492cdba04e36d555a26ae21da136443464",
+      "size": 857
+    },
+    {
+      "executable": false,
+      "path": "provider_state.json",
+      "sha256": "sha256:02b3eb6a4bdc9b4f45cc8b95b62b0ced5c79e93333a5c95f1b2a0a4e66495da3",
+      "size": 128
+    },
+    {
+      "executable": false,
+      "path": "secret_refs.json",
+      "sha256": "sha256:4260d57ffd2252d4efd05f1391cb956ebd77e07e99f8eb5c4fddf103c37c540c",
+      "size": 106
+    },
+    {
+      "executable": true,
+      "path": "spike/backend/plugin.sh",
+      "sha256": "sha256:97f99e45a777883a91a217c4003bde77432b770cbe58a58d3e06182ed80aeb45",
+      "size": 39
+    },
+    {
+      "executable": false,
+      "path": "spike/plugin.json",
+      "sha256": "sha256:c96d9890c9cb8743c01700d928fcd1209fbfd7501d606ecae12aa6ca20885a9f",
+      "size": 327
+    },
+    {
+      "executable": false,
+      "path": "spike/web/index.html",
+      "sha256": "sha256:eb6618b1a50a4a7a437a2c8bf02902a5a01c51825f6ccc56d3d2d836847e62cd",
+      "size": 51
+    },
+    {
+      "executable": false,
+      "path": "task_state.json",
+      "sha256": "sha256:354c10e059f0e30cd278f382b62e329b0b6415dfdae0f5648068704faeff04ae",
+      "size": 491
+    },
+    {
+      "executable": false,
+      "path": "workspace/notes.txt",
+      "sha256": "sha256:8f5185be14e958eacee424aba8b35c750fe4e75bb89f0119110fd84db2286277",
+      "size": 49
+    }
+  ],
+  "image_digest": "sha256:a92210bc3bd167dbad69c4fe7249df2630a82ff21e41eb1aaab0ecd2d3ca6122",
+  "migration_id": "mig-e4-spike-0001",
+  "schema_version": 1,
+  "source_platform": "evobuddy-desktop-test",
+  "task_id": "e4-spike-task-0001"
+}

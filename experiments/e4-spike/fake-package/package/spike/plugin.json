@@ -1,0 +1,19 @@
+{
+  "capabilities": [
+    "schedule.read",
+    "secrets.own"
+  ],
+  "execution": "declarative",
+  "id": "evoremote-spike-plugin",
+  "nav": {
+    "badge": "",
+    "glyph": "S",
+    "label": "E4 Spike"
+  },
+  "schema_version": 1,
+  "version": "0.7.42",
+  "workbench": {
+    "entry_html": "index.html",
+    "web_dir": "web"
+  }
+}

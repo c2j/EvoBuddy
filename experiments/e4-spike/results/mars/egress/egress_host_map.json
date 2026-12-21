@@ -1,0 +1,6 @@
+{
+  "provider.example.test": "127.0.0.1",
+  "git.example.test": "127.0.0.10",
+  "unlisted.example.test": "127.0.0.2",
+  "defaultdeny.example.test": "127.0.0.3"
+}

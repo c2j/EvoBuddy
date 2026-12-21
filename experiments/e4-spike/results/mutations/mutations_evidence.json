@@ -1,0 +1,177 @@
+{
+  "all_ok": true,
+  "finished_at": "2026-12-21T13:29:25Z",
+  "mutations": [
+    {
+      "failed_checks": [
+        {
+          "detail": {
+            "alive_after_kill_reported": {
+              "escaped": true,
+              "in_group": true,
+              "root": false
+            },
+            "independent_pid_gone": {
+              "escaped": false,
+              "in_group": false,
+              "root": true
+            },
+            "pids": {
+              "escaped": 57334,
+              "in_group": 57333,
+              "root": 57332
+            }
+          },
+          "name": "process_tree_stop_evidence_all_children_gone"
+        }
+      ],
+      "file": "crates/plugins/eb-plugin-acp-agent/src/process_tree.rs",
+      "finished_at": "2026-12-21T13:29:23Z",
+      "id": "mutation1_process_tree_cleanup_disabled",
+      "ok": true,
+      "probe_turned_red": true,
+      "restored_exact_bytes": true,
+      "restored_git_diff_empty": true,
+      "result_file": "experiments/e4-spike/results/mutations/mutation1_process_tree_cleanup_disabled.json",
+      "result_passed": false,
+      "returncode": 1,
+      "run_command": [
+        "cargo",
+        "run",
+        "--quiet",
+        "--",
+        "--out",
+        "/Users/c2j/orca/workspaces/EvoBuddy/e4-spike/experiments/e4-spike/results/mutations/mutation1_process_tree_cleanup_disabled.json"
+      ],
+      "started_at": "2026-12-21T13:29:11Z",
+      "stderr": "warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency\n  --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/vendor/rutis/src/key.rs:23:14\n   |\n23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n   |              ^^^^^^^^^^^^\n   |\n   = note: `#[warn(deprecated)]` on by default\nhelp: replace the use of the deprecated method\n   |\n23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n   |\n\nwarning: method `stop_tracking` is never used\n   --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-acp-agent/src/process_tree.rs:132:12\n    |\n110 |     impl Inner {\n    |     ---------- method in this implementation\n...\n132 |         fn stop_tracking(&self) {\n    |            ^^^^^^^^^^^^^\n    |\n    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\n",
+      "stdout": "freeze_probe: 7 checks, 1 failed, results=/Users/c2j/orca/workspaces/EvoBuddy/e4-spike/experiments/e4-spike/results/mutations/mutation1_process_tree_cleanup_disabled.json\n"
+    },
+    {
+      "failed_checks": [
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "pending_not_approved"
+        },
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "revoked"
+        },
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "invalid_fingerprint_changed"
+        },
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "unavailable_integrity_unavailable"
+        },
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "approved_fingerprint_changed"
+        },
+        {
+          "detail": {
+            "approval_queries": 1,
+            "response": {
+              "id": 8,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "approved_fingerprint_unavailable"
+        },
+        {
+          "detail": {
+            "approval_queries": 2,
+            "executor_calls": 2,
+            "first": {
+              "id": 13,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            },
+            "second": {
+              "id": 14,
+              "jsonrpc": "2.0",
+              "result": {
+                "ok": true
+              }
+            }
+          },
+          "name": "approval_status_query_fresh_on_each_call"
+        }
+      ],
+      "file": "crates/plugins/eb-plugin-ext-loader/src/host_invoke.rs",
+      "finished_at": "2026-12-21T13:29:25Z",
+      "id": "mutation2_approval_gate_bypassed",
+      "ok": true,
+      "probe_turned_red": true,
+      "restored_exact_bytes": true,
+      "restored_git_diff_empty": true,
+      "result_file": "experiments/e4-spike/results/mutations/mutation2_approval_gate_bypassed.json",
+      "result_passed": false,
+      "returncode": 1,
+      "run_command": [
+        "cargo",
+        "run",
+        "--quiet",
+        "--",
+        "--package",
+        "/Users/c2j/orca/workspaces/EvoBuddy/e4-spike/experiments/e4-spike/fake-package/package",
+        "--out",
+        "/Users/c2j/orca/workspaces/EvoBuddy/e4-spike/experiments/e4-spike/results/mutations/mutation2_approval_gate_bypassed.json"
+      ],
+      "started_at": "2026-12-21T13:29:23Z",
+      "stderr": "warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency\n  --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/vendor/rutis/src/key.rs:23:14\n   |\n23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n   |              ^^^^^^^^^^^^\n   |\n   = note: `#[warn(deprecated)]` on by default\nhelp: replace the use of the deprecated method\n   |\n23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n   |\n\nwarning: function `rejection_message` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1094:4\n     |\n1094 | fn rejection_message(plugin_id: &str, capability: &str, reason: &str) -> String {\n     |    ^^^^^^^^^^^^^^^^^\n     |\n     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\nwarning: struct `HostInvokeOutcome` is never constructed\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1118:8\n     |\n1118 | struct HostInvokeOutcome {\n     |        ^^^^^^^^^^^^^^^^^\n\nwarning: function `record_rejection` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1123:4\n     |\n1123 | fn record_rejection(plugin_id: &str, capability: &str, reason: &str) -> RejectionRecord {\n     |    ^^^^^^^^^^^^^^^^\n\nwarning: function `finish_rejection` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1144:4\n     |\n1144 | fn finish_rejection(plugin_id: &str, record: &RejectionRecord) {\n     |    ^^^^^^^^^^^^^^^^\n\nwarning: function `reject_outcome` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1170:4\n     |\n1170 | fn reject_outcome(plugin_id: &str, capability: &str, reason: &str) -> HostInvokeOutcome {\n     |    ^^^^^^^^^^^^^^\n\nwarning: enum `InvokeLookup` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1181:6\n     |\n1181 | enum InvokeLookup {\n     |      ^^^^^^^^^^^^\n\nwarning: function `host_invoke` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1194:15\n     |\n1194 | pub(crate) fn host_invoke(\n     |               ^^^^^^^^^^^\n\nwarning: function `host_invoke_under_gate` is never used\n    --> /Users/c2j/orca/workspaces/EvoBuddy/e4-spike/crates/plugins/eb-plugin-ext-loader/src/lib.rs:1214:4\n     |\n1214 | fn host_invoke_under_gate(\n     |    ^^^^^^^^^^^^^^^^^^^^^^\n\nwarning: method `set_declared` is never used\n  --> src/main.rs:51:8\n   |\n35 | impl ProbeHost {\n   | -------------- method in this implementation\n...\n51 |     fn set_declared(&self, value: Vec<String>) {\n   |        ^^^^^^^^^^^^\n   |\n   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\n{\"event\":\"plugin.call_rejected\",\"plugin\":\"evoremote-spike-plugin\",\"record\":{\"at\":\"2026-12-21T13:29:24Z\",\"capability\":null,\"code\":-32000,\"interface\":\"host.invoke\",\"method\":null,\"reason\":\"disabled\",\"service\":null}}\n{\"at\":\"2026-12-21T13:29:24Z\",\"capability\":\"schedule.write\",\"event\":\"plugin.host_invoke_method_unopened\",\"idempotent\":false,\"interface\":\"host.invoke\",\"method\":\"schedule\",\"mutation\":true,\"plugin\":\"evoremote-spike-plugin\",\"reason\":\"not_registered\",\"service\":\"schedule\",\"since\":\"0.7.42\"}\n{\"event\":\"plugin.call_rejected\",\"plugin\":\"evoremote-spike-plugin\",\"record\":{\"at\":\"2026-12-21T13:29:24Z\",\"capability\":\"secrets.own\",\"code\":-32000,\"interface\":\"host.invoke\",\"method\":\"list\",\"reason\":\"undeclared\",\"service\":\"secrets\"}}\n{\"event\":\"plugin.call_rejected\",\"plugin\":\"evoremote-spike-plugin\",\"record\":{\"at\":\"2026-12-21T13:29:24Z\",\"capability\":\"schedule.read\",\"code\":-32000,\"interface\":\"host.invoke\",\"method\":\"get\",\"reason\":\"revoked\",\"service\":\"schedule\"}}\n",
+      "stdout": "gate_trait_seam_probe: 18 checks, 7 failed, results=/Users/c2j/orca/workspaces/EvoBuddy/e4-spike/experiments/e4-spike/results/mutations/mutation2_approval_gate_bypassed.json\n"
+    }
+  ]
+}

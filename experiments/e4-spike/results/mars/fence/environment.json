@@ -1,0 +1,46 @@
+{
+  "app_dir": "/home/c2j/evoremote-e4-spike/app",
+  "container": "evoremote-e4-spike-controller",
+  "container_id": "f4c3be0316ad20977bd83341686e932da9487a7770cf76ceed671514b3752bce",
+  "df_T_state_dir": {
+    "returncode": 0,
+    "stderr": "",
+    "stdout": "\u6587\u4ef6\u7cfb\u7edf       \u7c7b\u578b    1K\u7684\u5757      \u5df2\u7528     \u53ef\u7528 \u5df2\u7528% \u6302\u8f7d\u70b9\n/dev/nvme0n1p2 ext4 479079112 423444408 31225312   94% /"
+  },
+  "docker_version": "29.10.2",
+  "fixed_orchestration_commands": {
+    "daemon_kill9": "docker exec evoremote-e4-spike-controller kill -9 $(docker exec evoremote-e4-spike-controller sh -c 'cat /state/daemon.pid')",
+    "daemon_restart": "docker exec -d evoremote-e4-spike-controller sh -c 'echo $$ > /state/daemon.pid; exec python3 /app/fence_app.py --role controller --db /state/fence.db --port 8443 >> /state/daemon.log 2>&1'",
+    "runner_kill9": "docker exec evoremote-e4-spike-controller kill -9 $(docker exec evoremote-e4-spike-controller sh -c 'cat /state/runner.pid')",
+    "runner_restart": "docker exec -d evoremote-e4-spike-controller python3 /app/fence_app.py --role runner --api-url http://127.0.0.1:8443 --state-dir /state --event-log /state/runner-events.log --role-label <label> --epoch 2 --credential cred-epoch-2 --start-message start-e2 --writer-id <writer> --stay-alive",
+    "server_restart": "docker kill evoremote-e4-spike-controller && docker start evoremote-e4-spike-controller",
+    "start_container": "docker run -d --name evoremote-e4-spike-controller --user 1001:1001 -p 127.0.0.1:18443:8443 -v /home/c2j/evoremote-e4-spike/state:/state -v /home/c2j/evoremote-e4-spike/app:/app:ro --entrypoint /app/entrypoint.sh evoremote-rust:bookworm"
+  },
+  "host_port": 18443,
+  "hostname": "Mars",
+  "image": "evoremote-rust:bookworm",
+  "image_id": "sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7",
+  "initial_daemon": {
+    "db_path": "/state/fence.db",
+    "instance_id": "ctrl-1257a85e207c4582",
+    "pid": 8,
+    "started_at": "2026-12-21T13:23:42.116694Z",
+    "status": "ok"
+  },
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "python": "3.10.12",
+  "started_at": "2026-12-21T13:23:41Z",
+  "stat_state_dir": {
+    "device": 66306,
+    "inode": 6037174,
+    "mode": "0o700"
+  },
+  "state_dir": "/home/c2j/evoremote-e4-spike/state",
+  "uname": [
+    "Linux",
+    "Mars",
+    "6.8.0-149-generic",
+    "#149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC ",
+    "x86_64"
+  ]
+}

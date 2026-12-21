@@ -1,0 +1,13 @@
+[package]
+name = "e4-freeze-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+eb-api = { path = "../../../../crates/eb-api" }
+eb-plugin-acp-agent = { path = "../../../../crates/plugins/eb-plugin-acp-agent" }
+serde_json = "1"
+libc = "0.2"

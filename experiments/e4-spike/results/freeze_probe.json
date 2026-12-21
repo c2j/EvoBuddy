@@ -1,0 +1,142 @@
+{
+  "probe": "freeze_probe",
+  "base_dir": "/var/folders/xh/8xyzggmj4jg02gnjyxwwbnb00000gn/T/e4-freeze-57550-1797859771755733000",
+  "checks": [
+    {
+      "name": "terminal_wait_and_exit_status",
+      "pass": true,
+      "detail": {
+        "output": "freeze-wait-ok\n",
+        "exit": {
+          "exitCode": 7
+        }
+      }
+    },
+    {
+      "name": "fs_write_read_roundtrip_through_acp_host",
+      "pass": true,
+      "detail": {
+        "file_exists": true,
+        "fs_read": {
+          "content": "freeze-fs-roundtrip\n"
+        }
+      }
+    },
+    {
+      "name": "terminal_kill_returns_and_reports_nonzero_or_signal_exit",
+      "pass": true,
+      "detail": {
+        "kill": {},
+        "kill_exit": {
+          "signal": "9"
+        }
+      }
+    },
+    {
+      "name": "process_tree_children_alive_before_kill",
+      "pass": true,
+      "detail": {
+        "pids": {
+          "escaped": 57609,
+          "in_group": 57608,
+          "root": 57607
+        },
+        "alive_before_kill": {
+          "escaped": true,
+          "in_group": true,
+          "root": true
+        }
+      }
+    },
+    {
+      "name": "process_tree_stop_evidence_all_children_gone",
+      "pass": true,
+      "detail": {
+        "pids": {
+          "escaped": 57609,
+          "in_group": 57608,
+          "root": 57607
+        },
+        "alive_after_kill_reported": {
+          "escaped": false,
+          "in_group": false,
+          "root": false
+        },
+        "independent_pid_gone": {
+          "root": true,
+          "in_group": true,
+          "escaped": true
+        }
+      }
+    },
+    {
+      "name": "acp_turn_completed_after_terminal_scenario",
+      "pass": true,
+      "detail": {
+        "event_summary": [
+          {
+            "kind": "Started",
+            "name": "e4-freeze-fake"
+          },
+          {
+            "kind": "Status",
+            "text": "Starting agent…"
+          },
+          {
+            "kind": "Started",
+            "name": "E4 Freeze Fake"
+          },
+          {
+            "kind": "Status",
+            "text": "Thinking"
+          },
+          {
+            "kind": "Delta",
+            "text": "FREEZE_TERMINAL_DONE "
+          },
+          {
+            "kind": "Finished"
+          }
+        ],
+        "deltas": "FREEZE_TERMINAL_DONE "
+      }
+    },
+    {
+      "name": "fs_inflight_sender_gone_without_ack_but_effect_landed",
+      "pass": true,
+      "detail": {
+        "started_marker": true,
+        "file_present": true,
+        "file_bytes": 90112,
+        "expected_bytes": 90112,
+        "content_matches": true,
+        "caller_received_finished": false,
+        "event_summary": [
+          {
+            "kind": "Started",
+            "name": "e4-freeze-fake"
+          },
+          {
+            "kind": "Status",
+            "text": "Starting agent…"
+          },
+          {
+            "kind": "Started",
+            "name": "E4 Freeze Fake"
+          },
+          {
+            "kind": "Status",
+            "text": "Thinking"
+          },
+          {
+            "kind": "Failed",
+            "message": "write to ACP agent: Broken pipe (os error 32)"
+          }
+        ],
+        "verdict": "effect landed while caller/agent lost the reply -> unknown-effect review required, cannot claim zero increment"
+      }
+    }
+  ],
+  "failed": 0,
+  "passed": true
+}

@@ -1,0 +1,447 @@
+{
+  "checked_methods": [
+    {
+      "capability": "schedule.read",
+      "method": "list",
+      "service": "schedule"
+    },
+    {
+      "capability": "schedule.read",
+      "method": "get",
+      "service": "schedule"
+    },
+    {
+      "capability": "secrets.own",
+      "method": "list",
+      "service": "secrets"
+    },
+    {
+      "capability": "secrets.own",
+      "method": "get",
+      "service": "secrets"
+    }
+  ],
+  "checks": [
+    {
+      "detail": {
+        "digest": "sha256:67b46ae5952722161cc1f2f0bfbf015377584a9b01045114d43c9d05c8a0397d",
+        "errors": [],
+        "files": 10
+      },
+      "name": "package_manifest_valid_and_content_hashes",
+      "pass": true
+    },
+    {
+      "detail": {
+        "capabilities": [
+          "schedule.read",
+          "secrets.own"
+        ],
+        "manifest_task_id": "e4-spike-task-0001",
+        "plugin_id": "evoremote-spike-plugin",
+        "policy_network_default": "deny"
+      },
+      "name": "fake_package_drives_plugin_identity_and_capabilities",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 0,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": null,
+              "method": null,
+              "reason": "disabled",
+              "service": null
+            },
+            "message": "插件 'evoremote-spike-plugin' 已被禁用"
+          },
+          "id": 1,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step1_disabled_precedes_frame_shape",
+      "pass": true
+    },
+    {
+      "detail": {
+        "bad_jsonrpc": {
+          "error": {
+            "code": -32600,
+            "message": "invalid request frame: jsonrpc must be \"2.0\""
+          },
+          "id": 2,
+          "jsonrpc": "2.0"
+        },
+        "bad_params": {
+          "error": {
+            "code": -32602,
+            "message": "host.invoke params has unknown member 'extra'"
+          },
+          "id": 3,
+          "jsonrpc": "2.0"
+        },
+        "null_id": {
+          "error": {
+            "code": -32600,
+            "message": "invalid request frame: id must not be null"
+          },
+          "id": null,
+          "jsonrpc": "2.0"
+        },
+        "scalar_inner": {
+          "error": {
+            "code": -32602,
+            "message": "host.invoke params.params must be an object"
+          },
+          "id": 4,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step2_frame_shape_validation",
+      "pass": true
+    },
+    {
+      "detail": {
+        "unknown": {
+          "error": {
+            "code": -32601,
+            "message": "unknown host.invoke method 'schedule.nope'"
+          },
+          "id": 5,
+          "jsonrpc": "2.0"
+        },
+        "unopened": {
+          "error": {
+            "code": -32601,
+            "message": "host.invoke method 'schedule.schedule' is not open (mutation=true, not_registered)"
+          },
+          "id": 6,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step3_registry_lookup_and_unopened_mutation",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 0,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "undeclared",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 未声明受控能力 'secrets.own'，拒绝 secrets.list 调用 (undeclared)"
+          },
+          "id": 7,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step4_undeclared_capability_rejected_before_approval",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "not_approved",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 尚未批准受控能力 'secrets.own'，拒绝 secrets.list 调用 (not_approved)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "pending_not_approved",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "revoked",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 对受控能力 'secrets.own' 的批准已撤销，拒绝 secrets.list 调用 (revoked)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "revoked",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "fingerprint_changed",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 的声明或内容指纹已变化，批准失效，拒绝 secrets.list 调用 (fingerprint_changed)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "invalid_fingerprint_changed",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "integrity_unavailable",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 的内容完整性不可用，拒绝 secrets.list 调用 (integrity_unavailable)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "unavailable_integrity_unavailable",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "fingerprint_changed",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 的声明或内容指纹已变化，批准失效，拒绝 secrets.list 调用 (fingerprint_changed)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "approved_fingerprint_changed",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "secrets.own",
+              "method": "list",
+              "reason": "integrity_unavailable",
+              "service": "secrets"
+            },
+            "message": "插件 'evoremote-spike-plugin' 的内容完整性不可用，拒绝 secrets.list 调用 (integrity_unavailable)"
+          },
+          "id": 8,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "approved_fingerprint_unavailable",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 1,
+        "calls": [
+          {
+            "method": "list",
+            "params": {
+              "limit": 5
+            },
+            "plugin": "evoremote-spike-plugin",
+            "service": "schedule"
+          }
+        ],
+        "recheck_calls": 1,
+        "response": {
+          "id": 9,
+          "jsonrpc": "2.0",
+          "result": {
+            "items": [
+              "sched-1"
+            ]
+          }
+        }
+      },
+      "name": "step5_approved_then_step6_executes",
+      "pass": true
+    },
+    {
+      "detail": {
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "schedule.read",
+              "method": "get",
+              "reason": "revoked",
+              "service": "schedule"
+            },
+            "message": "插件 'evoremote-spike-plugin' 对受控能力 'schedule.read' 的批准已撤销，拒绝 schedule.get 调用 (revoked)"
+          },
+          "id": 10,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step5b_toctou_recheck_rejects_before_side_effect",
+      "pass": true
+    },
+    {
+      "detail": {
+        "response": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "kind": "contention",
+              "method": "list",
+              "service": "schedule"
+            },
+            "message": "busy"
+          },
+          "id": 11,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step6_service_failure_kind_no_rejection_event",
+      "pass": true
+    },
+    {
+      "detail": {
+        "response": {
+          "error": {
+            "code": -32602,
+            "message": "bad params"
+          },
+          "id": 12,
+          "jsonrpc": "2.0"
+        }
+      },
+      "name": "step6_service_invalid_params_no_data_no_rejection_event",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval_queries": 2,
+        "executor_calls": 1,
+        "first": {
+          "error": {
+            "code": -32000,
+            "data": {
+              "capability": "schedule.read",
+              "method": "list",
+              "reason": "not_approved",
+              "service": "schedule"
+            },
+            "message": "插件 'evoremote-spike-plugin' 尚未批准受控能力 'schedule.read'，拒绝 schedule.list 调用 (not_approved)"
+          },
+          "id": 13,
+          "jsonrpc": "2.0"
+        },
+        "second": {
+          "id": 14,
+          "jsonrpc": "2.0",
+          "result": {
+            "ok": true
+          }
+        }
+      },
+      "name": "approval_status_query_fresh_on_each_call",
+      "pass": true
+    },
+    {
+      "detail": {
+        "approval": {
+          "approved_at": null,
+          "approved_capabilities": null,
+          "approved_content_hash": null,
+          "approved_execution": null,
+          "capabilities": [
+            "schedule.read",
+            "secrets.own"
+          ],
+          "changed": false,
+          "content_hash": "sha256:67b46ae5952722161cc1f2f0bfbf015377584a9b01045114d43c9d05c8a0397d",
+          "execution": "declarative",
+          "integrity_error": null,
+          "state": "pending"
+        },
+        "id": "evoremote-spike-plugin",
+        "last_rejection": {
+          "at": "2026-12-21T00:00:00Z",
+          "capability": "schedule.read",
+          "code": -32000,
+          "interface": "host.invoke",
+          "method": "list",
+          "reason": "not_approved",
+          "service": "schedule"
+        }
+      },
+      "name": "approval_status_query_shape",
+      "pass": true
+    }
+  ],
+  "failed": [],
+  "package": "../../fake-package/package",
+  "passed": true,
+  "probe": "gate_trait_seam",
+  "status_query_example": {
+    "approval": {
+      "approved_at": null,
+      "approved_capabilities": null,
+      "approved_content_hash": null,
+      "approved_execution": null,
+      "capabilities": [
+        "schedule.read",
+        "secrets.own"
+      ],
+      "changed": false,
+      "content_hash": "sha256:67b46ae5952722161cc1f2f0bfbf015377584a9b01045114d43c9d05c8a0397d",
+      "execution": "declarative",
+      "integrity_error": null,
+      "state": "pending"
+    },
+    "id": "evoremote-spike-plugin",
+    "last_rejection": {
+      "at": "2026-12-21T00:00:00Z",
+      "capability": "schedule.read",
+      "code": -32000,
+      "interface": "host.invoke",
+      "method": "list",
+      "reason": "not_approved",
+      "service": "schedule"
+    }
+  }
+}

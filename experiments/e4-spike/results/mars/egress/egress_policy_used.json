@@ -1,0 +1,54 @@
+{
+  "network": {
+    "allow": [
+      {
+        "host": "provider.example.test",
+        "ports": [
+          443
+        ],
+        "protocols": [
+          "tcp"
+        ]
+      },
+      {
+        "host": "git.example.test",
+        "ports": [
+          443
+        ],
+        "protocols": [
+          "tcp"
+        ]
+      }
+    ],
+    "default": "deny"
+  },
+  "paths": {
+    "allow": [
+      "workspace/"
+    ],
+    "default": "deny"
+  },
+  "resources": {
+    "max_cpu_seconds": 60,
+    "max_memory_mib": 256
+  },
+  "schema_version": 1,
+  "spike_gate": {
+    "capabilities": [
+      "schedule.read",
+      "secrets.own"
+    ],
+    "initial_approval": "pending",
+    "plugin_id": "evoremote-spike-plugin"
+  },
+  "tools": {
+    "allow": [
+      "fs.read",
+      "fs.write",
+      "terminal.exec"
+    ],
+    "deny": [
+      "network.arbitrary"
+    ]
+  }
+}

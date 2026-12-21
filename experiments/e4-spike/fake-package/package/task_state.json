@@ -1,0 +1,23 @@
+{
+  "completed": [
+    "package built"
+  ],
+  "constraints": [
+    "test-only",
+    "no production secrets"
+  ],
+  "current_stage": "spike",
+  "execution_id": "exec-e4-spike-0001",
+  "goal": "E4 spike fake package fixture (no real data)",
+  "plan": [
+    "validate manifest",
+    "rehearse six-step gate",
+    "rehearse freeze paths"
+  ],
+  "recent_user_instruction": "spike only; discardable",
+  "remaining": [
+    "gate probe",
+    "freeze probes"
+  ],
+  "task_id": "e4-spike-task-0001"
+}
