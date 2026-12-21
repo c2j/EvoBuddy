@@ -609,6 +609,7 @@ dependencies = [
 name = "eb-handoff"
 version = "0.7.42"
 dependencies = [
+ "getrandom",
  "serde",
  "serde_json",
  "sha2",

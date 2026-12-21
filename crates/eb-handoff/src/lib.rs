@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
+mod archive;
+mod barrier;
+mod package;
+
+pub use archive::{unpack_package, verify_package, write_package, PackagedHandoff, PackageIdentity, PackageInputs, UnpackedPackage, ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC};
+pub use barrier::{generate_capture_id, is_valid_capture_id, BarrierCategory, BarrierError, BarrierRecord, BarrierSession, EventsBinding, ProviderStateBinding, SealedBarrier, WorkspaceBinding};
+pub use package::{category_digest, metadata_paths, validate_events_segment, validate_provider_state_meta, ArtifactEntry, CategoryDisposition, CategoryRecord, EventCoverage, EventRecord, EventsSegment, PackageCategory, PackageError, PackageManifest, PackageReview, PackageValidationError, ProviderStateMeta, ResourceLimits, ReviewNotice, SecretRef, TaskPolicy, TaskState, ARTIFACTS_PATH, EVENTS_PATH, MAX_CATEGORY_METADATA_BYTES, PACKAGE_SCHEMA_VERSION, POLICY_PATH, PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH, SECRET_REFS_PATH, TASK_STATE_PATH};
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Byte ceiling applied to an encoded manifest before it is parsed, so an
@@ -453,21 +461,21 @@ pub fn collect_file_entries(root: &Path, limits: ValidationLimits) -> Result<Vec
 
 /// Bytes consumed per streaming iteration. Files are hashed chunk by chunk, so
 /// peak memory stays at one buffer no matter how large (or sparse) the file is.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Identity of a file as observed by one `stat`. `dev`/`ino`/`nlink` are only
 /// meaningful on unix; elsewhere they are constant and the remaining fields
 /// carry the comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    size: u64,
-    modified: Option<SystemTime>,
-    dev: u64,
-    ino: u64,
-    nlink: u64,
+pub(crate) struct FileIdentity {
+    pub(crate) size: u64,
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) nlink: u64,
 }
 
-fn identity_of(metadata: &Metadata) -> FileIdentity {
+pub(crate) fn identity_of(metadata: &Metadata) -> FileIdentity {
     #[cfg(unix)]
     let (dev, ino, nlink) = {
         use std::os::unix::fs::MetadataExt as _;
@@ -484,12 +492,12 @@ fn identity_of(metadata: &Metadata) -> FileIdentity {
     }
 }
 
-fn same_inode(left: &FileIdentity, right: &FileIdentity) -> bool {
+pub(crate) fn same_inode(left: &FileIdentity, right: &FileIdentity) -> bool {
     left.dev == right.dev && left.ino == right.ino
 }
 
 #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-fn open_flags() -> i32 {
+pub(crate) fn open_flags() -> i32 {
     // O_NONBLOCK | O_NOFOLLOW
     0o4000 | 0o400000
 }
@@ -505,7 +513,7 @@ fn open_flags() -> i32 {
         target_os = "dragonfly"
     )
 ))]
-fn open_flags() -> i32 {
+pub(crate) fn open_flags() -> i32 {
     // O_NONBLOCK | O_NOFOLLOW
     0x0004 | 0x0100
 }
@@ -523,14 +531,14 @@ fn open_flags() -> i32 {
         target_os = "dragonfly"
     ))
 ))]
-fn open_flags() -> i32 {
+pub(crate) fn open_flags() -> i32 {
     // Unknown unix flavour: fall back to the descriptor identity check alone.
     0
 }
 
 /// Opens the source without following a symlink and without blocking on a FIFO
 /// that was swapped in after the traversal stat.
-fn open_source_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_source_file(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -679,7 +687,7 @@ pub fn verify_content(entry: &FileEntry, bytes: &[u8]) -> Result<(), ValidationE
     Ok(())
 }
 
-fn validate_logical_path(path: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_logical_path(path: &str) -> Result<(), ValidationError> {
     let invalid = || ValidationError::InvalidPath(path.to_string());
     if path.is_empty()
         || path.starts_with('/')
@@ -734,11 +742,11 @@ fn is_windows_reserved_name(component: &str) -> bool {
         .any(|reserved| *reserved == upper)
 }
 
-fn nfc_normalized(path: &str) -> String {
+pub(crate) fn nfc_normalized(path: &str) -> String {
     path.nfc().collect()
 }
 
-fn portable_path_key(path: &str) -> String {
+pub(crate) fn portable_path_key(path: &str) -> String {
     let normalized: String = nfc_normalized(path).chars().flat_map(char::to_lowercase).collect();
     // Trailing dots and spaces are stripped by Win32 normalization, so the key
     // has to collapse them even though `validate_logical_path` refuses them.
@@ -750,7 +758,7 @@ fn portable_path_key(path: &str) -> String {
 }
 
 /// Every strict ancestor prefix of a `/`-separated key, outermost first.
-fn ancestor_keys(key: &str) -> Vec<String> {
+pub(crate) fn ancestor_keys(key: &str) -> Vec<String> {
     let mut ancestors = Vec::new();
     let mut parent = String::new();
     let mut components = key.split('/').peekable();
@@ -766,7 +774,7 @@ fn ancestor_keys(key: &str) -> Vec<String> {
     ancestors
 }
 
-fn validate_sha256(value: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_sha256(value: &str) -> Result<(), ValidationError> {
     let Some(hex) = value.strip_prefix("sha256:") else {
         return Err(ValidationError::InvalidDigest(value.to_string()));
     };
@@ -780,11 +788,11 @@ fn validate_sha256(value: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_of(&Sha256::digest(bytes))
 }
 
-fn hex_of(digest: &[u8]) -> String {
+pub(crate) fn hex_of(digest: &[u8]) -> String {
     let mut output = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use fmt::Write as _;
