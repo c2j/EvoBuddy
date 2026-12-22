@@ -6,10 +6,11 @@ use crate::package::{
     PROVIDER_CHECKPOINT_PATH, PROVIDER_META_PATH, SECRET_REFS_PATH, TASK_STATE_PATH,
 };
 use crate::{
-    file_entry, hex_of, metadata_nlink, object_identity_of, open_flags, open_source_file,
-    FileEntry, HandoffManifest, ValidationLimits, MAX_MANIFEST_BYTES, READ_CHUNK_BYTES,
-    SCHEMA_VERSION,
+    file_entry, hex_of, metadata_nlink, object_identity_of, open_source_file, FileEntry,
+    HandoffManifest, ValidationLimits, MAX_MANIFEST_BYTES, READ_CHUNK_BYTES, SCHEMA_VERSION,
 };
+#[cfg(unix)]
+use crate::open_flags;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

@@ -103,6 +103,7 @@ packages also include the components below. Full license texts are in
 | `eb-kernel` | 0.7.42 | MIT |
 | `eb-kernel-cli` | 0.7.42 | MIT |
 | `eb-plugin-ext-loader` | 0.7.42 | MIT |
+| `eb-transfer` | 0.7.42 | MIT |
 | `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | `encoding_rs_io` | 0.1.8 | MIT OR Apache-2.0 |
 | `endi` | 1.1.1 | MIT |

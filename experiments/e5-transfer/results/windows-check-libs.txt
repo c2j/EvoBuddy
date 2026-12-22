@@ -1,0 +1,44 @@
+# CI follow-up verification (Windows target library check)
+# command: cargo check -p eb-handoff -p eb-transfer --target x86_64-pc-windows-gnu
+# note: full workspace check locally stops in GTK pango-sys/cairo-sys/pkg-config (no MSYS2 GTK sysroot); library crates compile cleanly
+# exit_code: 0
+    Checking eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+warning: unused import: `now_unix_ms`
+ --> crates/eb-transfer/src/fence.rs:6:40
+  |
+6 |     is_valid_sha256, is_valid_wire_id, now_unix_ms, random_hex, sha256_bytes, Result,
+  |                                        ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `canonical`
+   --> crates/eb-transfer/src/evidence.rs:463:9
+    |
+463 |     let canonical = match std::fs::canonicalize(root) {
+    |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_canonical`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `file` is never read
+   --> crates/eb-transfer/src/fence.rs:173:5
+    |
+172 | pub struct ReadOnlySourceHandle {
+    |            -------------------- field in this struct
+173 |     file: File,
+    |     ^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variant `Changed` is never constructed
+  --> crates/eb-transfer/src/secure_fs.rs:16:5
+   |
+11 | pub enum SecureReadError {
+   |          --------------- variant in this enum
+...
+16 |     Changed(String),
+   |     ^^^^^^^
+   |
+   = note: `SecureReadError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: `eb-transfer` (lib) generated 4 warnings (run `cargo fix --lib -p eb-transfer` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.54s

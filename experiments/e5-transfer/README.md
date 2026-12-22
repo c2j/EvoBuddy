@@ -11,7 +11,10 @@ This revision also resolves the 118-r1 review findings: target `Resumed`
 acceptance, a held source-freeze window, concurrent test-harness lifecycle
 stability, Linux external-writer fail-closed probing, symlink-safe evidence
 loading, complete process-tree classification and documented configuration
-dependencies.
+dependencies. The follow-up CI fixes regenerate the compliance manifest for
+`eb-transfer@0.7.42`, gate the `eb-handoff` `open_flags` import on Unix for the
+Windows target, and refine the Linux probe for non-root runners while keeping
+exposed workspaces fail-closed.
 
 ## Review-finding fixes
 
@@ -54,12 +57,24 @@ dependencies.
   tolerates transient errors, and `Drop` joins the listener and all
   connection threads. Regression:
   `mock_controller_serves_concurrent_clients_despite_stalled_connections`.
-- **P2-2 Linux external-writer fail-closed.** When another UID's
-  `/proc/<pid>/fd`, `comm`, `fdinfo` or link target cannot be read, the Linux
-  probe now reports `checked=false` with an explicit fail-closed detail rather
-  than `checked=true`. Quiescence and the pre-commit gate reject unsupported,
-  unchecked or non-empty probes. Three Linux-only tests cover unreadable fd
-  directory, comm/fdlink/fdinfo.
+- **P2-2 Linux external-writer fail-closed (refined for non-root runners).**
+  Unreadable `/proc/<pid>/fd`, `comm` or link entries report `checked=false`
+  with an explicit fail-closed detail, except when the entry's `/proc/<pid>`
+  owner UID differs from the probe's effective UID *and* the canonical
+  workspace path is verified on the live filesystem to be inaccessible to
+  other UIDs/groups (a current-UID-owned path component is mode 0700 or
+  stricter). That unreadable foreign-UID entry cannot open a path into the
+  private workspace and is ignored (counted in the detail), which lets a
+  non-root Linux process pass despite unreadable root/system `/proc/*/fd`
+  entries; root-owned entries are included because a non-root probe cannot
+  inspect them and root privileges already bypass DAC. Same-UID or
+  unidentifiable entries, unreadable metadata for any handle whose link target
+  resolves inside the workspace, and any exposed workspace (including a
+  0755 workspace with no private owned ancestor) still fail closed with
+  `checked=false`. Quiescence and the pre-commit gate reject unsupported,
+  unchecked or non-empty probes. Five Linux-only tests cover unreadable fd
+  directory, comm/fdlink/fdinfo, private vs exposed foreign-UID entries, and
+  filesystem privacy detection.
 - **P2-3 symlink-safe persistent evidence loading.** `secure_fs.rs` adds
   descriptor-anchored reads using `openat`/`O_NOFOLLOW` (parent directory and
   final component), `fstat` identity/size checks and content reads on the same
@@ -83,6 +98,15 @@ dependencies.
   below. `get_migration` retries once on a network/connection error (HTTP
   protocol/status errors are not retried), so one dropped GET reply does not
   abort a journaled run; regression test and mutation are included.
+- **CI follow-up (PR #118 head).** Regenerated `SBOM.json` and
+  `THIRD_PARTY_NOTICES.md` with `eb-transfer@0.7.42` via
+  `python3 packaging/generate_compliance.py`; gated the `open_flags` import in
+  `crates/eb-handoff/src/archive.rs` with `#[cfg(unix)]` (the function is
+  Unix-only) and verified
+  `cargo check -p eb-handoff -p eb-transfer --target x86_64-pc-windows-gnu`
+  exits 0; fixed the Linux non-root probe behavior above so the 18-test flow
+  suite passes 18/18 as a non-root user in a Linux container (previously 13
+  failed on unreadable `/proc/<root-pid>/fd` entries).
 
 ## Code map
 
@@ -90,7 +114,8 @@ dependencies.
   - `evidence.rs`: quiescence evidence schema v3, fail-closed validation,
     held-freeze window evidence, streaming workspace tree digest, disk
     re-hash, stop-proof digest, external-writer probe (Linux `/proc/<pid>/fd` +
-    `fdinfo` fail-closed, macOS `lsof`).
+    `fdinfo` fail-closed with private-workspace other-UID exemption, macOS
+    `lsof`).
   - `secure_fs.rs`: descriptor-anchored symlink-refusing reads/stat/hashing.
   - `fence.rs`: `FenceMarker` (`state=handoff_fenced`, epoch, stop-proof and
     package digests, marker digest), exclusive atomic marker persistence, and
@@ -287,21 +312,33 @@ matching the host environment, and a host bind mount for `/data`.
 ## Tests, Linux semantics and mutations
 
 - Host default-concurrent workspace tests: `cargo test --workspace` exit 0 in
-  three consecutive rounds after the final source changes, logged in
-  `results/workspace-tests-concurrent-rounds.txt`; a single final run is in
-  `results/workspace-tests.txt`. Counts include `eb-transfer` 4 lib tests
-  (macOS; 7 on Linux), 18 flow + 9 primitive tests, `eb-plugin-acp-agent` 53
-  tests (54 on Linux), `evobuddy` 346 tests, `eb-handoff` 51 tests, and all
-  other workspace crates; tests were only added, none removed.
+  three consecutive rounds after the 118-r1 source changes, logged in
+  `results/workspace-tests-concurrent-rounds.txt`; a single 118-r1 run is in
+  `results/workspace-tests.txt`, and the CI-follow-up full macOS regression is
+  in `results/workspace-tests-ci-fixes.txt` (exit 0). Counts include
+  `eb-transfer` 4 lib tests (macOS; 9 on Linux), 18 flow + 9 primitive tests,
+  `eb-plugin-acp-agent` 53 tests (54 on Linux), `evobuddy` 346 tests,
+  `eb-handoff` 51 tests, and all other workspace crates; tests were only
+  added, none removed.
 - Linux container (aarch64 Debian bookworm, rustc 1.100.1):
-  `cargo test -p eb-transfer -p eb-handoff` -> 51 `eb-handoff` + 7
+  root `cargo test -p eb-transfer -p eb-handoff` -> 51 `eb-handoff` + 7
   `eb-transfer` lib (includes 3 Linux external-probe tests) + 18 flow + 9
   primitives passed (`results/linux-tests.txt`); `cargo test -p
   eb-plugin-acp-agent` -> 54 passed (`results/linux-plugin-tests.txt`,
-  includes the Linux zombie regression). Platform issues fixed in this work:
-  Linux-only `OsString` formatting in `evidence.rs`; baseline `eb-handoff`
-  hardcoded x86_64 `O_NOFOLLOW`/`O_NONBLOCK` flags (now `libc` flags); Linux
-  `alive_same` zombie handling for containers whose PID 1 does not reap.
+  includes the Linux zombie regression). CI-follow-up non-root run
+  (`uid=1000`): `cargo test -p eb-transfer -p eb-handoff` -> 51 `eb-handoff` +
+  9 `eb-transfer` lib (5 Linux external-probe tests) + 18 flow + 9 primitives
+  passed (`results/linux-tests-nonroot.txt`), and five default-concurrent
+  `cargo test -p eb-transfer --test flow` rounds each passed 18/18
+  (`results/linux-flow-rounds-nonroot.txt`). Windows target library check
+  `cargo check -p eb-handoff -p eb-transfer --target x86_64-pc-windows-gnu`
+  exit 0 (`results/windows-check-libs.txt`); a full-workspace cross-check
+  locally stops in GTK `pango-sys`/`cairo-sys` pkg-config because no MSYS2
+  GTK sysroot is installed. Platform issues fixed in this work: Linux-only
+  `OsString` formatting in `evidence.rs`; baseline `eb-handoff` hardcoded
+  x86_64 `O_NOFOLLOW`/`O_NONBLOCK` flags (now `libc` flags); Linux `alive_same`
+  zombie handling for containers whose PID 1 does not reap; Windows cfg gate
+  for the Unix `open_flags` import.
 - Mutations (temporarily reverted then restored byte-for-byte; new logs in
   `results/mutation-p*.txt`, each `verdict=RED_EXPECTED_PASS` with restored
   sha256 recorded):
@@ -317,7 +354,12 @@ matching the host environment, and a host bind mount for `/data`.
   - P2-1 MockController connection handling serialized -> concurrent
     stalled-connection test failed.
   - P2-2 Linux probe reports `checked=true` on unreadable entries -> both
-    Linux fail-closed tests failed.
+    Linux fail-closed tests failed (`results/mutation-p2-2-linux-fail-closed.txt`).
+  - P2-2 CI-follow-up mutation: unreadable foreign-UID entries no longer
+    ignored even for a private workspace -> non-root flow suite reproduced
+    5 passed/13 failed and
+    `unreadable_other_uid_entry_requires_private_workspace` failed
+    (`results/mutation-p2-2-linux-nonroot.txt`).
   - P2-3 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW` removed -> secure_fs lib test and
     flow tamper-probe symlink test failed.
   - P2-4 descendant classification skipped -> plugin process-tree quiesce test
@@ -368,7 +410,15 @@ matching the host environment, and a host bind mount for `/data`.
   environment configuration and selftest harness variables.
 - `eb-handoff`: no public signatures removed or changed; `open_flags()` now
   derives flags from `libc` instead of hardcoded architecture constants
-  (fixes aarch64 Linux symlink refusal; contract behavior unchanged).
+  (fixes aarch64 Linux symlink refusal; contract behavior unchanged). The
+  `archive.rs` `open_flags` import is `#[cfg(unix)]`, matching the function's
+  Unix-only definition; no Unix behavior changes.
+- `eb-transfer` Linux probe behavior (refinement, disclosed): unreadable
+  other-UID `/proc` metadata (including root-owned entries when running
+  non-root) is accepted only when the workspace path is verified private
+  (current-UID-owned component with no group/other permission); exposed
+  workspaces, same-UID/unidentifiable entries and unreadable workspace-target
+  handle metadata remain fail-closed.
 - Frozen boundary: `crates/eb-kernel` and its wire schema were not modified;
   E1 `capture_id` barrier contract semantics were not regressed; EvoRemote was
   not modified.
@@ -376,7 +426,8 @@ matching the host environment, and a host bind mount for `/data`.
 ## Cleanup
 
 The fixed paths used for the run were cleaned up and verified absent:
-`docker rm -f evobuddy-e5-controller eb-e5-linux-tests`, and removal of
+`docker rm -f evobuddy-e5-controller eb-e5-linux-tests eb-e5-linux-nonroot`,
+and removal of
 `/tmp/evobuddy-e5-e2e`, `/tmp/evobuddy-e5-ctrl-build.EGpihc`,
 `/tmp/evobuddy-e5-ctrl-ctx-path`, and the temporary mutation scripts/logs
 outside `results/`. The spawned harness child pids (`83747`, `83748`, `83749`)

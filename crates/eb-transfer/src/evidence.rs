@@ -497,14 +497,58 @@ fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidenc
     linux_probe_at(platform, canonical, Path::new("/proc"))
 }
 
-/// Scan a Linux-style procfs tree. Every handle that cannot be inspected is
-/// treated as unknown and fails closed (`checked = false`), regardless of the
-/// owner UID of the process: an unreadable other-UID handle could hold a
-/// writable reference to the workspace and must never be reported as checked.
+/// True when another unprivileged UID cannot reach `canonical`: some directory
+/// on the canonical path is owned by the current UID and grants no group/other
+/// permission. Verified against the live filesystem, not a caller-supplied flag.
+#[cfg(target_os = "linux")]
+fn workspace_private_to_other_uids(canonical: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        return false;
+    }
+    let mut current = Some(canonical);
+    while let Some(path) = current {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if metadata.is_dir() && metadata.uid() == euid && metadata.mode() & 0o077 == 0 {
+            return true;
+        }
+        current = path.parent();
+    }
+    false
+}
+
+/// Scan a Linux-style procfs tree. Unreadable entries fail closed (`checked =
+/// false`) unless the entry belongs to another UID and the workspace path is
+/// private to the current UID, in which case other UIDs/groups cannot reach the
+/// workspace and the unreadable entry is irrelevant. Root-owned entries use the
+/// same rule because a non-root probe cannot inspect them and root already
+/// bypasses DAC. Same-UID or unidentifiable entries, and unreadable metadata
+/// for a handle that points into the workspace, always fail closed.
 #[cfg(target_os = "linux")]
 fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> ExternalWriterProbeEvidence {
+    let owner_uid = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).ok().map(|metadata| metadata.uid())
+    };
+    let workspace_private = workspace_private_to_other_uids(canonical);
+    linux_probe_at_with_owner(platform, canonical, proc_root, &owner_uid, workspace_private)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_probe_at_with_owner(
+    platform: String,
+    canonical: &Path,
+    proc_root: &Path,
+    owner_uid: &dyn Fn(&Path) -> Option<u32>,
+    workspace_private: bool,
+) -> ExternalWriterProbeEvidence {
+    let euid = unsafe { libc::geteuid() };
     let mut active = Vec::new();
     let mut unchecked: Vec<String> = Vec::new();
+    let mut ignored_other_uid = 0usize;
     let proc_dir = match std::fs::read_dir(proc_root) {
         Ok(proc_dir) => proc_dir,
         Err(error) => {
@@ -533,10 +577,16 @@ fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> Exter
             continue;
         }
         let proc_path = entry.path();
+        let other_uid_unreadable = workspace_private
+            && owner_uid(&proc_path).is_some_and(|uid| uid != euid);
         let fds_path = proc_path.join("fd");
         let fds = match std::fs::read_dir(&fds_path) {
             Ok(fds) => fds,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if other_uid_unreadable => {
+                ignored_other_uid += 1;
+                continue;
+            }
             Err(error) => {
                 unchecked.push(format!("pid {pid} fd dir: {error}"));
                 continue;
@@ -545,6 +595,10 @@ fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> Exter
         let command = match std::fs::read_to_string(proc_path.join("comm")) {
             Ok(text) => text.trim().to_string(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if other_uid_unreadable => {
+                ignored_other_uid += 1;
+                format!("pid-{pid}")
+            }
             Err(error) => {
                 unchecked.push(format!("pid {pid} comm: {error}"));
                 format!("pid-{pid}")
@@ -553,6 +607,10 @@ fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> Exter
         for fd_entry in fds {
             let fd_entry = match fd_entry {
                 Ok(fd_entry) => fd_entry,
+                Err(_) if other_uid_unreadable => {
+                    ignored_other_uid += 1;
+                    continue;
+                }
                 Err(error) => {
                     unchecked.push(format!("pid {pid} fd entry: {error}"));
                     continue;
@@ -562,6 +620,10 @@ fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> Exter
             let target = match std::fs::read_link(fd_entry.path()) {
                 Ok(target) => target,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if other_uid_unreadable => {
+                    ignored_other_uid += 1;
+                    continue;
+                }
                 Err(error) => {
                     unchecked.push(format!("pid {pid} fd {fd_name:?}: {error}"));
                     continue;
@@ -620,15 +682,24 @@ fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> Exter
             ),
         };
     }
+    let detail = if ignored_other_uid == 0 {
+        format!(
+            "scanned /proc/*/fd write bits for all visible processes at {}",
+            canonical.display()
+        )
+    } else {
+        format!(
+            "scanned readable /proc/*/fd write bits at {}; ignored {} unreadable other-UID proc metadata item(s) because the workspace is inaccessible to other UIDs/groups (a current-UID-owned path component denies group/other access)",
+            canonical.display(),
+            ignored_other_uid
+        )
+    };
     ExternalWriterProbeEvidence {
         platform,
         supported: true,
         checked: true,
         active_writers: active,
-        detail: format!(
-            "scanned /proc/*/fd write bits for all visible processes at {}",
-            canonical.display()
-        ),
+        detail,
     }
 }
 
@@ -726,6 +797,88 @@ mod linux_probe_tests {
         let clean = linux_probe_at("linux".into(), &workspace, &proc_root);
         assert!(clean.checked, "{clean:?}");
         assert!(clean.active_writers.is_empty(), "{clean:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_other_uid_entry_requires_private_workspace() {
+        let root = temp_root("other-uid");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("777")).unwrap();
+        std::fs::write(proc_root.join("777/fd"), b"not a directory").unwrap();
+        std::fs::write(proc_root.join("777/comm"), b"other-user\n").unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let foreign_uid = |path: &Path| {
+            if path.starts_with(&proc_root) {
+                Some(65_534)
+            } else {
+                None
+            }
+        };
+
+        // Private workspace: other UIDs/groups cannot reach it, so unreadable
+        // foreign-UID proc metadata does not make the probe unchecked.
+        let private = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &foreign_uid,
+            true,
+        );
+        assert!(private.checked, "{private:?}");
+        assert!(private.active_writers.is_empty(), "{private:?}");
+        assert!(
+            private.detail.contains("inaccessible to other UIDs/groups"),
+            "{}",
+            private.detail
+        );
+
+        // Exposed workspace: the same unreadable foreign-UID entry must fail closed.
+        let exposed = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &foreign_uid,
+            false,
+        );
+        assert!(!exposed.checked, "{exposed:?}");
+        assert!(exposed.detail.contains("fail-closed"), "{}", exposed.detail);
+
+        // Same-UID unreadable entries always fail closed, even for a private workspace.
+        let same_uid = |path: &Path| {
+            if path.starts_with(&proc_root) {
+                Some(unsafe { libc::geteuid() })
+            } else {
+                None
+            }
+        };
+        let own = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &same_uid,
+            true,
+        );
+        assert!(!own.checked, "{own:?}");
+        assert!(own.detail.contains("fail-closed"), "{}", own.detail);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn workspace_privacy_detection_matches_filesystem_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = temp_root("privacy");
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        // The 0700 temp_root ancestor blocks other UIDs/groups.
+        assert!(workspace_private_to_other_uids(&workspace));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!workspace_private_to_other_uids(&workspace));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

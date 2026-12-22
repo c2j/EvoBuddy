@@ -1,0 +1,133 @@
+# CI follow-up verification (non-root Linux, default concurrency, 5 rounds)
+# command: docker exec -u 1000:1000 eb-e5-linux-nonroot sh -c 'cd /work && for i in 1 2 3 4 5; do cargo test -p eb-transfer --test flow || exit 1; done'
+# exit_code: 0
+=== ROUND 1 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test client_wire_protocol_and_validation ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+=== ROUND 2 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test client_wire_protocol_and_validation ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+=== ROUND 3 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test client_wire_protocol_and_validation ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+=== ROUND 4 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test orchestrator_one_click_end_to_end ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test client_wire_protocol_and_validation ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+=== ROUND 5 ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test client_wire_protocol_and_validation ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
