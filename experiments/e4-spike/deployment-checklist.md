@@ -2,7 +2,8 @@
 
 - 状态：E4 spike 实测通过后的固定编排草案；不是生产实现，不改变 `eb-kernel` wire schema。
 - 规格锚点：EvoRemote `docs/14` rev3.2 @ `fb392f5`，§2 缺口 6（三重启形态持久 fence）、§4 M1 第 4 项（两层冻结验收）、M1 隔离实验出口白名单。
-- 实测环境（本次 Mars 真机）：主机 `Mars`，`Linux-6.8.0-149-generic-x86_64-with-glibc2.35`，ext4 `/dev/nvme0n1p2`，Docker 29.10.2，Python 3.10.12，`iptables v1.8.7 (nf_tables)`。
+- **证据状态**：容器版三重启形态探针证据已完成并获 Owner 认可为替代验证；blocked 标注升级为 **「容器证据已完成（Owner 授权替代），原生 mainline 回填待 Mars 上电」**。Mars 上电回归后 native mainline 复跑不取消，两套证据并存并分别注明覆盖范围（见 §3、§7）。
+- 证据采集环境记录：fence 容器版证据采集环境 = 主机 `Mars`，`Linux-6.8.0-149-generic-x86_64-with-glibc2.35`，ext4 `/dev/nvme0n1p2`，Docker 29.10.2；egress 探针在 Mars 主机 `unshare -rn` netns 实测（Python 3.10.12，`iptables v1.8.7 (nf_tables)`，详见 §5）。按重启等效范围表，容器版 fence 证据仅覆盖进程级语义+卷持久化，宿主内核级重启语义仍属 Mars-only。
 - 镜像固定：`evoremote-rust:bookworm`，实测 image id `sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7`（M1 阶段固定 digest；M2 前 gate 仍需按 docs/14 完成镜像签名/SBOM）。
 - 证据归档：`experiments/e4-spike/results/mars/fence/`、`experiments/e4-spike/results/mars/egress/`。
 
@@ -41,6 +42,16 @@ docker run -d --name evoremote-e4-spike-controller \
 
 以下命令与 `fence_probe_results.json.environment.fixed_orchestration_commands` 一致；参数位只在当前 epoch/凭据/标签处替换，不改变编排步骤，不得用两形态替代。
 
+**重启等效范围表（容器版 vs Mars-only 原生 mainline）**：
+
+| 重启形态 | 容器版证据（已完成，Owner 授权替代） | 不覆盖、仍属 Mars-only 原生 mainline 回填 |
+|---|---|---|
+| ① 守护进程 `kill -9` 重启 | 容器内进程杀灭与重启 + 主机 bind mount 卷持久化（进程级语义） | 宿主内核级重启语境下的进程/服务拉起与卷持久化复核 |
+| ② Runner 进程 `kill -9` 重启 | 容器内 Runner 进程杀灭与重启 + 卷持久化（进程级语义） | 同上 native mainline 复跑 |
+| ③ 服务器重启 | 容器级整机重启（`docker kill` + `docker start`）：容器内全内存态丢失 + 卷持久化 | **宿主内核级重启语义**（内核/文件系统缓存、开机引导、服务拉起、VM 快照恢复等）——容器证据不能证明 |
+
+容器证据不得表述为宿主内核级重启语义已验；Mars 上电后按本节固定编排复跑原生 mainline 三重启形态，复跑不取消，单独归档且不覆盖现有容器版证据。
+
 ### ① 守护进程 kill -9 重启
 
 ```sh
@@ -66,7 +77,7 @@ docker exec -d evoremote-e4-spike-controller python3 /app/fence_app.py --role ru
 
 ### ③ 服务器重启（固定选择：容器级整机重启，等效控制面/Runner 全内存态丢失）
 
-Mars 为自控服务器，不使用 VM 快照；固定编排方式写死为容器级整机重启：
+Mars 为自控服务器，不使用 VM 快照；固定编排方式写死为容器级整机重启（覆盖边界：容器内进程级全内存态丢失 + 主机 ext4 bind mount 卷持久化；**宿主内核级重启语义仍属 Mars-only，待 Mars 上电 native mainline 回填**）：
 
 ```sh
 docker kill evoremote-e4-spike-controller
@@ -130,11 +141,12 @@ unshare -rn /usr/bin/python3 /home/c2j/evoremote-e4-spike-egress/app/egress_prob
 - 层②：按 docs/14 逐项记录终端命令、后台子进程、已发起文件操作、已发起网络操作的暂停/停止/未知效果处置；当前 `eb-plugin-acp-agent` 证明终端 wait/kill 与进程树停止证据可得，但无文件/网络 pause/cancel/rollback API，在途文件/网络效果进入 unknown-effect review，**不得宣称零增量**。
 - profile 准入结论引用本清单与 `README.md` 的“有条件准入 + 禁止零增量声明”建议。
 
-## 7. Mars blocked 标注与解锁记录
+## 7. blocked 标注、Owner 授权替代验证与原生 mainline 回填
 
-- 阻塞标注（任务期间按 Coordinator 方案 (a) 保留）：Mars 离线导致三重启形态无法在真机执行；标注 blocked，阻塞原因 = Mars 离线；解锁路径 = Mars 恢复在线后真机补测，不得以本地结果静默替代三形态。
-- 当前状态：Mars 已恢复并完成真机补测；`results/mars/fence/` 12/12（三形态）、`results/mars/egress/` 7/7（坏端口/未列域/默认拒绝）均通过。本次实测结束后已按 §8 固定路径清理并核验（`MARS_CLEANED` / `MARS_EGRESS_CLEANED`）。
-- 验收门 blocked 标注是否移除由 Coordinator/Owner 按流程评估；Owner 同时在评估 Mars WOL/定时开机（Mars 可能规律性离线），因此保留该记录直到评估结论落地。本清单不自行宣称标注已移除。
+- **blocked 标注（已升级）**：**「容器证据已完成（Owner 授权替代），原生 mainline 回填待 Mars 上电」**。
+- 阻塞与替代历史：任务期间 Mars 离线，三重启形态无法在原生 mainline 执行，原 blocked 标注原因 = Mars 离线，解锁路径 = Mars 恢复后真机补测；随后容器版三重启形态探针证据完成并获 Owner 认可为替代验证，故按指令升级为上述标注。容器版证据覆盖边界见 §3 重启等效范围表：容器重启=进程级语义+卷持久化，**宿主内核级重启语义仍属 Mars-only**，不得以容器证据静默替代或宣称已验。
+- 证据状态：`experiments/e4-spike/results/mars/fence/` 12/12（容器版三重启形态，Owner 授权替代）、`experiments/e4-spike/results/mars/egress/` 7/7（Mars 主机 netns，坏端口/未列域/默认拒绝）均通过；实测结束后已按 §8 固定路径清理并核验（`MARS_CLEANED` / `MARS_EGRESS_CLEANED`）。
+- 两套证据并存：现有容器版归档保留，不覆盖、不删除；Mars 上电并恢复回归后，按 §3 固定编排执行 **native mainline 复跑（不取消）**，单独归档（与现有容器版证据分开保存），归档与报告均注明各自覆盖范围（容器版=进程级语义+卷持久化；native mainline=补宿主内核级重启语义）。验收门 blocked 标注后续是否调整由 Coordinator/Owner 按流程评估。
 
 ## 8. 固定路径清理命令（不得使用动态路径/通配符）
 
