@@ -1,0 +1,74 @@
+{
+  "canonical": {
+    "accepted": true,
+    "manual_steps": [],
+    "steps": [
+      {
+        "kind": "trigger"
+      },
+      {
+        "kind": "automatic",
+        "stage": "quiesce"
+      },
+      {
+        "kind": "automatic",
+        "stage": "pack"
+      },
+      {
+        "kind": "automatic",
+        "stage": "fence"
+      },
+      {
+        "kind": "automatic",
+        "stage": "transfer"
+      },
+      {
+        "kind": "automatic",
+        "stage": "controller_confirm"
+      }
+    ]
+  },
+  "manual_counterexample": {
+    "error": {
+      "command": "evoremote-controller upload --manual",
+      "message": "manual step at flow index 3 violates the no-manual-script-steps gate: evoremote-controller upload --manual",
+      "step_index": 3,
+      "variant": "ManualStepPresent"
+    },
+    "manual_steps": [
+      "evoremote-controller upload --manual"
+    ],
+    "rejected": true,
+    "steps": [
+      {
+        "kind": "trigger"
+      },
+      {
+        "kind": "automatic",
+        "stage": "quiesce"
+      },
+      {
+        "kind": "automatic",
+        "stage": "pack"
+      },
+      {
+        "command": "evoremote-controller upload --manual",
+        "kind": "manual"
+      },
+      {
+        "kind": "automatic",
+        "stage": "fence"
+      },
+      {
+        "kind": "automatic",
+        "stage": "transfer"
+      },
+      {
+        "kind": "automatic",
+        "stage": "controller_confirm"
+      }
+    ]
+  },
+  "probe": "docs/14 E5 no-manual-script-steps counterexample",
+  "verdict": "pass"
+}

@@ -1,0 +1,2020 @@
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> vendor/rutis/src/key.rs:23:14
+   |
+23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |              ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |
+
+warning: `rutis` (lib) generated 1 warning (run `cargo fix --lib -p rutis` to apply 1 suggestion)
+   Compiling eb-handoff v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-handoff)
+warning: function `rejection_message` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1094:4
+     |
+1094 | fn rejection_message(plugin_id: &str, capability: &str, reason: &str) -> String {
+     |    ^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `HostInvokeOutcome` is never constructed
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1118:8
+     |
+1118 | struct HostInvokeOutcome {
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `record_rejection` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1123:4
+     |
+1123 | fn record_rejection(plugin_id: &str, capability: &str, reason: &str) -> RejectionRecord {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `finish_rejection` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1144:4
+     |
+1144 | fn finish_rejection(plugin_id: &str, record: &RejectionRecord) {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `reject_outcome` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1170:4
+     |
+1170 | fn reject_outcome(plugin_id: &str, capability: &str, reason: &str) -> HostInvokeOutcome {
+     |    ^^^^^^^^^^^^^^
+
+warning: enum `InvokeLookup` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1181:6
+     |
+1181 | enum InvokeLookup {
+     |      ^^^^^^^^^^^^
+
+warning: function `host_invoke` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1194:15
+     |
+1194 | pub(crate) fn host_invoke(
+     |               ^^^^^^^^^^^
+
+warning: function `host_invoke_under_gate` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1214:4
+     |
+1214 | fn host_invoke_under_gate(
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `eb-plugin-ext-loader` (lib) generated 8 warnings
+   Compiling eb-plugin-acp-agent v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/plugins/eb-plugin-acp-agent)
+warning: unused `Result` that must be used
+    --> crates/eb-api/src/reading.rs:2673:9
+     |
+2673 |         std::fs::write(root.join("b.txt"), "bbb");
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+     = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+     |
+2673 |         let _ = std::fs::write(root.join("b.txt"), "bbb");
+     |         +++++++
+
+warning: `eb-api` (lib test) generated 1 warning
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+   Compiling evobuddy v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb)
+warning: unused import: `super::*`
+    --> crates/eb/src/agent.rs:2700:5
+     |
+2700 | use super::*;
+     |     ^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `DenyAll`
+  --> crates/eb/src/custom_model.rs:21:56
+   |
+21 |     AgentEvent, AgentSink, AnswerHandle, AnswerSource, DenyAll, PermissionDecision,
+   |                                                        ^^^^^^^
+
+warning: unused import: `std::cell::RefCell as RcCell`
+    --> crates/eb/src/custom_model.rs:1402:13
+     |
+1402 |         use std::cell::RefCell as RcCell;
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused doc comment
+    --> crates/eb/src/shell.rs:976:5
+     |
+ 976 | /     /// The WorkBuddy-style global search popover: an entry, All / Tasks /
+ 977 | |     /// Spaces / Artifacts / Library tabs, live results, and the keyboard
+ 978 | |     /// hints footer.
+     | |_____________________^
+ 979 | /     let global_search: Rc<dyn Fn(&gtk::Button)> = {
+ 980 | |         let store = store.clone();
+ 981 | |         let open_task = open_task.clone();
+ 982 | |         let refresher = std::rc::Rc::new(refresher.clone());
+...    |
+1199 | |         })
+1200 | |     };
+     | |______- rustdoc does not generate documentation for statements
+     |
+     = help: use `//` for a plain comment
+     = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `NSFloatingWindowLevel`
+  --> crates/eb/src/theme_view.rs:18:67
+   |
+18 |     NSAutoresizingMaskOptions, NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSPanel,
+   |                                                                   ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::sync::Arc`
+  --> crates/eb/src/tools/mod.rs:17:5
+   |
+17 | use std::sync::Arc;
+   |     ^^^^^^^^^^^^^^
+
+warning: unnecessary parentheses around assigned value
+   --> crates/eb/src/workspace_ui.rs:146:22
+    |
+146 |     let unassigned = ({
+    |                      ^
+...
+151 |     });
+    |      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+146 ~     let unassigned = {
+147 |         let app = store.borrow();
+...
+150 |             .is_some_and(|task| task.workspace_id.is_none())
+151 ~     };
+    |
+
+warning: use of deprecated method `objc2_app_kit::NSApplication::activateIgnoringOtherApps`: This method will be deprecated in a future release. Use NSApp.activate instead.
+   --> crates/eb/src/theme_view.rs:254:43
+    |
+254 |     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: unused variable: `prompt`
+    --> crates/eb/src/agent.rs:1904:26
+     |
+1904 |         let (session_id, prompt, answer, tools) = {
+     |                          ^^^^^^ help: if this is intentional, prefix it with an underscore: `_prompt`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/eb/src/catalog.rs:437:13
+    |
+437 |         let mut request = serde_json::json!({
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `model_label` is never read
+   --> crates/eb/src/composer.rs:241:31
+    |
+241 |         let mut model_label = gtk::Label::new(None);
+    |                               ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+249 |                 model_label = label;
+    |                 ----------- `model_label` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `model_choice` is never read
+   --> crates/eb/src/composer.rs:242:32
+    |
+242 |         let mut model_choice = Rc::new(Cell::new(model));
+    |                                ^^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+250 |                 model_choice = choice;
+    |                 ------------ `model_choice` is overwritten here before the previous value is read
+
+warning: unused variable: `event`
+   --> crates/eb/src/custom_model.rs:945:23
+    |
+945 |             for (key, event) in [("reasoning_content", "thought"), ("reasoning", "thought")] {
+    |                       ^^^^^ help: if this is intentional, prefix it with an underscore: `_event`
+
+warning: variable does not need to be mutable
+    --> crates/eb/src/custom_model.rs:1353:13
+     |
+1353 |         let mut consent = ToolConsent::default();
+     |             ----^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `consent`
+    --> crates/eb/src/custom_model.rs:1353:13
+     |
+1353 |         let mut consent = ToolConsent::default();
+     |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_consent`
+
+warning: value assigned to `start_iter` is never read
+    --> crates/eb/src/detail.rs:1694:9
+     |
+1694 |         start_iter = end_iter;
+     |         ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+1695 |         end_iter.forward_chars(line.chars().count() as i32 + 1);
+1696 |         start_iter = end_iter;
+     |         --------------------- `start_iter` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+    --> crates/eb/src/identity.rs:2801:13
+     |
+2801 |         let mut seen_views = resolve_handle.join().expect("resolve thread");
+     |             ----^^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: value assigned to `audited_on` is never read
+    --> crates/eb/src/mcp_entry.rs:2535:30
+     |
+2535 |         let mut audited_on = String::new();
+     |                              ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+2541 |         audited_on = lines[0].session.clone();
+     |         ---------- `audited_on` is overwritten here before the previous value is read
+
+warning: unused variable: `scope`
+   --> crates/eb/src/schedule.rs:150:9
+    |
+150 |         scope,
+    |         ^^^^^ help: try ignoring the field: `scope: _`
+
+warning: unused variable: `name_row`
+   --> crates/eb/src/schedule_ui.rs:817:10
+    |
+817 |     let (name_row, name) = labeled_entry(&root, "Name");
+    |          ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_name_row`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:793:17
+    |
+793 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:797:17
+    |
+797 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:830:17
+    |
+830 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `search_for_filter`
+    --> crates/eb/src/settings.rs:1705:9
+     |
+1705 |     let search_for_filter = search.clone();
+     |         ^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_search_for_filter`
+
+warning: unused variable: `index`
+    --> crates/eb/src/shell.rs:1018:18
+     |
+1018 |             for (index, label) in ["All", "Tasks", "Spaces", "Artifacts", "Library"]
+     |                  ^^^^^ help: if this is intentional, prefix it with an underscore: `_index`
+
+warning: unused variable: `store`
+    --> crates/eb/src/shell.rs:1613:13
+     |
+1613 |         let store = store.clone();
+     |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_store`
+
+warning: value assigned to `detail_ms` is never read
+    --> crates/eb/src/shell.rs:2875:42
+     |
+2875 |         let mut detail_ms: Option<f64> = None;
+     |                                          ^^^^ this value is reassigned later and never used
+...
+3297 |         detail_ms = Some(detail_started.elapsed().as_secs_f64() * 1000.0);
+     |         ----------------------------------------------------------------- `detail_ms` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+   --> crates/eb/src/state.rs:506:13
+    |
+506 |         let mut turns: Vec<Turn> = serde_json::from_value(legacy).unwrap();
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unnecessary `unsafe` block
+   --> crates/eb/src/theme_view.rs:215:36
+    |
+215 |     let panel: Retained<NSPanel> = unsafe {
+    |                                    ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> crates/eb/src/theme_view.rs:318:17
+    |
+318 |                 unsafe { NSApplication::sharedApplication(mtm).sendEvent(&event) };
+    |                 ^^^^^^ unnecessary `unsafe` block
+
+warning: unused variable: `ax`
+   --> crates/eb/src/theme_view.rs:189:10
+    |
+189 |     let (ax, ay) = anchor
+    |          ^^ help: if this is intentional, prefix it with an underscore: `_ax`
+
+warning: unused variable: `paths`
+   --> crates/eb/src/tools/mod.rs:309:17
+    |
+309 |     if let Some(paths) = args["paths"].as_array() {
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_paths`
+
+warning: unused variable: `id`
+  --> crates/eb/src/workspace_ui.rs:95:13
+   |
+95 |         let id = workspace.id.clone();
+   |             ^^ help: if this is intentional, prefix it with an underscore: `_id`
+
+warning: unreachable pattern
+   --> crates/eb/src/workspace_ui.rs:253:17
+    |
+253 |                 _ => {}
+    |                 ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> crates/eb/src/workspace_ui.rs:253:17
+    |
+239 |                 crate::model::Turn::User { text, .. } => {
+    |                 ------------------------------------- matches some of the same values
+...
+243 |                 crate::model::Turn::Agent { name, blocks, .. } => {
+    |                 ---------------------------------------------- matches some of the same values
+...
+253 |                 _ => {}
+    |                 ^ collectively making this unreachable
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates/eb/src/workspace_ui.rs:290:17
+    |
+290 |                 _ => {}
+    |                 ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> crates/eb/src/workspace_ui.rs:290:17
+    |
+274 |                 crate::model::Turn::User { text, .. } => {
+    |                 ------------------------------------- matches some of the same values
+...
+279 |                 crate::model::Turn::Agent { name, blocks, .. } => {
+    |                 ---------------------------------------------- matches some of the same values
+...
+290 |                 _ => {}
+    |                 ^ collectively making this unreachable
+
+warning: value captured by `tree` is never read
+    --> crates/eb/src/main.rs:2121:13
+     |
+2121 |             tree = count_widgets(&sidebar_rows.clone().upcast())
+     |             ^^^^
+     |
+     = help: did you mean to capture by reference instead?
+
+warning: type `TurnRender` is more private than the item `Conversation::turns`
+   --> crates/eb/src/conversation.rs:148:5
+    |
+148 |     pub turns: std::rc::Rc<std::cell::RefCell<Vec<TurnRender>>>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `Conversation::turns` is reachable at visibility `pub(crate)`
+    |
+note: but type `TurnRender` is only usable at visibility `pub(self)`
+   --> crates/eb/src/conversation.rs:665:1
+    |
+665 | struct TurnRender {
+    | ^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: method `is_transfer_active` is never used
+    --> crates/eb/src/agent.rs:1680:12
+     |
+ 580 | impl Runner {
+     | ----------- method in this implementation
+...
+1680 |     pub fn is_transfer_active(&self) -> bool {
+     |            ^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `min_version` is never read
+  --> crates/eb/src/agents.rs:63:5
+   |
+48 | pub struct AgentEntry {
+   |            ---------- field in this struct
+...
+63 |     min_version: Option<String>,
+   |     ^^^^^^^^^^^
+   |
+   = note: `AgentEntry` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: method `min_version` is never used
+   --> crates/eb/src/agents.rs:156:12
+    |
+ 89 | impl AgentEntry {
+    | --------------- method in this implementation
+...
+156 |     pub fn min_version(&self) -> Option<&str> {
+    |            ^^^^^^^^^^^
+
+warning: function `status` is never used
+   --> crates/eb/src/bridge.rs:200:8
+    |
+200 | pub fn status() -> String {
+    |        ^^^^^^
+
+warning: function `bind_conversation` is never used
+   --> crates/eb/src/bridge.rs:212:8
+    |
+212 | pub fn bind_conversation(prompt: &str, answer: &str) -> Result<String, String> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `append_turn` is never used
+   --> crates/eb/src/bridge.rs:262:8
+    |
+262 | pub fn append_turn(
+    |        ^^^^^^^^^^^
+
+warning: function `session_turns` is never used
+   --> crates/eb/src/bridge.rs:292:8
+    |
+292 | pub fn session_turns() -> Vec<(String, String)> {
+    |        ^^^^^^^^^^^^^
+
+warning: function `session_projection` is never used
+   --> crates/eb/src/bridge.rs:367:8
+    |
+367 | pub fn session_projection() -> Vec<serde_json::Value> {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: field `path` is never read
+  --> crates/eb/src/catalog.rs:15:9
+   |
+ 6 | pub struct Skill {
+   |            ----- field in this struct
+...
+15 |     pub path: String,
+   |         ^^^^
+   |
+   = note: `Skill` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `experts` is never used
+   --> crates/eb/src/catalog.rs:160:8
+    |
+160 | pub fn experts() -> Vec<(&'static str, &'static str)> {
+    |        ^^^^^^^
+
+warning: field `path` is never read
+   --> crates/eb/src/catalog.rs:424:9
+    |
+421 | pub struct ConnectorEntry {
+    |            -------------- field in this struct
+...
+424 |     pub path: String,
+    |         ^^^^
+
+warning: function `connectors` is never used
+   --> crates/eb/src/catalog.rs:637:8
+    |
+637 | pub fn connectors() -> Vec<(String, String)> {
+    |        ^^^^^^^^^^
+
+warning: function `add_scheduled` is never used
+   --> crates/eb/src/catalog.rs:661:8
+    |
+661 | pub fn add_scheduled(title: &str, prompt: &str, delay_secs: u64) {
+    |        ^^^^^^^^^^^^^
+
+warning: function `remove_scheduled` is never used
+   --> crates/eb/src/catalog.rs:766:8
+    |
+766 | pub fn remove_scheduled(index: usize) {
+    |        ^^^^^^^^^^^^^^^^
+
+warning: function `run_scheduled` is never used
+   --> crates/eb/src/catalog.rs:770:8
+    |
+770 | pub fn run_scheduled(index: usize) {
+    |        ^^^^^^^^^^^^^
+
+warning: field `search_state` is never read
+   --> crates/eb/src/conversation.rs:118:9
+    |
+106 | pub struct Conversation {
+    |            ------------ field in this struct
+...
+118 |     pub search_state: Rc<std::cell::RefCell<SearchState>>,
+    |         ^^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> crates/eb/src/conversation.rs:1204:12
+     |
+1201 | impl Conversation {
+     | ----------------- methods in this implementation
+...
+1204 |     pub fn show_search(&self) {
+     |            ^^^^^^^^^^^
+...
+1211 |     pub fn hide_search(&self) {
+     |            ^^^^^^^^^^^
+...
+1219 |     pub fn search_set_query(&self, query: String) {
+     |            ^^^^^^^^^^^^^^^^
+...
+1226 |     pub fn search_step(&self, delta: i32) {
+     |            ^^^^^^^^^^^
+...
+1240 |     pub fn search_close(&self) {
+     |            ^^^^^^^^^^^^
+...
+1245 |     fn search_recompute(&self) {
+     |        ^^^^^^^^^^^^^^^^
+...
+1261 |     fn search_refresh(&self) {
+     |        ^^^^^^^^^^^^^^
+...
+1268 |     fn search_jump(&self, hit: usize) {
+     |        ^^^^^^^^^^^
+
+warning: constant `TOOL_OUTPUT_CAP` is never used
+  --> crates/eb/src/custom_model.rs:31:7
+   |
+31 | const TOOL_OUTPUT_CAP: usize = 8_000;
+   |       ^^^^^^^^^^^^^^^
+
+warning: field `tabs` is never read
+   --> crates/eb/src/detail.rs:107:9
+    |
+103 | pub struct Detail {
+    |            ------ field in this struct
+...
+107 |     pub tabs: gtk::Box,
+    |         ^^^^
+
+warning: function `menu_labels` is never used
+   --> crates/eb/src/models.rs:558:8
+    |
+558 | pub fn menu_labels() -> Vec<&'static str> {
+    |        ^^^^^^^^^^^
+
+warning: function `select` is never used
+   --> crates/eb/src/models.rs:563:8
+    |
+563 | pub fn select(_index: usize) {}
+    |        ^^^^^^
+
+warning: constant `PLUGINS` is never used
+ --> crates/eb/src/plugin_panel.rs:3:11
+  |
+3 | pub const PLUGINS: &[(&str, &str)] = &[
+  |           ^^^^^^^
+
+warning: function `set_action_handler` is never used
+   --> crates/eb/src/plugin_web_server.rs:157:8
+    |
+157 | pub fn set_action_handler(handler: ActionFn) {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: field `0` is never read
+   --> crates/eb/src/plugin_web_server.rs:462:8
+    |
+462 |     Io(std::io::Error),
+    |     -- ^^^^^^^^^^^^^^
+    |     |
+    |     field in this variant
+    |
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+462 -     Io(std::io::Error),
+462 +     Io(()),
+    |
+
+warning: field `headers` is never read
+    --> crates/eb/src/plugin_web_server.rs:1152:9
+     |
+1150 |     struct Http {
+     |            ---- field in this struct
+1151 |         status: u16,
+1152 |         headers: HashMap<String, String>,
+     |         ^^^^^^^
+
+warning: function `add_plan` is never used
+   --> crates/eb/src/schedule.rs:813:8
+    |
+813 | pub fn add_plan(title: &str, daily_minutes: u32, suggest: &[String]) {
+    |        ^^^^^^^^
+
+warning: function `job_template_of` is never used
+    --> crates/eb/src/schedule.rs:1268:8
+     |
+1268 | pub fn job_template_of(plan: &PlanRun) -> Option<String> {
+     |        ^^^^^^^^^^^^^^^
+
+warning: enum `Freq` is never used
+   --> crates/eb/src/schedule_ui.rs:767:6
+    |
+767 | enum Freq {
+    |      ^^^^
+
+warning: function `act2` is never used
+    --> crates/eb/src/shell.rs:3593:4
+     |
+3593 | fn act2<A: 'static, B: 'static>(
+     |    ^^^^
+
+warning: fields `workspace_action`, `new_workspace`, and `task_action` are never read
+  --> crates/eb/src/sidebar.rs:65:9
+   |
+49 | pub struct Wiring {
+   |            ------ fields in this struct
+...
+65 |     pub workspace_action: std::rc::Rc<dyn Fn(WorkspaceAction, String)>,
+   |         ^^^^^^^^^^^^^^^^
+66 |     /// The Workspaces-section header "+" (new workspace dialog).
+67 |     pub new_workspace: std::rc::Rc<dyn Fn()>,
+   |         ^^^^^^^^^^^^^
+68 |     /// Task row menu action.
+69 |     pub task_action: std::rc::Rc<dyn Fn(TaskAction, usize)>,
+   |         ^^^^^^^^^^^
+   |
+   = note: `Wiring` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: field `dropped` is never read
+  --> crates/eb/src/tools/exec.rs:26:5
+   |
+21 | pub struct Job {
+   |            --- field in this struct
+...
+26 |     dropped: Arc<AtomicU32>,
+   |     ^^^^^^^
+
+warning: methods `is_empty` and `reap` are never used
+   --> crates/eb/src/tools/exec.rs:160:12
+    |
+152 | impl JobTable {
+    | ------------- methods in this implementation
+...
+160 |     pub fn is_empty(&self) -> bool {
+    |            ^^^^^^^^
+...
+166 |     fn reap(&mut self) {
+    |        ^^^^
+
+warning: function `find` is never used
+   --> crates/eb/src/workspace.rs:175:8
+    |
+175 | pub fn find<'a>(workspaces: &'a [Workspace], id: &str) -> Option<&'a Workspace> {
+    |        ^^^^
+
+warning: function `find_mut` is never used
+   --> crates/eb/src/workspace.rs:179:8
+    |
+179 | pub fn find_mut<'a>(
+    |        ^^^^^^^^
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> crates/eb/src/main.rs:747:9
+    |
+747 |         drop(cleaned);
+    |         ^^^^^-------^
+    |              |
+    |              argument has type `usize`
+    |
+    = note: `#[warn(dropping_copy_types)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+    |
+747 -         drop(cleaned);
+747 +         let _ = cleaned;
+    |
+
+warning: `evobuddy` (bin "evobuddy" test) generated 72 warnings (run `cargo fix --bin "evobuddy" -p evobuddy --tests` to apply 24 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.36s
+     Running unittests src/lib.rs (target/debug/build/eb-api/68f00cd93f04c214/out/eb_api-68f00cd93f04c214)
+
+running 233 tests
+test delivery::tests::a_full_destination_is_reported_as_out_of_space_not_as_success ... ok
+test delivery::tests::a_destination_that_cannot_be_written_fails_the_item_without_output ... ok
+test delivery::tests::a_replaced_source_object_is_refused_instead_of_exporting_the_new_object ... ok
+test delivery::tests::a_source_that_disappears_after_the_selection_fails_without_output ... ok
+test delivery::tests::a_target_created_between_the_check_and_the_publish_is_a_conflict ... ok
+test delivery::tests::a_target_symlink_pointing_outside_is_refused_even_when_it_dangles ... ok
+test delivery::tests::a_rewrite_after_the_selection_is_never_silently_exported ... ok
+test delivery::tests::an_existing_target_is_a_conflict_and_is_never_overwritten ... ok
+test delivery::tests::a_target_reaching_outside_through_a_symlink_is_refused ... ok
+test delivery::tests::an_unauthorized_outside_file_is_refused_before_anything_is_written ... ok
+test delivery::tests::a_version_bound_from_a_complete_snapshot_exports_the_same_bytes ... ok
+test delivery::tests::a_source_that_cannot_be_read_reports_a_permission_failure_per_item ... ok
+test delivery::tests::an_unusable_destination_fails_every_item_without_writing ... ok
+test delivery::tests::binding_requires_a_reliably_reported_file ... ok
+test delivery::tests::the_exclusive_publish_copies_the_verified_output_and_never_overwrites ... ok
+test delivery::tests::a_selected_final_report_and_data_export_with_their_structure ... ok
+test delivery::tests::an_authorized_outside_workspace_file_lands_under_its_file_name_only ... ok
+test files::tests::a_binary_product_is_registered_without_being_decoded ... ok
+test files::tests::an_agent_report_is_not_an_authorization ... ok
+test files::tests::a_batch_report_registers_every_path ... ok
+test delivery::tests::marking_alone_never_exports_and_a_report_lists_every_item ... ok
+test files::tests::a_retargeted_link_is_judged_against_the_new_target ... ok
+test files::tests::delete_report_revokes_the_grant_and_same_object_recreate_is_replaced ... ok
+test files::tests::read_then_write_merges_into_one_entry_with_both_facts ... ok
+test files::tests::delete_then_recreate_marks_replaced_and_drops_the_grant ... ok
+test files::tests::object_id_distinguishes_a_recreate_when_btime_exists ... ok
+test files::tests::first_object_after_a_missing_report_is_present_not_replaced ... ok
+test files::tests::reported_paths_from_other_tasks_stay_out ... ok
+test files::tests::touches_from_blocks_cover_diff_and_known_tool_verbs ... ok
+test media::tests::jpeg_dimensions_come_from_the_first_sof ... ok
+test files::tests::regrant_after_replacement_anchors_the_new_object ... ok
+test media::tests::png_dimensions_come_from_ihdr ... ok
+test delivery::tests::two_sources_landing_on_one_target_conflict_within_the_batch ... ok
+test files::tests::same_name_in_different_directories_stays_separate ... ok
+test files::tests::same_object_new_stamp_is_a_content_version_not_a_replacement ... ok
+test model::tests::a_background_artifact_keeps_the_open_tasks_preview ... ok
+test media::tests::text_and_truncated_headers_do_not_classify ... ok
+test model::tests::a_background_artifact_does_not_pop_the_panel ... ok
+test model::tests::a_background_task_stays_behind_the_open_one ... ok
+test delivery::tests::a_rewrite_during_the_copy_produces_no_output ... ok
+test files::tests::workspace_files_default_to_preview_and_outside_files_need_a_grant ... ok
+test model::tests::a_chat_send_appends_to_the_current_task ... ok
+test files::tests::spelling_variants_merge_into_one_entry ... ok
+test model::tests::a_background_turn_settles_unread_and_opening_it_clears ... ok
+test model::tests::a_failure_keeps_its_row_badge_until_the_task_is_open ... ok
+test files::tests::weak_identity_keeps_the_grant_and_defers_to_the_read_path ... ok
+test model::tests::empty_prompt_is_ignored ... ok
+test model::tests::artifacts_accumulate_as_tabs ... ok
+test model::tests::failed_event_closes_the_stream ... ok
+test model::tests::a_running_task_shows_the_sidebar_spinner_only_while_streaming ... ok
+test model::tests::filters_select_each_status ... ok
+test model::tests::live_session_event_updates_the_acp_session_id ... ok
+test model::tests::opening_a_task_remembers_it_for_the_catalog ... ok
+test model::tests::read_preview_is_a_separate_pile_from_written_files ... ok
+test model::tests::replay_events_render_transcript_without_live_side_effects ... ok
+test model::tests::switching_or_starting_a_task_resets_the_maximised_panel ... ok
+test model::tests::a_thought_streams_open_and_folds_when_thinking_ends ... ok
+test office::tests::a_container_without_the_body_part_is_refused_with_a_reason ... ok
+test model::tests::usage_event_updates_the_task_meter ... ok
+test office::tests::a_body_with_nothing_to_show_is_refused_with_a_reason ... ok
+test model::tests::thought_events_merge_into_one_block ... ok
+test office::tests::a_corrupt_entry_fails_its_crc_instead_of_previewing ... ok
+test model::tests::streamed_events_form_one_agent_turn ... ok
+test office::tests::a_dynamic_huffman_stream_inflates ... ok
+test office::tests::a_deflated_body_part_is_inflated_and_parsed ... ok
+test office::tests::a_fixed_huffman_stream_inflates ... ok
+test model::tests::task_status_covers_the_five_sidebar_states ... ok
+test office::tests::a_stored_deflate_block_round_trips ... ok
+test office::tests::a_long_block_is_cut_and_says_so ... ok
+test office::tests::a_truncated_container_is_refused_rather_than_half_parsed ... ok
+test office::tests::an_encrypted_entry_is_refused_without_being_inflated ... ok
+test office::tests::an_entity_encoded_body_decodes_to_the_text_a_reader_sees ... ok
+test office::tests::an_entry_whose_length_disagrees_with_the_directory_is_refused ... ok
+test office::tests::crc32_matches_the_known_check_value ... ok
+test office::tests::an_oversized_document_is_refused_with_the_limit_it_crossed ... ok
+test office::tests::inflate_refuses_to_expand_past_its_output_cap ... ok
+test office::tests::preserved_spacing_inside_a_text_run_survives ... ok
+test office::tests::routing_needs_both_the_extension_and_the_container_magic ... ok
+test pdf::tests::a_document_that_does_not_open_with_the_header_is_invalid ... ok
+test office::tests::tabs_and_breaks_inside_a_run_become_whitespace ... ok
+test pdf::tests::a_document_without_page_objects_reports_an_unknown_count ... ok
+test office::tests::paragraphs_headings_lists_and_tables_become_blocks ... ok
+test pdf::tests::a_render_past_the_pixel_cap_is_refused ... ok
+test pdf::tests::a_truncated_snapshot_is_reported_not_rendered ... ok
+test pdf::tests::an_oversized_document_is_refused_with_a_reason ... ok
+test pdf::tests::jumping_needs_a_known_page_count ... ok
+test pdf::tests::jumping_refuses_a_page_the_document_does_not_have ... ok
+test pdf::tests::page_objects_are_counted_and_the_tree_node_is_not ... ok
+test pdf::tests::the_header_must_open_the_bytes ... ok
+test pdf::tests::routing_needs_both_the_extension_and_the_header ... ok
+test pdf::tests::too_many_pages_is_refused_with_a_reason ... ok
+test pdf::tests::turning_pages_stops_at_both_ends ... ok
+test pdf::tests::zoom_is_bounded_at_both_ends ... ok
+test model::tests::file_reports_feed_only_their_own_task_registry ... ok
+test reading::tests::a_pdf_opens_as_a_document_without_selectable_text ... ok
+test reading::tests::a_pdf_path_with_unusable_content_is_refused_with_a_reason ... ok
+test reading::tests::a_different_path_over_budget_keeps_the_current_reading ... ok
+test reading::tests::a_dangling_symlink_is_refused_not_missing ... ok
+test reading::tests::a_failed_reload_keeps_aux_bytes_counted ... ok
+test reading::tests::a_pdf_path_whose_bytes_are_text_falls_back_to_text ... ok
+test reading::tests::a_swapped_granted_file_is_unauthorized_on_reload ... ok
+test reading::tests::a_replaced_file_reports_replacement_not_missing_grant ... ok
+test reading::tests::a_docx_read_becomes_a_document_snapshot_rather_than_text ... ok
+test reading::tests::a_file_named_html_that_is_not_markup_stays_text ... ok
+test reading::tests::a_retargeted_symlink_is_judged_at_its_live_target ... ok
+test reading::tests::a_text_file_that_mentions_the_header_stays_text ... ok
+test reading::tests::an_html_read_becomes_a_static_preview_that_lists_what_it_dropped ... ok
+test reading::tests::an_artifact_for_another_file_keeps_preview_panel_and_snapshot ... ok
+test reading::tests::aux_reports_cannot_push_the_total_over_budget ... ok
+test reading::tests::an_impossible_load_evicts_nothing ... ok
+test reading::tests::external_open_rechecks_authorization_and_identity ... ok
+test reading::tests::budget_evicts_the_oldest_non_current_snapshot_but_never_the_current_one ... ok
+test reading::tests::a_pdf_the_read_cap_cut_is_refused_with_a_reason ... ok
+test reading::tests::consecutive_updates_keep_the_old_snapshot_until_view_latest ... ok
+test reading::tests::corrupt_and_oversized_images_fail_with_reasons ... ok
+test reading::tests::huge_decoded_image_over_budget_is_rejected_without_losing_current ... ok
+test reading::tests::markdown_image_uses_the_current_reading_as_base ... ok
+test reading::tests::merging_sources_does_not_replace_the_current_snapshot ... ok
+test reading::tests::pinned_snapshots_evict_only_as_a_last_resort ... ok
+test reading::tests::png_and_jpeg_open_as_image_snapshots_charged_by_decoded_size ... ok
+test reading::tests::markdown_images_resolve_only_relative_paths_inside_the_workspace ... ok
+test reading::tests::explicit_open_reads_up_to_five_mib_and_agent_probe_only_512_kib ... ok
+test reading::tests::switching_tasks_counts_as_viewing_the_reading ... ok
+test reading::tests::task_switch_and_panel_collapse_keep_the_snapshot ... ok
+test registry::tests::contribution_points_are_complete_and_unique ... ok
+test reading::tests::quoting_comes_from_the_snapshot_and_never_reads_disk ... ok
+test registry::tests::contribution_points_match_contribs_closed_set ... ok
+test registry::tests::host_capability_catalog_is_unique_and_lexical ... ok
+test registry::tests::host_invoke_entries_declare_the_current_tree_since ... ok
+test registry::tests::host_invoke_registry_is_unique_lexical_and_read_only ... ok
+test registry::tests::manifest_keys_cover_all_four_layers_and_are_complete ... ok
+test registry::tests::mutation_entries_are_well_formed_and_not_open_for_execution ... ok
+test reading::tests::unauthorized_and_missing_have_labels_not_blanks ... ok
+test reading::tests::unmatched_aux_paths_are_refused_conservatively ... ok
+test review::tests::a_change_to_a_pdf_is_not_jumpable_and_says_why ... ok
+test review::tests::a_change_block_without_line_coordinates_cannot_jump ... ok
+test review::tests::a_deleted_file_never_jumps_to_the_path_that_took_its_place ... ok
+test review::tests::a_jump_refuses_when_the_opened_bytes_are_not_the_verified_version ... ok
+test review::tests::a_jump_opens_the_verified_version_and_hands_out_its_range ... ok
+test review::tests::a_jump_that_cannot_open_the_file_refuses_without_a_range ... ok
+test review::tests::a_pure_deletion_is_located_by_the_line_the_tool_reported ... ok
+test review::tests::a_granted_snapshot_from_before_the_change_cannot_vouch_for_the_target ... ok
+test review::tests::a_rename_is_associated_only_when_both_ends_are_known ... ok
+test review::tests::a_replaced_workspace_file_is_verifiable_again_once_it_is_reopened ... ok
+test review::tests::a_reported_line_that_matches_nothing_does_not_locate_the_change ... ok
+test review::tests::a_reported_change_with_diff_text_can_jump_to_its_lines ... ok
+test review::tests::a_target_version_that_moved_on_disables_the_jump ... ok
+test review::tests::an_ambiguous_change_block_is_not_located ... ok
+test review::tests::a_verified_reading_before_the_change_is_a_baseline ... ok
+test review::tests::quoting_takes_the_events_text_and_never_the_disk ... ok
+test review::tests::marking_reviewed_needs_a_verifiable_target_version ... ok
+test review::tests::repeated_new_text_is_located_by_the_line_the_tool_reported ... ok
+test review::tests::only_the_file_that_changed_again_returns_to_pending ... ok
+test review::tests::reported_text_without_a_baseline_is_labelled_not_verified ... ok
+test review::tests::a_file_too_large_to_verify_cannot_be_marked_reviewed ... ok
+test secrets::tests::audit_write_failure_fails_the_operation ... ok
+test review::tests::two_changes_to_one_file_in_one_turn_keep_their_own_diff ... ok
+test review::tests::event_ids_are_stable_across_rebuilds ... ok
+test secrets::tests::audit_log_has_0600_permissions ... ok
+test secrets::tests::envelope_rejects_unknown_formats ... ok
+test secrets::tests::folding_collision_bans_all ... ok
+test reading::tests::embedded_image_bytes_count_toward_the_budget_and_reset ... ok
+test reading::tests::a_docx_the_read_cap_cut_is_refused_with_a_reason ... ok
+test secrets::tests::namespace_folding_and_reserved_names ... ok
+test secrets::tests::audit_is_metadata_only_and_symmetric ... ok
+test secrets::tests::audit_sequence_survives_reopen ... ok
+test secrets::tests::namespace_assertion_denies_cross_namespace ... ok
+test secrets::tests::locked_backend_maps_no_storage_access_end_to_end ... ok
+test reading::tests::image_larger_than_the_read_cap_is_truncated_not_decoded ... ok
+test secrets::tests::oversize_value_is_refused ... ok
+test secrets::tests::put_get_roundtrip_is_enveloped_and_opaque ... ok
+test structured::tests::a_long_scalar_preview_is_cut_with_a_marker ... ok
+test secrets::tests::clear_namespace_is_host_only_and_audited ... ok
+test structured::tests::a_numeric_first_row_is_data_not_a_header ... ok
+test structured::tests::a_truncated_snapshot_is_never_reported_ready ... ok
+test structured::tests::an_over_limit_preview_still_says_the_snapshot_was_truncated ... ok
+test secrets::tests::keyring_core_mock_store_roundtrip_through_backend ... ok
+test structured::tests::crlf_and_a_trailing_newline_do_not_add_a_row ... ok
+test structured::tests::escaped_keys_keep_their_place_in_either_hex_case ... ok
+test structured::tests::header_is_detected_and_can_be_overridden ... ok
+test secrets::tests::rpc_cross_namespace_isolation ... ok
+test structured::tests::invalid_json_reports_a_reason_and_a_truncated_one_says_so ... ok
+test structured::tests::json_builds_a_foldable_tree_and_keeps_the_raw_text ... ok
+test secrets::tests::rpc_roundtrip_and_error_codes ... ok
+test structured::tests::json_depth_and_node_limits_report_instead_of_going_blank ... ok
+test structured::tests::quoted_fields_keep_commas_newlines_and_escaped_quotes ... ok
+test structured::tests::json_object_keys_keep_the_order_the_document_wrote_them_in ... ok
+test structured::tests::kind_is_extension_driven ... ok
+test structured::tests::nesting_past_the_parser_recursion_limit_is_over_limit_not_invalid ... ok
+test structured::tests::row_and_column_limits_report_instead_of_going_blank ... ok
+test structured::tests::ragged_rows_are_padded_not_dropped ... ok
+test structured::tests::search_folds_case_beyond_ascii ... ok
+test structured::tests::json_scalars_carry_their_kind_and_preview ... ok
+test structured::tests::windows_render_on_demand_and_never_panic_out_of_range ... ok
+test structured::tests::search_is_case_insensitive_and_reports_rows_and_columns ... ok
+test web::tests::a_document_refused_for_its_block_count_still_says_what_it_dropped ... ok
+test web::tests::a_data_url_is_recorded_as_a_resource_that_was_not_loaded ... ok
+test secrets::tests::unavailable_and_not_found_are_distinct ... ok
+test web::tests::a_document_that_is_nothing_but_a_script_is_refused_and_still_names_it ... ok
+test web::tests::a_document_that_is_nothing_but_an_embed_is_refused_and_still_says_what_it_dropped ... ok
+test web::tests::a_drop_list_that_would_be_shortened_refuses_the_document ... ok
+test web::tests::a_fragment_reference_inside_an_svg_is_not_an_external_resource ... ok
+test web::tests::a_javascript_link_is_dropped_and_its_text_stays_readable ... ok
+test web::tests::a_long_block_is_cut_and_says_so ... ok
+test web::tests::a_meta_refresh_is_reported_as_a_navigation_it_will_not_take ... ok
+test web::tests::a_refusal_that_read_nothing_at_all_has_nothing_to_report ... ok
+test web::tests::a_script_is_dropped_and_its_text_never_reaches_a_block ... ok
+test web::tests::a_script_with_a_source_is_dropped_with_its_source_named ... ok
+test web::tests::a_truncated_read_is_refused_rather_than_half_parsed ... ok
+test web::tests::a_stylesheet_link_and_a_style_element_are_dropped ... ok
+test web::tests::an_embedded_subtree_never_leaks_its_text ... ok
+test web::tests::an_external_image_is_described_but_never_listed_as_loaded ... ok
+test web::tests::an_ordinary_link_keeps_its_target_as_text ... ok
+test web::tests::an_oversized_document_is_refused_with_the_limit_it_crossed ... ok
+test web::tests::an_svg_preview_keeps_text_and_shapes_and_drops_everything_live ... ok
+test web::tests::an_svg_that_is_nothing_but_a_script_is_refused_and_still_names_it ... ok
+test web::tests::an_unknown_entity_reaches_the_preview_as_the_source_wrote_it ... ok
+test web::tests::bytes_that_are_not_utf8_are_refused_with_a_reason ... ok
+test web::tests::every_dropped_item_can_say_itself_in_words ... ok
+test web::tests::inline_event_handlers_are_dropped_and_listed ... ok
+test web::tests::routing_needs_both_the_extension_and_the_markup_shape ... ok
+test web::tests::headings_paragraphs_lists_quotes_code_and_rules_become_blocks ... ok
+test xml::tests::a_tag_that_never_closes_stops_the_scan_instead_of_guessing ... ok
+test xml::tests::an_unknown_entity_in_an_attribute_value_stays_literal_too ... ok
+test xml::tests::an_unknown_entity_stays_exactly_as_the_source_wrote_it ... ok
+test xml::tests::an_unreadable_tail_ends_the_scan_instead_of_looping_or_guessing ... ok
+test xml::tests::decoding_never_makes_text_longer ... ok
+test xml::tests::known_and_numeric_entities_still_decode ... ok
+test xml::tests::tags_and_text_come_out_in_document_order ... ok
+test tests::a_full_queue_blocks_the_producer_until_the_host_drains ... ok
+test delivery::tests::a_truncated_preview_never_binds_a_version_and_nothing_is_exported ... ok
+test secrets::tests::unavailable_backend_leaves_no_plaintext_anywhere ... ok
+test xml::tests::scanning_a_large_document_holds_one_event_rather_than_all_of_them ... ok
+
+test result: ok. 233 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+
+     Running tests/adversarial_paths.rs (target/debug/build/eb-api/d6d0c3175e865e25/out/adversarial_paths-d6d0c3175e865e25)
+
+running 19 tests
+test unobserved_swap_stays_replaced_across_reloads ... ok
+test symlink_retarget_reload_never_shows_outside_content ... ok
+test swapped_external_file_requires_fresh_grant ... ok
+test dangling_symlink_reload_is_refused ... ok
+test unobserved_workspace_swap_marks_the_entry_replaced_without_a_refresh ... ok
+test regrant_after_observed_replacement_reads_the_new_object ... ok
+test weak_identity_baseline_survives_viewing_another_file ... ok
+test weak_identity_same_stamp_swap_with_new_bytes_needs_a_fresh_grant ... ok
+test weak_identity_regrant_resets_the_content_baseline ... ok
+test weak_identity_swap_between_grant_and_first_read_is_refused ... ok
+test weak_identity_undisplayable_grant_refuses_a_later_displayable_swap ... ok
+test weak_identity_shorter_content_swap_is_refused ... ok
+test weak_identity_identical_bytes_reload_keeps_the_grant ... ok
+test weak_identity_row_click_cannot_bypass_the_byte_compare ... ok
+test weak_identity_undisplayable_swap_revokes_the_grant ... ok
+test weak_identity_change_in_the_partial_block_of_a_shorter_file_is_refused ... ok
+test weak_identity_undisplayable_image_grant_refuses_a_later_displayable_swap ... ok
+test weak_identity_agent_preview_of_unchanged_large_file_keeps_the_grant ... ok
+test weak_identity_capped_baseline_refuses_a_shrunken_file ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/real_fs_reading.rs (target/debug/build/eb-api/b620858bafb4b6cd/out/real_fs_reading-b620858bafb4b6cd)
+
+running 4 tests
+test real_file_replacement_blocks_external_open_and_the_grant ... ok
+test real_symlink_escape_is_refused_for_markdown_images ... ok
+test real_files_honour_the_cap_split_and_quote_from_snapshot ... ok
+test real_budget_eviction_spares_the_current_task_and_reports_release ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/lib.rs (target/debug/build/eb-handoff/0ed1dcbe24c3da58/out/eb_handoff-0ed1dcbe24c3da58)
+
+running 51 tests
+test archive::tests::extractor_rejects_symlink_destinations_and_unsafe_paths ... ok
+test archive::tests::writer_rejects_existing_destination_and_invalid_inputs ... ok
+test barrier::tests::capture_id_format_uniqueness_and_validation ... ok
+test barrier::tests::explicit_empty_events_are_bound_to_the_same_barrier ... ok
+test archive::tests::explicit_empty_events_roundtrip_and_review_notices_survive_import ... ok
+test archive::tests::verify_rejects_bad_magic_version_truncation_trailing_and_corruption ... ok
+test barrier::tests::orchestrator_supplied_capture_id_is_used_verbatim ... ok
+test barrier::tests::session_enforces_fixed_capture_order_and_duplicates ... ok
+test archive::tests::unpack_rejects_symlink_parent_component_even_when_staging_absent ... ok
+test barrier::tests::stale_provider_blocks_capture_and_retries_with_same_capture_id ... ok
+test barrier::tests::workspace_capture_rejects_invalid_root_limits_and_metadata_caps ... ok
+test archive::tests::writer_rejects_workspace_changed_after_capture_and_cleans_temp ... ok
+test package::tests::category_table_matches_v1_contract ... ok
+test package::tests::contract_json_matches_code_constants ... ok
+test package::tests::events_segment_validation_rules_and_review_notices ... ok
+test package::tests::optional_categories_validate_and_secret_values_are_rejected ... ok
+test package::tests::enforces_required_optional_rejected_and_duplicate_categories ... ok
+test package::tests::provider_state_meta_validation_rules ... ok
+test package::tests::payload_semantic_validation_rejects_invalid_and_reports_review ... ok
+test package::tests::rejects_barrier_binding_order_hash_and_cursor_tampering ... ok
+test package::tests::rejects_category_digest_path_and_limit_violations ... ok
+test barrier::tests::workspace_capture_preflight_rejects_unsupported_forms ... ok
+test archive::tests::verify_and_unpack_reject_hostile_manifest_before_materialization ... ok
+test barrier::tests::workspace_capture_validates_deleted_paths_and_symlinks ... ok
+test tests::canonical_digest_is_independent_of_entry_order ... ok
+test tests::collector_enforces_file_and_total_limits ... ok
+test tests::counts_deleted_paths_against_the_entry_limit ... ok
+test package::tests::rejects_unsupported_schema_unknown_fields_and_bad_manifest_json ... ok
+test package::tests::valid_manifest_and_metadata_validate ... ok
+test tests::digest_is_stable_across_normalization_forms ... ok
+test tests::refuses_oversized_total_before_reading ... ok
+test tests::collects_nested_files_and_rejects_symlinks ... ok
+test archive::tests::writer_tracks_object_identity_and_observed_missing_history ... ok
+test tests::preserves_backslash_bytes_in_posix_file_names ... ok
+test tests::refuses_oversized_sparse_file_without_reading_it ... ok
+test archive::tests::unpack_staging_policy_rejects_symlink_nonempty_and_non_directory ... ok
+test tests::rejects_deleted_paths_that_contradict_surviving_files ... ok
+test tests::rejects_absolute_traversal_windows_and_alias_paths ... ok
+test tests::rejects_duplicate_deleted_and_present_paths ... ok
+test tests::detects_same_size_content_replacement ... ok
+test tests::rejects_invalid_digest_and_oversized_package ... ok
+test tests::rejects_unicode_normalization_aliases_and_file_parent_conflicts ... ok
+test tests::rejects_duplicate_paths_and_digests_repeated_paths_stably ... ok
+test tests::verifies_content_by_full_sha256_and_size ... ok
+test tests::rejects_windows_alias_and_reserved_components ... ok
+test tests::rejects_unknown_fields_and_validates_on_parse ... ok
+test tests::source_open_refuses_symlinks ... ok
+test tests::detects_hardlink_replacement_and_refuses_hardlinks ... ok
+test archive::tests::misalignment_probe_same_capture_id_and_hashes_with_stale_provider_rejected ... ok
+test archive::tests::writer_verify_unpack_roundtrip_and_determinism ... ok
+test tests::streams_files_larger_than_one_chunk ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running unittests src/lib.rs (target/debug/build/eb-kernel/7be5fc839cb45507/out/eb_kernel-7be5fc839cb45507)
+
+running 53 tests
+test acp::tests::stop_reasons_settle_honestly ... ok
+test agent::tests::acp_stub_declares_honest_capabilities ... ok
+test acp::tests::capabilities_do_not_claim_what_is_not_served ... ok
+test acp::tests::args_parse_from_json_or_whitespace ... ok
+test acp::tests::an_answer_no_option_expresses_becomes_cancelled ... ok
+test acp::tests::an_ask_without_a_path_says_so_instead_of_guessing_one ... ok
+test acp::tests::a_deny_answer_picks_a_reject_option ... ok
+test acp::tests::an_allow_answer_picks_the_narrowest_option ... ok
+test acp::tests::a_permission_ask_becomes_a_scope_the_kernel_can_bound ... ok
+test approvals::tests::a_scopeless_legacy_plan_asks_the_workspace_wildcard_question ... ok
+test approvals::tests::a_scoped_legacy_plan_keeps_exactly_the_scope_it_recorded ... ok
+test approvals::tests::a_wildcard_baseline_still_bounds_the_path ... ok
+test approvals::tests::a_path_that_does_not_exist_yet_inherits_its_ancestors_symlinks ... ok
+test approvals::tests::normalize_collapses_dotdot_and_symlinked_dirs ... ok
+test approvals::tests::only_a_reconfirmed_grant_authorizes_a_dispatch ... ok
+test approvals::tests::granted_scopes_stop_authorizing_on_invalidation ... ok
+test approvals::tests::scope_match_respects_class_and_prefix ... ok
+test approvals::tests::widening_a_migrated_scope_is_detected ... ok
+test approvals::tests::version_mismatch_and_expiry_are_rejected ... ok
+test approvals::tests::invalidation_bumps_version ... ok
+test id::tests::idempotency_derive_is_stable ... ok
+test events::tests::fast_subscriber_gets_everything_in_order ... ok
+test acp::tests::a_factory_without_a_program_refuses_to_spawn ... ok
+test events::tests::slow_subscriber_sees_gap_and_never_blocks_publisher ... ok
+test id::tests::ids_are_unique_and_prefixed ... ok
+test mailbox::tests::bodies_are_capped_on_a_char_boundary ... ok
+test mailbox::tests::acks_are_separate_idempotent_and_never_go_backwards ... ok
+test mailbox::tests::an_open_message_can_be_invalidated_but_a_settled_one_cannot ... ok
+test mailbox::tests::only_open_messages_are_deliverable ... ok
+test questions::tests::only_a_current_open_unexpired_question_is_answerable ... ok
+test questions::tests::invalidation_and_expiry_bump_the_version ... ok
+test queue::tests::fairness_window_promotes_a_starved_scheduled_item ... ok
+test queue::tests::dependency_verdicts_cover_waiting_failure_and_unknown ... ok
+test queue::tests::order_is_class_then_priority_then_enqueue_never_input_order ... ok
+test queue::tests::quota_counts_every_level_and_names_its_holders ... ok
+test states::tests::an_unconfirmed_cancel_never_becomes_an_unconfirmed_exit ... ok
+test sessions::tests::heartbeat_resets_missed_count ... ok
+test states::tests::a_reviewed_task_can_be_cancelled_when_its_run_can_no_longer_dispatch ... ok
+test states::tests::cancel_recorded_while_spawn_is_in_flight_is_legal ... ok
+test sessions::tests::control_session_reaped_after_missed_window_observer_never ... ok
+test states::tests::dispatch_lifecycle_accepts_the_phase1_path ... ok
+test states::tests::illegal_transitions_are_rejected ... ok
+test owner::tests::second_acquire_conflicts_and_reports_owner ... ok
+test id::tests::random_suffix_carries_no_process_id ... ok
+test states::tests::unknown_states_hold_resources_until_proven_exited ... ok
+test workdir::tests::dotdot_and_trailing_slash_do_not_hide_overlap ... ok
+test workdir::tests::writable_overlap_rejected_readonly_needs_capability ... ok
+test store::tests::corrupt_state_is_an_error_not_empty ... ok
+test owner::tests::dead_pid_lock_is_taken_over ... ok
+test owner::tests::drop_releases_and_next_acquire_succeeds ... ok
+test worktree::tests::cleanup_refuses_paths_outside_the_private_root ... ok
+test store::tests::seq_gap_in_log_is_corrupt ... ok
+test store::tests::snapshot_and_log_round_trip ... ok
+
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/acp.rs (target/debug/build/eb-kernel/dc80232abb57deb8/out/acp-dc80232abb57deb8)
+
+running 10 tests
+test a_missing_program_is_a_spawn_failure_not_a_hang ... ok
+test a_wrong_protocol_version_fails_the_attempt ... ok
+test an_unsupported_client_method_is_refused_visibly ... ok
+test an_agent_that_dies_mid_handshake_fails_and_releases_the_worker ... ok
+test a_real_acp_agent_runs_a_turn_end_to_end ... ok
+test a_cancel_reaches_the_agent_and_the_exit_confirms_it ... ok
+test a_denied_permission_ask_answers_the_agent_with_a_reject_option ... ok
+test read_only_sharing_is_refused_because_the_backend_cannot_enforce_it ... ok
+test an_allowed_permission_ask_answers_the_agent_with_the_narrowest_option ... ok
+test a_silent_agent_is_killed_by_the_watchdog ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+     Running tests/audit_regression_69.rs (target/debug/build/eb-kernel/f449433bdc3176f7/out/audit_regression_69-f449433bdc3176f7)
+
+running 5 tests
+test run_task_and_resume_entries_audit_their_own_errors ... ok
+test require_run_owner_audits_not_found_and_accepts_owner_or_observer ... ok
+test revoke_approval_audits_not_found_and_accepted_replays ... ok
+test resolve_review_audit_lands_after_the_verdict_is_processed ... ok
+test refused_respond_approval_leaves_one_entry_audited_line_per_call ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running tests/kernel.rs (target/debug/build/eb-kernel/64bbfb831426113c/out/kernel-64bbfb831426113c)
+
+running 46 tests
+test cancelling_a_run_without_dispatches_reaches_cancelled ... ok
+test cancel_of_a_settled_or_reviewed_dispatch_is_refused_not_silently_dropped ... ok
+test a_batch_refuses_a_second_writable_task_in_the_same_directory ... ok
+test cancelling_a_dispatch_invalidates_its_pending_approvals ... ok
+test approval_persists_pending_and_answers_with_version ... ok
+test confirmed_exited_in_a_cancelling_run_lands_the_task_terminal ... ok
+test cancel_dispatch_during_spawn_is_recorded_and_never_settles_as_success ... ok
+test crash_after_intent_write_leaves_dispatch_in_review_not_redispatched ... ok
+test cancel_run_during_spawn_never_reports_a_cancelled_run_with_a_settled_task ... ok
+test control_session_close_cancels_its_run ... ok
+test crash_after_result_before_terminal_write_is_reviewed_not_settled ... ok
+test crash_after_spawn_before_result_is_reviewed_and_never_auto_settled ... ok
+test create_run_and_add_task_are_idempotent ... ok
+test crash_before_intent_write_leaves_key_unconsumed_and_retryable ... ok
+test channel_close_never_rewrites_a_worker_that_awaits_a_cancel_verdict ... ok
+test event_log_gap_refuses_to_open_instead_of_replaying ... ok
+test dispatch_persists_intent_then_runs_to_settlement ... ok
+test idempotency_key_reused_across_entities_is_a_conflict ... ok
+test late_result_after_cancel_is_dropped_and_reviewed_not_settled ... ok
+test reconcile_calls_the_factory_orphan_reaper ... ok
+test cursor_resume_never_loses_events_across_reopen ... ok
+test granted_scope_is_refused_once_the_dispatch_is_cancelled ... ok
+test observer_cannot_mutate_and_control_drop_cancels_run ... ok
+test second_kernel_on_same_dir_reports_owner_conflict ... ok
+test pending_approval_is_invalidated_when_its_control_session_closes ... ok
+test queue_policy_parks_task_instead_of_dispatching ... ok
+test refused_spawn_settles_the_run_instead_of_hanging_active ... ok
+test granted_scope_is_reused_within_the_same_dispatch_only ... ok
+test settled_dispatch_is_not_re_reviewed_after_restart ... ok
+test revoked_grant_is_invalidated_and_cannot_be_answered ... ok
+test run_completes_when_every_task_settles ... ok
+test settled_dispatch_with_unconfirmed_exit_is_surfaced_not_reviewed ... ok
+test slow_live_subscriber_gets_gap_but_log_stays_complete ... ok
+test short_lived_observer_command_acts_on_an_explicit_id_and_owns_nothing ... ok
+test shutdown_refuses_new_work_and_records_unconfirmed_cancels ... ok
+test shared_writable_dir_is_rejected ... ok
+test task_requiring_approval_is_refused_without_the_capability ... ok
+test spawn_failure_after_shutdown_convergence_settles_instead_of_staying_in_review ... ok
+test terminal_run_refuses_new_tasks_and_dispatches ... ok
+test still_running_in_a_cancelling_run_reissues_the_cancel_instead_of_dropping_it ... ok
+test unconfirmed_cancel_escalates_to_review_not_silent_death ... ok
+test shutdown_during_spawn_waits_out_the_grace_and_never_leaves_a_successful_attempt ... ok
+test unanswered_approval_expires_at_the_configured_ttl ... ok
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+test a_batch_persists_every_intent_before_any_worker_settles ... ok
+test confirmed_exited_never_parks_a_ready_task_in_a_concurrently_cancelled_run ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.88s
+
+     Running tests/legacy_grant.rs (target/debug/build/eb-kernel/2c2f92adffe29e92/out/legacy_grant-2c2f92adffe29e92)
+
+running 10 tests
+test migration_replays_on_its_key_and_conflicts_across_plans ... ok
+test history_alone_never_produces_a_granted_approval ... ok
+test a_reconfirmation_may_narrow_history_but_never_widen_it ... ok
+test a_revoked_grant_rejects_a_late_confirmation ... ok
+test an_observer_may_answer_a_migration_but_may_not_start_one ... ok
+test a_migrated_grant_survives_a_restart_as_a_question ... ok
+test a_migrated_plan_grant_authorizes_nothing_until_it_is_reconfirmed ... ok
+test a_task_outside_the_confirmed_scope_cannot_be_dispatched ... ok
+test the_reconfirmed_scope_answers_asks_inside_it_and_leaves_the_rest_pending ... ok
+test a_reconfirmed_scope_authorizes_exactly_one_dispatch ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/phase2.rs (target/debug/build/eb-kernel/e9ff086d57409073/out/phase2-e9ff086d57409073)
+
+running 31 tests
+test a_cancelled_run_is_never_woken ... ok
+test a_backend_declared_ceiling_is_enforced_when_no_explicit_limit_exists ... ok
+test a_repeated_send_key_replays_and_a_different_body_conflicts ... ok
+test a_repeated_ask_key_replays_one_question ... ok
+test a_message_the_backend_handled_during_the_hand_off_is_still_reported_as_delivered ... ok
+test a_cancelled_run_takes_no_instruction_and_a_settled_attempt_is_refused ... ok
+test a_per_workdir_ceiling_keeps_two_attempts_out_of_one_directory ... ok
+test a_refused_approval_answer_is_audited_like_an_accepted_one ... ok
+test a_dependent_task_waits_until_its_dependency_settles ... ok
+test a_wake_never_dispatches_and_a_repeated_wake_replays ... ok
+test a_review_verdict_is_audited_after_it_is_durable_and_refusals_are_audited_too ... ok
+test a_worker_acknowledges_handling_and_the_kernel_records_it ... ok
+test a_failed_dependency_blocks_its_dependent_and_a_retry_uses_a_new_dispatch ... ok
+test a_starved_scheduled_task_is_promoted_by_the_fairness_window ... ok
+test a_worker_question_is_durable_and_an_answer_resumes_the_attempt ... ok
+test an_entry_layer_audit_line_takes_its_identity_from_the_session_and_survives_a_restart ... ok
+test an_answer_after_a_run_cancel_never_resumes_the_attempt ... ok
+test an_attempt_that_cannot_receive_is_never_claimed_as_delivered ... ok
+test a_shared_writable_dir_is_parked_and_admitted_only_after_the_holder_exits ... ok
+test an_answer_that_arrives_after_a_cancel_is_audited_and_never_resumes ... ok
+test an_unanswered_question_expires_and_its_late_answer_is_refused ... ok
+test every_entry_point_records_its_identity_and_its_refusals ... ok
+test a_test_double_coordinator_dispatches_answers_and_aggregates_results ... ok
+test an_instruction_delivered_to_a_waiting_attempt_resumes_its_turn ... ok
+test an_instruction_reaches_a_live_attempt_and_its_four_acks_stay_separate ... ok
+test an_unconfirmed_cancel_keeps_its_directory_and_quota_slot ... ok
+test the_completion_report_settles_with_its_attempt_and_is_not_redelivered ... ok
+test the_global_quota_refuses_the_next_candidate_and_names_its_holders ... ok
+test the_queue_admits_by_class_then_priority_then_enqueue_never_by_array_order ... ok
+test unprocessed_coordinator_mail_survives_an_owner_restart_and_is_handled_once ... ok
+test concurrent_answers_take_effect_exactly_once ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.88s
+
+     Running tests/worktree.rs (target/debug/build/eb-kernel/06d2916f59c96536/out/worktree-06d2916f59c96536)
+
+running 12 tests
+test plan_rejects_forged_ids_and_returns_normalized_paths ... ok
+test a_worktree_root_inside_the_source_repo_is_refused ... ok
+test queue_conflict_allocates_an_isolated_worktree_and_reclaims_it_after_exit ... ok
+test a_worktree_with_local_changes_is_retained_never_destroyed ... ok
+test reject_policy_refuses_and_queue_without_a_git_repo_parks_blocked ... ok
+test explicit_worktree_api_is_audited_and_refuses_bad_calls ... ok
+test a_retry_reuses_the_bound_worktree_until_the_task_finishes ... ok
+test reconcile_alerts_on_a_reclaimed_branch_recreated_with_unmerged_commits ... ok
+test reconcile_branch_cleanup_uses_expected_tip_cas ... ok
+test reconcile_cleans_a_reclaimed_branch_recreated_by_a_surviving_writer ... ok
+test a_commit_landing_in_the_revlist_cleanup_window_is_retained ... ok
+test a_commit_landing_during_worktree_removal_is_not_destroyed ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+
+     Running unittests src/lib.rs (target/debug/build/eb-kernel-cli/f8299ca382568fb3/out/eb_kernel_cli-f8299ca382568fb3)
+
+running 5 tests
+test tests::unknown_flags_and_missing_values_are_usage_errors ... ok
+test tests::help_prints_the_usage_and_exits_zero ... ok
+test tests::required_flags_are_reported_together ... ok
+test tests::flags_parse_in_both_spellings ... ok
+test tests::an_unconfigured_acp_backend_is_refused_before_any_state_is_written ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/eb-kernel-cli/f1c4cbeda1e8eee3/out/eb_kernel_cli-f1c4cbeda1e8eee3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli.rs (target/debug/build/eb-kernel-cli/4b31c595a282beb2/out/cli-4b31c595a282beb2)
+
+running 15 tests
+test prompts_and_workdirs_must_come_in_pairs ... ok
+test a_second_client_on_the_same_data_dir_is_refused ... ok
+test the_cli_writes_nothing_to_stdout_before_the_kernel_is_open ... ok
+test a_dispatch_the_kernel_refuses_exits_one_without_hanging ... ok
+test events_are_appended_to_the_events_out_file_and_quiet_keeps_the_summary ... ok
+test a_headless_run_streams_events_and_exits_zero ... ok
+test a_failing_worker_exits_one ... ok
+test an_approval_is_answered_by_the_deny_policy ... ok
+test stdin_answers_an_ask ... ok
+test an_approval_is_answered_by_the_allow_policy ... ok
+test a_cancel_request_converges_to_cancelled ... ok
+test two_tasks_in_independent_directories_are_dispatched_before_either_settles ... ok
+test two_writable_tasks_in_one_directory_are_refused_by_the_kernel ... ok
+test a_run_that_never_settles_times_out_instead_of_hanging ... ok
+test without_a_policy_the_ask_stays_pending_and_the_cli_times_out ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+
+     Running tests/operator.rs (target/debug/build/eb-kernel-cli/9dd302ff652dfa5b/out/operator-9dd302ff652dfa5b)
+
+running 11 tests
+test an_operator_command_needs_a_data_dir ... ok
+test operator_usage_errors_are_reported_before_anything_is_opened ... ok
+test the_operator_console_and_the_approval_policy_cannot_both_read_stdin ... ok
+test a_standalone_entry_is_refused_while_another_owner_holds_the_directory ... ok
+test an_operator_invocation_cancels_nothing_it_does_not_own ... ok
+test a_cancel_dispatch_command_targets_only_the_named_dispatch ... ok
+test a_standalone_wake_redelivers_mail_and_replays_its_marker ... ok
+test the_mailbox_query_filters_by_state_kind_run_and_dispatch ... ok
+test approve_short_circuits_are_audited_and_a_normal_answer_delegates ... ok
+test an_operator_console_answers_a_live_ask_and_both_entries_are_audited ... ok
+test a_standalone_cancel_targets_one_run_or_every_live_run ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-acp-agent/f0d004fc91bea146/out/eb_plugin_acp_agent-f0d004fc91bea146)
+
+running 53 tests
+test integration_tests::a_failed_continuation_ends_the_turn_with_the_agent_reason ... ok
+test integration_tests::agent_exit_with_background_children_is_cleaned_on_rebuild ... ok
+test integration_tests::connector_files_become_acp_mcp_servers ... ok
+test integration_tests::client_fs_and_terminal_methods_serve_a_real_turn ... ok
+test integration_tests::agent_without_permission_mode_capability_keeps_existing_behavior ... ok
+test integration_tests::agent_without_load_session_keeps_behavior_and_never_loads ... ok
+test integration_tests::fake_acp_cancel_sends_session_cancel_and_reports_cancelled ... ok
+test integration_tests::fake_acp_maps_text_usage_exec_and_diff ... ok
+test integration_tests::dropping_agent_session_kills_group_and_escaped_descendants ... ok
+test integration_tests::a_working_session_outlives_the_probe_and_idle_closes_the_turn ... ok
+test integration_tests::connectors_are_injected_per_session_and_not_per_turn ... ok
+test integration_tests::load_refuses_trailing_request_before_returning ... ok
+test integration_tests::capability_agent_honors_permission_mode ... ok
+test integration_tests::long_replay_is_bounded_and_marked_by_the_plugin ... ok
+test integration_tests::loadable_agent_without_list_can_load_by_manual_id ... ok
+test integration_tests::permission_mode_capability_is_parsed_from_initialize_extension ... ok
+test integration_tests::probe_handshakes_without_prompting ... ok
+test integration_tests::capability_agent_read_only_without_reject_option_cancels ... ok
+test integration_tests::quiesce_fails_closed_while_a_turn_holds_the_session ... ok
+test integration_tests::process_tree_stop_and_verify_reaps_children_and_reports_evidence ... ok
+test integration_tests::quiesce_without_a_live_session_is_empty_and_clean ... ok
+test integration_tests::replay_budget_bounds_events_bytes_and_updates ... ok
+test integration_tests::load_capability_prefers_session_load_over_fallback_transcript ... ok
+test integration_tests::provider_retries_reach_the_status_line ... ok
+test integration_tests::session_capabilities_are_parsed_from_initialize ... ok
+test integration_tests::load_session_rebuilds_after_cleaning_the_previous_process_tree ... ok
+test integration_tests::session_list_paginates_and_dedupes_while_checking_capability ... ok
+test integration_tests::a_late_agent_cannot_answer_the_next_turn ... ok
+test integration_tests::session_rebuild_detection_senses_workspace_change_and_dead_child ... ok
+test integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports ... ok
+test integration_tests::tool_row_keeps_the_file_it_acted_on ... ok
+test integration_tests::terminal_kill_reaps_group_and_escaped_descendants ... ok
+test integration_tests::stale_session_load_failure_uses_fallback_transcript ... ok
+test integration_tests::restart_loads_session_and_stale_id_falls_back_to_new_session ... ok
+test integration_tests::unadvertised_load_session_is_never_sent_for_continuation ... ok
+test integration_tests::user_permission_mode_outranks_agent_slot_auto_approve ... ok
+test tests::args_accept_json_or_whitespace ... ok
+test tests::diff_keeps_context_and_counts_changes ... ok
+test tests::fs_read_honours_line_and_limit ... ok
+test tests::fs_write_then_read_round_trips ... ok
+test tests::permission_policy_picks_the_requested_kind ... ok
+test integration_tests::session_load_replays_through_map_update_and_refuses_side_effects ... ok
+test tests::terminal_create_output_wait_and_release ... ok
+test tests::terminal_output_trim_keeps_the_tail ... ok
+test integration_tests::a_session_still_working_from_an_earlier_turn_keeps_the_next_one_open ... ok
+test tests::terminal_kill_stops_a_long_process ... ok
+test integration_tests::late_updates_stay_in_the_same_turn ... ok
+test integration_tests::workspace_rebuild_without_load_cap_replays_transcript_only_on_fresh_session ... ok
+test integration_tests::workspace_switch_continues_loadable_session_without_replaying_it ... ok
+test integration_tests::workspace_switch_kills_the_previous_session_process_tree ... ok
+test integration_tests::an_idle_that_arrives_between_turns_starts_the_next_one ... ok
+test integration_tests::output_that_follows_the_idle_signal_survives_the_probe ... ok
+test integration_tests::the_transcript_log_records_every_raw_message ... ok
+
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.68s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-composer/4a269a58dc7a227a/out/eb_plugin_composer-4a269a58dc7a227a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-demo-agent/1e8f7ece89314210/out/eb_plugin_demo_agent-1e8f7ece89314210)
+
+running 5 tests
+test tests::sending_to_a_dropped_stream_fails ... ok
+test tests::demo_emits_blocks_then_finishes ... ok
+test tests::second_demo_answer_has_the_m21_blocks ... ok
+test tests::fake_agent_streams_and_finishes ... ok
+test tests::fake_agent_stops_when_cancelled ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-ext-loader/4592b41db25e50a8/out/eb_plugin_ext_loader-4592b41db25e50a8)
+
+running 162 tests
+test approval::tests::utc_format_matches_known_epochs ... ok
+test approval::tests::approval_requires_matching_fingerprint ... ok
+test content::tests::path_normalization_is_unambiguous_and_fails_closed_on_aliases ... ok
+test host_invoke::tests::approved_call_executes_and_echoes_id_and_result ... ok
+test host_invoke::tests::all_spec_mutation_candidates_are_rejected_and_audited_per_entry ... ok
+test host_invoke::tests::approved_plugin_still_cannot_call_unopened_mutation_entry ... ok
+test host_invoke::tests::bootstrap_window_rejects_registered_read_path_without_approval ... ok
+test host_invoke::tests::capability_outside_host_catalog_is_undeclared ... ok
+test host_invoke::tests::declaration_is_rechecked_on_every_call ... ok
+test host_invoke::tests::disabled_rejection_precedes_shape_checks_and_uses_exact_contract ... ok
+test host_invoke::tests::disabled_with_missing_or_unparseable_params_records_nulls ... ok
+test content::tests::file_count_and_byte_limits_fail_closed ... ok
+test content::tests::backslash_file_name_is_hashed_without_rewriting ... ok
+test host_invoke::tests::fallback_record_persistence_failure_is_explicit_and_event_still_emitted ... ok
+test host_invoke::tests::file_reference_anywhere_in_inner_params_is_invalid_params ... ok
+test content::tests::special_file_in_web_tree_is_unavailable ... ok
+test host_invoke::tests::fresh_approval_report_is_read_on_every_call ... ok
+test host_invoke::tests::invalid_state_and_changed_fingerprint_map_to_fingerprint_changed ... ok
+test host_invoke::tests::invalid_or_missing_jsonrpc_is_invalid_request ... ok
+test content::tests::symlink_in_web_tree_is_unavailable ... ok
+test host_invoke::tests::invoke_candidate_routing_covers_notifications_and_malformed_frames ... ok
+test content::tests::hash_of_same_tree_at_different_absolute_roots_is_identical ... ok
+test content::tests::hardlink_in_web_tree_is_unavailable ... ok
+test host_invoke::tests::method_at_exact_since_version_is_recognized ... ok
+test host_invoke::tests::missing_or_non_string_method_is_invalid_request ... ok
+test host_invoke::tests::method_above_host_version_is_treated_as_unknown ... ok
+test host_invoke::tests::notification_without_id_gets_no_response_and_skips_gate ... ok
+test host_invoke::tests::multiple_errors_resolve_to_earliest_gate_step ... ok
+test host_invoke::tests::mutation_methods_are_not_registered_and_stay_unknown ... ok
+test host_invoke::tests::null_id_is_invalid_request_with_no_side_effects ... ok
+test host_invoke::tests::pending_approval_maps_to_not_approved ... ok
+test host_invoke::tests::params_shape_errors_are_invalid_params_without_side_effects ... ok
+test host_invoke::tests::pending_beats_fingerprint_changed ... ok
+test host_invoke::tests::service_invalid_params_is_32602_without_side_effects ... ok
+test content::tests::hash_is_stable_and_changes_when_any_covered_bytes_change ... ok
+test host_invoke::tests::revoked_beats_fingerprint_changed ... ok
+test host_invoke::tests::string_id_is_echoed_verbatim ... ok
+test host_invoke::tests::service_failures_report_kind_without_event_or_fallback ... ok
+test host_invoke::tests::unextractable_id_is_ignored_and_other_methods_are_not_owned ... ok
+test host_invoke::tests::undeclared_capability_rejected_without_reading_approval ... ok
+test host_invoke::tests::unavailable_state_or_unavailable_fingerprint_maps_to_integrity_unavailable ... ok
+test content::tests::hash_covers_tree_shape_additions_deletions_and_renames ... ok
+test host_invoke::tests::open_mutation_entry_still_requires_approval_and_declaration ... ok
+test host_invoke::tests::unopened_mutation_audit_is_metadata_only ... ok
+test host_invoke::tests::unknown_service_or_method_is_method_not_found ... ok
+test host_invoke::tests::utc_timestamp_is_rfc3339_utc ... ok
+test host_invoke::tests::unopened_mutation_method_is_rejected_as_not_registered_at_step_three ... ok
+test host_invoke::tests::unopened_mutation_keeps_gate_step_priority_and_version_bound ... ok
+test manifest::tests::b1_baseline_fixtures_still_parse ... ok
+test manifest::tests::b5_uppercase_nav_is_rejected_not_ignored ... ok
+test manifest::tests::b4_unknown_layout_mode_still_falls_back_to_takeover_main ... ok
+test manifest::tests::b2_workbench_only_and_backend_only_manifests_are_accepted ... ok
+test manifest::tests::b3_minimal_manifest_defaults_are_unchanged ... ok
+test manifest::tests::bad_inputs_are_rejected ... ok
+test manifest::tests::documented_semver_subset_matches_parser ... ok
+test manifest::tests::dotdot_escape_is_rejected ... ok
+test manifest::tests::engines_unknown_subkey_is_reported_as_a_path ... ok
+test manifest::tests::a_reserved_route_id_is_rejected ... ok
+test manifest::tests::duplicate_json_members_are_rejected ... ok
+test manifest::tests::f1_unknown_root_key_rejects_and_reports_path ... ok
+test manifest::tests::capabilities_are_sorted_validated_and_unknown_names_are_retained ... ok
+test manifest::tests::f2_unknown_workbench_key_reports_workbench_path ... ok
+test manifest::tests::f3_multiple_unknown_keys_including_nav_case_variant_reported_at_once ... ok
+test manifest::tests::f4_tier2_missing_or_invalid_engines_gives_pointer_without_version ... ok
+test manifest::tests::f4_tier1_valid_lower_bound_gives_precise_requires_message ... ok
+test manifest::tests::f5_unknown_key_and_path_escape_are_both_reported ... ok
+test manifest::tests::execution_is_inferred_and_checked_against_manifest_shape ... ok
+test manifest::tests::f8_unknown_keys_in_nav_and_backend_report_layer_paths ... ok
+test manifest::tests::semver_requirement_parsing_handles_ranges_and_lower_bounds ... ok
+test manifest::tests::f7_rescan_revalidates_without_caching_rejected ... ok
+test manifest::tests::f4_tier3_satisfied_declaration_reports_author_error ... ok
+test manifest::tests::f6_rejected_manifest_does_not_compete_for_same_id ... ok
+test manifest::tests::invalid_capabilities_reject_the_whole_manifest ... ok
+test manifest::tests::valid_manifest_parses ... ok
+test manifest::tests::symlink_escape_is_rejected ... ok
+test manifest::tests::unknown_key_and_bad_schema_version_are_both_reported ... ok
+test runtime::tests::a_final_frame_without_a_newline_is_still_delivered ... ok
+test manifest::tests::mount_accepts_root_and_container ... ok
+test runtime::tests::a_frame_of_exactly_the_limit_is_a_frame ... ok
+test runtime::tests::a_handshake_without_capabilities_assumes_the_full_host_set ... ok
+test runtime::tests::a_matching_handshake_intersects_and_reorders_to_the_host_list ... ok
+test runtime::tests::a_child_that_exits_with_open_pipes_is_reaped_without_a_rescan ... ok
+test runtime::tests::a_closed_stdin_marks_the_plugin_dead ... ok
+test runtime::tests::a_bad_reference_in_a_notification_is_dropped ... ok
+test runtime::tests::a_degraded_plugin_cannot_use_host_action ... ok
+test runtime::tests::a_degraded_plugin_has_no_outbound_file_reference_either ... ok
+test runtime::tests::a_version_mismatch_clips_the_declared_capabilities_to_the_baseline ... ok
+test runtime::tests::a_degraded_plugin_must_not_send_file_references ... ok
+test runtime::tests::an_unterminated_stream_costs_the_host_only_the_frame_limit ... ok
+test runtime::tests::a_finished_start_cannot_overwrite_a_stop ... ok
+test runtime::tests::a_large_event_payload_crosses_as_a_file_reference ... ok
+test runtime::tests::a_large_result_crosses_as_a_file_reference ... ok
+test runtime::tests::a_plugin_that_never_reads_stdin_cannot_wedge_the_host ... ok
+test runtime::tests::a_protocol_mismatch_degrades_to_the_baseline_instead_of_dying ... ok
+test runtime::tests::a_ready_runtime_with_no_transport_starts_again ... ok
+test runtime::tests::host_invoke_is_not_a_negotiated_transport_capability ... ok
+test runtime::tests::a_reference_outside_the_spool_fails_only_that_rpc ... ok
+test runtime::tests::a_reference_with_a_wrong_byte_count_fails_only_that_rpc ... ok
+test runtime::tests::an_unknown_command_still_returns_method_not_found ... ok
+test runtime::tests::announced_host_actions_reach_the_host_and_the_rest_are_reported ... ok
+test runtime::tests::args_beyond_the_frame_limit_cross_as_a_file_reference ... ok
+test runtime::tests::concurrent_rpc_does_not_block ... ok
+test spool::tests::a_half_written_file_is_rejected_and_left_for_the_writer ... ok
+test spool::tests::a_path_outside_the_spool_is_rejected ... ok
+test spool::tests::a_payload_over_the_cap_is_rejected_without_reading_it ... ok
+test spool::tests::a_reference_is_detected_without_resolving_it ... ok
+test spool::tests::a_symlink_out_of_the_spool_is_rejected ... ok
+test runtime::tests::event_emit_reaches_sink ... ok
+test spool::tests::concurrent_spills_stay_independent ... ok
+test runtime::tests::handshake_then_invoke ... ok
+test spool::tests::malformed_references_are_rejected ... ok
+test spool::tests::discard_removes_only_a_spill_inside_the_spool ... ok
+test spool::tests::small_payloads_stay_inline ... ok
+test spool::tests::sweep_drops_expired_files_and_keeps_fresh_ones ... ok
+test spool::tests::large_payload_round_trips_and_the_file_is_claimed ... ok
+test state::tests::a_missing_file_means_everything_is_enabled ... ok
+test state::tests::a_corrupt_file_is_reported_not_silently_adopted ... ok
+test state::tests::a_written_set_round_trips_sorted_and_unique ... ok
+test state::tests::an_old_approval_without_content_hash_is_preserved_as_unavailable ... ok
+test state::tests::an_old_state_file_without_new_fields_loads_empty_maps ... ok
+test state::tests::a_saved_file_leaves_no_temporary_behind ... ok
+test tests::a_disabled_id_survives_a_rescan_of_the_same_plugin ... ok
+test state::tests::approvals_and_rejections_round_trip ... ok
+test spool::tests::references_nested_in_a_frame_are_resolved ... ok
+test runtime::tests::host_invoke_frame_is_handled_without_dead_and_falls_back_fail_closed ... ok
+test tests::a_first_sync_registers_the_plugin_without_spawning_it ... ok
+test tests::a_switched_off_id_loses_the_remembered_state_once_the_dir_is_gone ... ok
+test tests::a_version_bump_replaces_the_runtime_and_keeps_its_slot ... ok
+test tests::an_unknown_id_cannot_be_toggled_or_unloaded ... ok
+test tests::a_rejected_manifest_does_not_block_the_same_id_valid_plugin ... ok
+test tests::a_vanished_plugin_is_unloaded_and_its_child_reaped ... ok
+test tests::a_replaced_version_resets_the_negotiated_capability_set ... ok
+test runtime::tests::host_invoke_is_not_gated_by_transport_capability_negotiation ... ok
+test runtime::tests::host_invoke_malformed_and_file_ref_frames_do_not_kill_the_plugin ... ok
+test runtime::tests::plugin_error_surfaces_code_and_message ... ok
+test runtime::tests::plugin_exit_marks_dead_and_fails_invokes ... ok
+test runtime::tests::stale_spool_files_are_swept_when_the_plugin_starts ... ok
+test runtime::tests::stderr_flood_does_not_deadlock ... ok
+test tests::approval_persist_failure_rolls_back_and_fails_closed ... ok
+test tests::approval_rejections_and_disabled_state_survive_restart ... ok
+test tests::disabling_ends_the_child_and_hides_every_surface ... ok
+test tests::behavior_matrix_declaration_change_invalidates_and_requires_reapproval ... ok
+test tests::behavior_matrix_disabled_keeps_exact_error_and_precedes_approval_checks ... ok
+test tests::behavior_matrix_execution_tier_change_invalidates_approval ... ok
+test tests::behavior_matrix_integrity_unavailable_blocks_approval_and_calls ... ok
+test tests::behavior_matrix_revocation_rejects_the_next_call_immediately ... ok
+test tests::re_reading_an_unchanged_manifest_changes_nothing ... ok
+test tests::rejected_manifest_has_no_side_effects_and_is_listed ... ok
+test tests::behavior_matrix_unapproved_is_rejected_until_user_approves ... ok
+test tests::rescan_revalidates_a_manifest_and_clears_the_rejected_list ... ok
+test tests::behavior_matrix_undeclared_capability_never_falls_back_to_legacy_full_set ... ok
+test tests::content_tamper_invalidates_approval_and_next_call_is_rejected ... ok
+test tests::declared_but_unknown_capability_grants_no_host_interface ... ok
+test tests::in_flight_handler_holds_approval_gate_against_concurrent_revocation ... ok
+test tests::old_approval_without_content_hash_is_unavailable_and_never_authorizes ... ok
+test tests::protocol_gate_rechecks_content_before_execution_toctou ... ok
+test tests::protocol_gate_surfaces_fallback_record_persistence_failure ... ok
+test tests::protocol_gate_wires_real_approval_revocation_and_fingerprint_enforcement ... ok
+test tests::rejection_event_and_status_query_shape_are_recorded_without_subscriber_dependency ... ok
+test tests::rescan_same_id_version_rechecks_content_but_keeps_process ... ok
+test tests::runtime_host_invoke_enforces_approval_and_returns_handler_result ... ok
+test tests::toctou_tamper_between_hash_verification_and_call_is_rejected ... ok
+
+test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.56s
+
+     Running tests/manifest_keys.rs (target/debug/build/eb-plugin-ext-loader/d81dbb8df49c7c09/out/manifest_keys-d81dbb8df49c7c09)
+
+running 1 test
+test manifest_keys_match_registry ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-nav/a5e45ed6322fb546/out/eb_plugin_nav-a5e45ed6322fb546)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-notices/38df74d592f8ac62/out/eb_plugin_notices-38df74d592f8ac62)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/eb-transfer/4f4ab81f87e015a2/out/eb_transfer-4f4ab81f87e015a2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/flow.rs (target/debug/build/eb-transfer/9160a5e7148ab8fc/out/flow-9160a5e7148ab8fc)
+
+running 12 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test client_wire_protocol_and_validation ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+
+     Running tests/primitives.rs (target/debug/build/eb-transfer/d7de7b7806798eef/out/primitives-d7de7b7806798eef)
+
+running 9 tests
+test wire_ids_and_digests ... ok
+test gate_accepts_canonical_flow_and_fails_on_manual_step_probe ... ok
+test transcript_events_are_real_and_refuse_fabrication ... ok
+test quiescence_evidence_validation_and_disk_probes ... ok
+test read_only_handle_and_fence_store_invariants ... ok
+test pack_task_preserves_explicit_capture_id_and_provider_meta ... ok
+test pack_task_builds_verified_e1_and_e2_packages ... ok
+test pack_task_refuses_empty_events_stale_provider_and_bad_paths ... ok
+test external_writer_probe_checks_platform_tool ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running unittests src/main.rs (target/debug/build/evobuddy/b6baf45564a8c966/out/evobuddy-b6baf45564a8c966)
+
+running 342 tests
+test agent::tests::custom_route_always_carries_context_after_the_first_turn ... ok
+test agent::tests::stateful_routes_only_migrate_across_agents ... ok
+test agent::tests::stateful_routes_migrate_when_workspace_or_session_is_rebuilt ... ok
+test agent::tests::transcript_builder_enforces_replay_byte_budget_and_marker ... ok
+test agent::tests::cancel_entries_cover_current_specified_and_all_tasks ... ok
+test agent::tests::dispatch_ties_break_fifo_and_fallback_to_task_timestamp ... ok
+test agent::tests::dispatch_selects_oldest_approved_item_even_when_it_is_later_in_tasks_array ... ok
+test agent::tests::migrated_prompt_contains_prior_turns_not_current_turn ... ok
+test agent::tests::migrated_prompt_carries_the_tool_note_for_custom ... ok
+test agent::written_files_surface_as_artifacts ... ok
+test agent_scan::tests::a_bare_name_is_looked_up_in_the_given_directories_only ... ok
+test agent::tests::migrated_prompt_bounds_very_long_context ... ok
+test agent::tool_rows_with_paths_surface_too ... ok
+test agent_scan::tests::a_file_without_the_executable_bit_is_not_a_hit ... ok
+test agent_scan::tests::an_absolute_command_is_taken_as_written ... ok
+test agent::tests::artifact_reads_are_bounded_and_character_safe ... ok
+test agent_scan::tests::self_command_resolves_to_the_running_binary ... ok
+test agents::tests::a_self_backed_entry_needs_its_state_directory_to_count_as_installed ... ok
+test agents::tests::a_missing_state_directory_blocks_verification_but_not_launching ... ok
+test agents::tests::a_user_entry_overrides_a_builtin_in_place_and_a_new_id_appends ... ok
+test agent_scan::tests::the_scanned_directories_are_absolute_and_unique ... ok
+test agents::tests::a_user_file_may_not_declare_a_relative_home_path ... ok
+test agent_scan::tests::a_self_backed_entry_without_its_home_is_not_a_hit ... ok
+test agents::tests::a_user_file_may_be_one_entry_or_a_list_and_bad_ones_are_rejected ... ok
+test agents::tests::custom_acp_config_parses_nested_and_flat_shapes ... ok
+test agents::tests::an_absolute_candidate_wins_and_a_missing_one_is_uninstalled ... ok
+test agents::tests::antigravity_cli_is_routable_with_its_acp_subcommand ... ok
+test agents::tests::deepseek_harness_is_routable_with_its_acp_profile ... ok
+test agents::tests::lingma_is_experimental_until_explicitly_opted_in ... ok
+test agents::tests::one_existing_state_directory_is_enough_and_none_declared_means_no_check ... ok
+test agents::tests::requires_gates_installed_even_when_the_program_resolves ... ok
+test agents::tests::self_resolves_to_the_running_binary ... ok
+test agents::tests::the_builtin_table_parses_and_is_well_formed ... ok
+test agents::tests::the_candidates_are_well_formed_and_never_shadow_an_agent ... ok
+test agents::tests::the_four_historical_slots_keep_their_order_and_arguments ... ok
+test bridge::tests::brief_error_strips_the_http_envelope ... ok
+test bridge::tests::session_missing_matches_the_plugin_phrasings ... ok
+test agent_scan::tests::every_hit_names_a_manifest_entry ... ok
+test catalog::tests::connector_validation_rejects_bad_transport_and_args ... ok
+test catalog::tests::enabled_skills_are_injected_and_disabled_ones_are_not ... ok
+test catalog::tests::expert_tiers_narrow_the_toolset ... ok
+test agent::tests::transcript_builder_enforces_replay_event_budget_and_marker ... ok
+test catalog::tests::malformed_frontmatter_is_visible ... ok
+test catalog::tests::no_active_context_returns_the_user_prompt_unchanged ... ok
+test catalog::tests::parses_frontmatter_and_triggers ... ok
+test catalog::tests::task_prompt_uses_its_own_expert_and_enabled_skills ... ok
+test conversation::tests::card_sizes_use_the_captured_units ... ok
+test conversation::tests::code_badge_follows_the_extension ... ok
+test conversation::tests::copy_answer_collects_only_the_prose ... ok
+test agent_scan::tests::summary_counts_the_same_rows_as_the_table ... ok
+test agents::tests::corrupt_custom_config_falls_back_without_clearing_acp_json ... ok
+test agents::tests::custom_config_writes_preserve_other_acp_json_members ... ok
+test agents::tests::custom_slot_is_installed_only_when_its_executable_file_exists ... ok
+test agents::tests::every_id_round_trips_through_find ... ok
+test catalog::tests::connector_stdio_initialize_handshake_is_bounded ... ok
+test agent::tests::the_start_handshake_wait_is_bounded ... ok
+test conversation::tests::turn_stamp_extends_the_date_off_day ... ok
+test agent::tests::workspace_switch_rebuild_replays_prior_transcript_to_no_load_agent ... ok
+test conversation::tests::user_bubble_uses_the_column_for_long_text ... ok
+test conversation::tests::user_bubble_toolbar_copies_and_edits ... ok
+test conversation::tests::sync_blocks_updates_growing_text_in_place ... ok
+test conversation::tests::settled_turn_with_files_gets_cards_and_the_view_all_link ... ok
+test conversation::tests::long_history_text_wraps_inside_the_column ... ok
+test conversation::tests::a_streaming_thought_folds_when_thinking_ends ... ok
+test conversation::tests::shell_css_still_parses ... ok
+test conversation::tests::jump_arrow_returns_to_the_latest_message ... ok
+test conversation::tests::hover_reveals_the_timestamp_and_leaving_hides_it ... ok
+test conversation::tests::settled_answer_gets_actions_streaming_gets_none ... ok
+test custom_model::tests::bigmodel_plan_errors_get_the_coding_endpoint_hint ... ok
+test custom_model::tests::a_listing_answer_becomes_ids_and_an_error_payload_fails ... ok
+test custom_model::tests::an_answer_passes_only_with_choices_and_no_error ... ok
+test custom_model::tests::context_limit_errors_are_parsed_across_providers ... ok
+test custom_model::tests::endpoint_accepts_base_v1_and_full_paths ... ok
+test custom_model::tests::response_extracts_content ... ok
+test custom_model::tests::the_sibling_endpoints_share_one_base_normalization ... ok
+test custom_model::tests::read_file_lists_and_errors ... ok
+test custom_model::tests::compaction_blanks_old_tool_results_then_drops_old_rounds ... ok
+test delivery_view::tests::a_bound_row_says_which_version_and_how_big_it_was ... ok
+test delivery_view::tests::access_and_state_have_words_for_every_variant ... ok
+test delivery_view::tests::an_unbound_row_says_so_plainly ... ok
+test document_view::tests::a_ready_preview_shows_its_blocks_before_its_drops ... ok
+test document_view::tests::a_refusal_that_dropped_nothing_is_only_its_reason ... ok
+test document_view::tests::a_refused_preview_still_lists_what_it_dropped ... ok
+test ext_plugins_ui::tests::registry_display_audit_is_metadata_only ... ok
+test ext_plugins_ui::tests::registry_view_shows_mutation_entries_as_not_open ... ok
+test external_llm_acceptance::real_llm_cancelling_one_worker_leaves_the_other_alone ... ok
+test external_llm_acceptance::real_llm_two_workers_keep_their_own_messages ... ok
+test external_llm_acceptance::real_llm_two_workers_keep_their_own_results ... ok
+test external_llm_acceptance::real_llm_two_workers_stay_inside_their_own_directories ... ok
+test external_llm_acceptance::real_llm_two_workers_write_only_into_their_own_directory ... ok
+test icons::tests::the_folder_pair_is_bundled_and_distinct ... ok
+test custom_model::tests::always_allow_remembers_the_class_for_the_turn ... ok
+test identity::tests::adoption_is_cleared_when_claimants_or_fingerprint_change ... ok
+test identity::tests::audit_records_cover_events_and_never_include_declaration_secrets ... ok
+test identity::tests::avatar_like_fields_are_ignored_without_interpretation ... ok
+test identity::tests::bounded_read_caps_bytes_even_when_metadata_lies ... ok
+test identity::tests::concurrent_double_confirm_only_records_one_confirmation ... ok
+test identity::tests::confirm_requires_a_valid_current_declaration ... ok
+test identity::tests::concurrent_disable_and_rewrite_never_leaves_revoked_name_current ... ok
+test identity::tests::confirmation_is_fresh_under_lock_not_from_a_stale_view ... ok
+test identity::tests::conflict_rendering_strips_format_controls_in_banner_and_tooltip ... ok
+test identity::tests::conflict_enter_exit_adopt_disable_and_invalid_declaration_paths ... ok
+test identity::tests::corrupt_or_wrong_version_state_is_not_trusted ... ok
+test identity::tests::declaration_json_errors_are_classified_structurally ... ok
+test identity::tests::conflicting_identical_declarations_are_still_a_conflict_by_plugin_id ... ok
+test identity::tests::declaration_validation_rejects_all_bad_branches ... ok
+test identity::tests::disabled_or_unregistered_plugins_are_never_sampled ... ok
+test identity::tests::failed_state_persist_does_not_confirm_in_memory ... ok
+test identity::tests::disable_falls_back_in_same_resolution_and_requires_reconfirm ... ok
+test identity::tests::fingerprint_is_canonical_and_changes_with_any_field ... ok
+test identity::tests::format_control_stripping_renormalizes_nfc_and_covers_cf_ranges ... ok
+test custom_model::tests::a_turn_posts_the_body_and_streams_the_answer ... ok
+test custom_model::tests::context_overflow_error_is_learned_and_retried ... ok
+test identity::tests::format_controls_are_stripped_at_render_time_only ... ok
+test custom_model::tests::denials_are_reported_as_tool_results ... ok
+test identity::tests::no_network_or_image_widgets_in_identity_surfaces ... ok
+test identity::tests::fingerprint_change_revokes_confirmation_and_persists ... ok
+test identity::tests::invalid_plugin_ids_are_never_opened_and_logged_once ... ok
+test custom_model::tests::listing_and_testing_against_the_mock ... ok
+test identity::tests::oversized_declarations_are_rejected_on_disk ... ok
+test identity::tests::unicode_avatar_rules ... ok
+test identity::tests::generation_moves_only_on_visible_state_changes_and_rejects_stale_views ... ok
+test identity::tests::state_file_is_private_atomic_and_leaves_no_temp_dirs ... ok
+test identity_unicode::tests::graphemes_handle_combining_emoji_and_flags ... ok
+test identity_unicode::tests::nfc_composes_and_reorders ... ok
+test identity::tests::states_render_placeholder_unverified_conflict_and_reserved_verified ... ok
+test identity::tests::unload_revokes_confirmation_and_reinstall_does_not_resurrect_it ... ok
+test identity::tests::resolver_membership_unload_and_disable_revoke_stale_records ... ok
+test identity::tests::symlink_directory_fifo_and_missing_cases_are_rejected ... ok
+test custom_model::tests::multi_tool_turn_searches_edits_plans_and_answers ... ok
+test custom_model::tests::the_permission_mode_answers_without_prompting ... ok
+test kernel_bridge::tests::a_panicking_test_still_reaps_the_mock_server ... ok
+test kernel_bridge::tests::a_legacy_plan_grant_is_never_inherited ... ok
+test kernel_bridge::tests::a_second_owner_of_the_same_directory_is_refused ... ok
+test custom_model::tests::tool_calls_execute_in_the_workspace_and_feed_back ... ok
+test custom_model::tests::transcript_cap_follows_the_detected_window ... ok
+test kernel_bridge::tests::a_cancel_converges_without_a_late_result ... ok
+test kernel_bridge::tests::a_permission_ask_is_never_answered_without_a_client ... ok
+test kernel_bridge::tests::a_turn_streams_through_the_kernel_and_settles ... ok
+test lingma_bridge::tests::base64_matches_known_values ... ok
+test kernel_bridge::tests::a_pending_reconfirmation_blocks_nothing_else ... ok
+test lingma_bridge::tests::candidate_data_dirs_include_the_declared_config_and_legacy_dirs ... ok
+test lingma_bridge::tests::fragmented_message_limit_counts_all_continuation_frames ... ok
+test lingma_bridge::tests::fragmented_message_within_limit_is_reassembled ... ok
+test lingma_bridge::tests::handshake_accepts_a_valid_response_and_keeps_leftover_bytes ... ok
+test kernel_bridge::tests::a_reconfirmed_legacy_grant_authorizes_exactly_one_turn ... ok
+test lingma_bridge::tests::handshake_accepts_case_insensitive_headers_and_connection_tokens ... ok
+test lingma_bridge::tests::handshake_rejects_invalid_responses ... ok
+test lingma_bridge::tests::interleaved_data_frames_during_fragmentation_are_rejected ... ok
+test lingma_bridge::tests::internal_backend_methods_are_answered_locally ... ok
+test lingma_bridge::tests::lsp_decoder_handles_split_and_batched_messages ... ok
+test lingma_bridge::tests::options_reject_unknown_flags ... ok
+test lingma_bridge::tests::lsp_decoder_rejects_an_oversized_header_in_one_chunk ... ok
+test lingma_bridge::tests::unfragmented_message_over_the_limit_is_rejected ... ok
+test lingma_bridge::tests::ws_accept_matches_the_rfc6455_example ... ok
+test lingma_bridge::tests::ws_frame_roundtrip_supports_extended_lengths_and_mask ... ok
+test kernel_bridge::tests::an_inline_permission_card_is_mediated_by_the_kernel ... ok
+test markdown::render_renders_each_run_once_in_order ... ok
+test markdown::tests::a_collapsed_one_line_table_is_repaired ... ok
+test markdown::tests::headings_use_the_css_sizes ... ok
+test kernel_bridge::tests::replay_events_are_dropped_and_session_context_reaches_the_worker ... ok
+test markdown::tests::a_proper_table_parses_into_rows ... ok
+test markdown::tests::inline_code_and_emphasis_are_markup ... ok
+test markdown::tests::paragraph_gap_is_on_every_paragraph_but_the_last_and_list_stays_tight ... ok
+test markdown::tests::plain_text_is_escaped_and_headings_parse ... ok
+test kernel_bridge::tests::waiting_for_one_turn_keeps_another_turns_events ... ok
+test kernel_bridge::tests::a_restarted_host_can_chat_again_in_the_same_directory ... ok
+test lingma_bridge::tests::random_bytes_carries_no_process_id ... ok
+test kernel_bridge::tests::a_shared_directory_is_refused_and_says_so ... ok
+test kernel_bridge::tests::two_real_model_turns_in_independent_directories_stay_isolated ... ok
+test mcp_entry::tests::the_catalog_is_exactly_the_observer_surface ... ok
+test mcp_entry::tests::identity_comes_from_the_kernel_not_from_the_client ... ok
+test models::tests::data_dir_prepare_failure_is_propagated ... ok
+test mcp_entry::tests::kernel_cancel_reaches_cancel_dispatch_for_one_dispatch ... ok
+test models::tests::empty_provider_or_model_is_rejected ... ok
+test models::tests::credentials_write_is_private_and_leaves_no_temp_file ... ok
+test models::tests::directory_sync_failure_after_rename_is_reported ... ok
+test models::tests::missing_or_truncated_credentials_read_as_empty_and_rewrite_cleanly ... ok
+test models::tests::provider_specific_key_names_are_stable ... ok
+test mcp_entry::tests::a_malformed_tool_call_still_leaves_exactly_one_audit_line ... ok
+test models::tests::existing_data_dir_is_tightened_to_private_on_write ... ok
+test mcp_entry::tests::every_tool_call_leaves_exactly_one_audit_line ... ok
+test pdf_render::scratch_tests::a_scratch_directory_is_private_and_disappears ... ok
+test pdf_render::scratch_tests::scratch_names_are_not_predictable ... ok
+test models::tests::stale_temporary_files_are_swept_but_fresh_ones_are_kept ... ok
+test pdf_render::scratch_tests::two_renders_in_parallel_never_share_a_directory ... ok
+CoreGraphics PDF has logged an error. Set environment variable "CG_PDF_VERBOSE" to learn more.
+test models::tests::temporary_file_cleanup_failure_is_reported_with_path ... ok
+test pdf_render::tests::a_page_the_document_does_not_have_is_refused ... ok
+test models::tests::permission_tightening_failure_returns_error_without_wide_or_partial_file ... ok
+test pdf_render::tests::bytes_that_are_not_a_pdf_are_refused ... ok
+test pdf_view::tests::the_page_builds_with_a_rendered_page ... ok
+test pdf_render::tests::the_engine_reports_the_page_count_the_bytes_hide ... ok
+test plugin_web_server::tests::a_backend_action_and_a_page_action_queue_the_same_way ... ok
+test pdf_render::tests::a_page_renders_at_the_requested_size ... ok
+test models::tests::rename_failure_removes_temp_and_preserves_existing_credentials ... ok
+test mcp_entry::tests::only_an_authenticated_post_reaches_a_tool ... ok
+test mcp_entry::tests::the_number_of_client_sessions_is_bounded ... ok
+test pdf_render::scratch_tests::scratch_names_carry_no_process_id_in_the_fallback ... ok
+test plugin_web_server::tests::bridge_lands_after_the_head_tag_not_a_header_element ... ok
+test mcp_entry::tests::an_mcp_client_answers_a_live_host_approval_and_the_turn_settles ... ok
+test kernel_bridge::tests::two_workers_in_independent_directories_stay_isolated ... ok
+test plugin_web_server::tests::a_connection_slot_is_released_exactly_once ... ok
+test plugin_web_server::tests::tokens_are_derived_from_the_secret_and_the_id ... ok
+test plugin_web_server::tests::a_multi_byte_token_segment_is_refused_not_panicking ... ok
+test preview_host::tests::a_prepared_text_view_is_kept_when_the_mode_goes_sticky ... ok
+test preview_optin::tests::fcitx_and_ibus_use_system_xim ... ok
+test preview_optin::tests::refuse_lines_do_not_need_the_token ... ok
+test preview_optin::tests::the_helper_does_not_inherit_the_bundle_loader_path ... ok
+test preview_optin::tests::webkit_228_is_the_floor_and_newer_is_accepted ... ok
+test preview_optin::tests::webview_follows_the_landed_host_unless_the_env_overrides_it ... ok
+test preview_panel::tests::a_pure_move_does_not_reset_the_frame ... ok
+test preview_panel::tests::view_frame_sits_below_the_header_in_an_unflipped_view ... ok
+test preview_web::tests::a_blank_runtime_version_is_missing ... ok
+test preview_web::tests::an_empty_anchor_is_not_a_frame ... ok
+test preview_web::tests::child_bounds_fill_the_anchor_from_its_origin ... ok
+test preview_web::tests::the_missing_runtime_hint_names_the_bootstrapper ... ok
+test plugin_web_server::tests::a_plugin_token_only_reaches_its_own_plugin ... ok
+test preview_web_server::tests::evicting_the_oldest_doc_bumps_and_drops_its_bytes ... ok
+test preview_web_server::tests::pending_file_is_503_and_failures_do_not_serve_foreign_bytes ... ok
+test preview_web_server::tests::connection_limit_and_read_timeout ... ok
+test preview_web_server::tests::read_notifies_after_the_session_lock_is_released ... ok
+test preview_web_server::tests::read_preview_cuts_on_a_char_boundary_and_rejects_invalid_utf8 ... ok
+test preview_web_server::tests::post_waits_for_the_body_and_events_follow_the_table ... ok
+test preview_web_server::tests::routes_require_token_and_host_and_serve_the_page ... ok
+test preview_web_server::tests::session_file_reread_clear_and_evict_bump ... ok
+test process_supervisor::tests::every_child_shares_one_forking_thread ... ok
+test process_supervisor::tests::a_child_outlives_the_thread_that_asked_for_it ... ok
+test process_supervisor::tests::observing_an_exit_clears_its_group ... ok
+test process_supervisor::tests::quiesce_all_stops_child_and_grandchild_group_and_verifies_gone ... ok
+test process_supervisor::tests::poll_managed_reaps_a_self_exited_child_and_forgets_it ... ok
+test process_supervisor::tests::spawn_channel_runs_in_the_requested_cwd ... ok
+test plugin_web_server::tests::a_stalled_sse_reader_is_dropped_not_queued ... ok
+test process_supervisor::tests::shutdown_reaps_everything ... ok
+test process_supervisor::tests::the_first_stop_consumes_the_group ... ok
+test process_supervisor::tests::undecodable_stderr_bytes_keep_draining ... ok
+test review_view::tests::a_page_without_a_snapshot_still_consumes_the_range ... ok
+test review_view::tests::a_range_for_another_file_or_version_is_dropped_not_applied ... ok
+test review_view::tests::a_range_is_handed_back_only_for_the_reading_it_was_verified_for ... ok
+test plugin_web_server::tests::an_unreachable_plugin_cannot_post_actions ... ok
+test router::tests::custom_config_survives_a_restart ... ok
+test router::tests::quiesce_all_without_live_agents_is_empty ... ok
+test router::tests::route_ids_round_trip ... ok
+test router::tests::router_save_propagates_credentials_write_failure ... ok
+test process_supervisor::tests::stop_managed_reaps_child_and_process_group ... ok
+test router::tests::router_save_writes_private_credentials ... ok
+test schedule::tests::a_biweekly_schedule_keeps_its_creation_parity ... ok
+test schedule::tests::a_cross_prompt_job_claims_with_its_scope ... ok
+test schedule::tests::a_cross_scope_plan_item_searches_all_conversations ... ok
+test schedule::tests::a_cross_workspace_plan_carries_approved_items_across_plans ... ok
+test schedule::tests::a_daily_prompt_job_fires_once_and_waits_for_tomorrow ... ok
+test schedule::tests::a_due_plan_is_written_once_and_then_waits_for_tomorrow ... ok
+test schedule::tests::a_finished_carried_item_is_not_merged_again ... ok
+test process_supervisor::tests::stderr_flood_does_not_deadlock_the_child ... ok
+test schedule::tests::a_headless_tick_writes_the_plan_and_leaves_the_one_shot ... ok
+test schedule::tests::a_one_shot_job_is_claimed_once_and_a_plan_job_stays ... ok
+test schedule::tests::a_weekly_schedule_picks_the_next_matching_weekday_at_the_time ... ok
+test schedule::tests::an_interrupted_link_is_unfinished_and_carries_over ... ok
+test schedule::tests::an_interval_prompt_job_fires_repeatedly ... ok
+test schedule::tests::a_timeout_is_visible_and_its_items_merge_into_the_next_plan ... ok
+test schedule::tests::approving_twice_does_not_queue_the_skipped_rows_again ... ok
+test schedule::tests::civil_dates_and_weekdays_match_the_gregorian_calendar ... ok
+test schedule::tests::claiming_a_sibling_keeps_the_paused_flag_on_disk ... ok
+test schedule::tests::archiving_hides_a_run_from_records ... ok
+test schedule::tests::failed_and_carried_items_are_marked_high_risk ... ok
+test schedule::tests::interrupted_snapshots_are_open_high_risk_and_in_the_next_plan ... ok
+test schedule::tests::interval_and_periodic_constructors_persist_the_requested_scope ... ok
+test schedule::tests::monthly_and_yearly_schedules_land_on_the_requested_days ... ok
+test schedule::tests::next_daily_run_rolls_to_tomorrow_once_the_slot_has_passed ... ok
+test schedule::tests::once_at_schedules_the_next_occurrence_of_the_time ... ok
+test schedule::tests::crash_mid_dispatch_recovery_review_writes_back_and_carries ... ok
+test schedule::tests::pause_freezes_a_job_and_resume_releases_it ... ok
+test schedule::tests::plan_full_persists_the_template_and_deadline ... ok
+test schedule::tests::schedule_service_does_not_return_ok_when_the_atomic_write_fails ... ok
+test schedule::tests::plugin_page_fixture_schedules_a_delayed_once_plan_that_scheduled_reads_back ... ok
+test schedule::tests::schedule_service_refuses_to_overwrite_corrupt_state ... ok
+test schedule::tests::schedule_service_reports_lock_contention_instead_of_success ... ok
+test schedule::tests::schedule_service_validates_intent_before_touching_state ... ok
+test schedule::tests::schedule_service_reports_persistence_failure_when_the_state_cannot_be_written ... ok
+test schedule::tests::the_state_lock_nests_on_a_thread_and_reads_busy_from_another ... ok
+test schedule_ui::tests::editing_a_queued_item_propagates_its_new_route ... ok
+test selftest::assertion_tests::click_assertion_detects_a_missing_observation ... ok
+test selftest::assertion_tests::webview_host_observation_keeps_the_panel_needles ... ok
+test selftest::tests::every_click_step_has_an_expectation ... ok
+test settings::tests::delete_failure_is_surfaced_as_a_visible_message ... ok
+test shell::tests::a_collapse_keeps_the_read_preview_and_the_reopen_restores_it ... ok
+test shell::tests::a_collapsed_panel_is_not_popped_by_a_new_file ... ok
+test shell::tests::a_collapsed_panel_keeps_its_page_for_the_reopen ... ok
+test shell::tests::a_task_with_only_a_reading_reopens_the_panel ... ok
+test shell::tests::chat_drawer_never_takes_more_than_half_the_pane ... ok
+test shell::tests::message_column_widens_only_on_wide_panes ... ok
+test shell::tests::native_read_writes_tool_preview_with_the_five_mib_notice ... ok
+test shell::tests::sticky_fallback_uses_the_cache_and_refuses_a_different_file ... ok
+test shell::tests::sticky_native_still_writes_tool_preview ... ok
+test shell::tests::the_day_numbers_span_midnights_leaps_and_year_ends ... ok
+test shell::tests::the_effective_sash_respects_the_children_gtk_measures ... ok
+test shell::tests::the_open_panel_default_holds_the_share_cap_and_the_dialog_floor ... ok
+test shell::tests::the_open_predicate_follows_the_mode ... ok
+test shell::tests::the_outer_sash_holds_the_captured_share_then_the_two_floors ... ok
+test shell::tests::the_sidebar_clock_walks_the_product_ladder ... ok
+test shell::tests::webview_is_the_default_only_where_a_host_landed ... ok
+test shell::tests::webview_read_reuses_the_preview_id_and_skips_tool_preview ... ok
+test state::tests::a_failed_atomic_save_keeps_the_previous_tasks_file ... ok
+test state::tests::a_restored_thought_is_folded ... ok
+test state::tests::acp_session_id_round_trips_through_state_save_and_load ... ok
+test state::tests::legacy_snapshot_loads_and_recovery_marks_only_streaming_turns ... ok
+test state::tests::persisted_tasks_carry_no_registry_or_snapshot ... ok
+test state::tests::persisted_turns_round_trip ... ok
+test state::tests::review_resolution_writeback_matches_the_host_task_and_verdict ... ok
+test state::tests::save_checked_reports_the_exact_flushed_state_digest ... ok
+test state::tests::save_persists_adopted_and_leaves_no_temporary_files ... ok
+test state::tests::truncated_tasks_json_is_refused_instead_of_empty_history ... ok
+test tools::exec::tests::run_command_is_a_collapsed_group_with_the_output_inside ... ok
+test tools::fs_edit::tests::a_reported_edit_names_the_line_it_landed_on ... ok
+test tools::search::tests::trim_line_cuts_on_char_boundaries ... ok
+test tools::tests::a_disallowed_tool_is_refused_without_running ... ok
+test tools::tests::an_expert_allowlist_filters_the_definitions ... ok
+test tools::tests::background_commands_start_poll_and_die ... ok
+test tools::tests::delete_files_refuses_the_workspace_root_and_escaped_paths ... ok
+test router::tests::custom_acp_slot_from_acp_json_selects_and_completes_a_fixture_turn ... ok
+test tools::tests::regex_escape_quotes_metacharacters ... ok
+test router::tests::the_route_menu_lists_every_selectable_manifest_entry ... ok
+test tools::tests::registry_is_stable_and_definitions_are_well_formed ... ok
+test tools::tests::resolve_keeps_paths_inside_the_workspace ... ok
+test tools::tests::read_row_carries_the_file_path ... ok
+test plugin_web_server::tests::bridge_js_is_served_and_events_stream_frames ... ok
+test plugin_web_server::tests::every_served_document_carries_the_bridge ... ok
+test tools::tests::unknown_tool_reports_instead_of_panicking ... ok
+test transfer::tests::snapshot_provider_state_aligns_cursor_and_refuses_wrong_workspace ... ok
+test transfer::tests::stable_ids_are_deterministic_distinct_and_valid_wire_ids ... ok
+test transfer::tests::task_state_and_policy_derive_from_real_task_without_fabrication ... ok
+test transfer::tests::transcript_conversion_covers_real_blocks_and_rejects_streaming ... ok
+test plugin_web_server::tests::spa_subresources_all_carry_the_token ... ok
+test workspace_ui::tests::replay_collector_enforces_its_byte_budget ... ok
+test plugin_web_server::tests::symlink_escape_and_dotdot_stay_inside_the_root ... ok
+test plugin_web_server::tests::wrong_token_bad_host_and_cross_origin_are_rejected ... ok
+test workspace_ui::tests::long_replay_is_truncated_with_an_explicit_marker ... ok
+test tools::tests::search_file_globs_relative_paths ... ok
+test tools::tests::todo_write_emits_a_plan_and_reports_progress ... ok
+test tools::tests::search_content_finds_matches_and_skips_binary ... ok
+test tools::tests::replace_in_file_requires_a_unique_match ... ok
+test schedule::tests::still_running_adoption_does_not_carry_or_reask_after_restart ... ok
+test mcp_entry::tests::a_slow_unauthenticated_connection_cannot_hold_a_slot_forever ... ok
+
+test result: ok. 342 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.30s
+
+     Running unittests src/bin/notebook/main.rs (target/debug/build/evobuddy/6a87ba03c4c386c4/out/notebook-6a87ba03c4c386c4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_api
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_handoff
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_kernel
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_kernel_cli
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_acp_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_composer
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_demo_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_ext_loader
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_nav
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_plugin_notices
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests eb_transfer
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

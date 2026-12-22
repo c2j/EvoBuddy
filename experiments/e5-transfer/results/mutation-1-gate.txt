@@ -1,0 +1,30 @@
+mutation-1: bypass ManualStepPresent rejection in crates/eb-transfer/src/gate.rs
+before_sha256: 598d1e9093181106da9db25ebfedc2d0f14b7ae1f35c5349ef856120a6aba839
+mutated_sha256: abb16b0fb9f0ef617a356abbf6bf9911f478ea400a9fbbf77cef4c587c8e3b62
+restored_sha256: 598d1e9093181106da9db25ebfedc2d0f14b7ae1f35c5349ef856120a6aba839
+test_exit_status: 101 (expected non-zero)
+probe_exit_status: 1 (expected non-zero)
+--- test output ---
+
+running 1 test
+gate_accepts_canonical_flow_and_fails_on_manual_step_probe --- FAILED
+
+failures:
+
+---- gate_accepts_canonical_flow_and_fails_on_manual_step_probe stdout ----
+
+thread 'gate_accepts_canonical_flow_and_fails_on_manual_step_probe' (3705708) panicked at crates/eb-transfer/tests/primitives.rs:180:49:
+manual step must fail gate: ()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    gate_accepts_canonical_flow_and_fails_on_manual_step_probe
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p eb-transfer --test primitives`
+--- probe verdict ---
+    "accepted": true,
+    "rejected": false,
+  "verdict": "fail"

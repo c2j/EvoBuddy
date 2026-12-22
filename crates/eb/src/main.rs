@@ -87,6 +87,7 @@ mod state;
 #[cfg(target_os = "macos")]
 mod theme_view;
 mod tools;
+mod transfer;
 mod welcome;
 mod widgets;
 mod workspace;
@@ -671,7 +672,8 @@ fn build_ui(application: &gtk::Application) {
     let host = host::Host::mount();
 
     let store = model::store(model::App::new());
-    if !selftest::requested() {
+    let transfer_harness = std::env::var_os("EB_TRANSFER_TASK").is_some();
+    if !selftest::requested() || transfer_harness {
         let mut loaded = match state::load_readable() {
             Ok(loaded) => loaded,
             Err(message) => {

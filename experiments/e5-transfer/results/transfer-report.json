@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "task_id": "task-e5-evidence-0001",
+  "execution_id": "exec-e5-evidence-0001",
+  "migration_id": "migration-e5-evidence-0001",
+  "completed": true,
+  "capture_id": "cap_9d53d5aeb54845a2250d60d3fedb3af0",
+  "e1_manifest_digest": "sha256:6040c8364c66e5567a73f156dfd8d25e52718fe911ffdbb93f9bd9b62f74b395",
+  "package_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+  "stop_proof_digest": "sha256:36aa94455c0ce5cf3a70898aab67ff6df79e26285df0e5d6258257305ba4ebbb",
+  "quiescence_evidence_path": "/tmp/evobuddy-e5-e2e/transfer-work/migration-e5-evidence-0001.quiescence.json",
+  "journal_path": "/tmp/evobuddy-e5-e2e/transfer-work/migration-e5-evidence-0001.transfer-journal.json",
+  "report_path": "/tmp/evobuddy-e5-e2e/transfer-work/migration-e5-evidence-0001.transfer-report.json",
+  "archive_path": "/tmp/evobuddy-e5-e2e/transfer-work/package/migration-e5-evidence-0001.ebhoff",
+  "archive_sha256": "sha256:18a85f40632ba22bb181ee4f42a8b28aff7d5452f04220a6ec991b35399ea472",
+  "archive_size": 4391,
+  "e2_package_path": "/tmp/evobuddy-e5-e2e/transfer-work/package/migration-e5-evidence-0001.e2package.json",
+  "e2_package_sha256": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+  "e2_package_size": 1668,
+  "fence_path": "/tmp/evobuddy-e5-e2e/transfer-work/fence/migration-e5-evidence-0001.fence.json",
+  "fence_marker_digest": "sha256:a7a202ff89d7d2d3cfabd3cf632c35cacd70a2536a3aa6a7dbfa62af4007a8fe",
+  "flow_plan": {
+    "steps": [
+      {
+        "kind": "trigger"
+      },
+      {
+        "kind": "automatic",
+        "stage": "quiesce"
+      },
+      {
+        "kind": "automatic",
+        "stage": "pack"
+      },
+      {
+        "kind": "automatic",
+        "stage": "fence"
+      },
+      {
+        "kind": "automatic",
+        "stage": "transfer"
+      },
+      {
+        "kind": "automatic",
+        "stage": "controller_confirm"
+      }
+    ]
+  },
+  "gate_passed": true,
+  "quiescence": {
+    "schema_version": 1,
+    "task_id": "task-e5-evidence-0001",
+    "migration_id": "migration-e5-evidence-0001",
+    "execution_id": "exec-e5-evidence-0001",
+    "workspace_root": "/private/tmp/evobuddy-e5-e2e/workspace",
+    "captured_at_unix_ms": 1797924001697,
+    "in_flight_turns": 0,
+    "flush": {
+      "state_saved": true,
+      "state_path": "/tmp/evobuddy-e5-e2e/state/tasks.json",
+      "state_sha256": "sha256:93b8daa1ac3bfd1a17c5c071c22521119c47ce7a9cbbb0c8c961ac20d92321c0",
+      "kernel_cursor": 1,
+      "kernel_events_flushed": true,
+      "pending_host_requests": 0,
+      "detail": "in-flight turns=0; host state saved and hashed; kernel event buffer drained at cursor 1; pending host requests=0"
+    },
+    "acp_processes": [],
+    "managed_processes": [
+      {
+        "root_pid": 27476,
+        "group_id": 27476,
+        "observed_pids": [
+          27476
+        ],
+        "alive_pids": [],
+        "verified_stopped": true,
+        "detail": "managed process 'transfer-harness-child-tree' pid 27476 (group Some(27476)) stopped and verified gone"
+      }
+    ],
+    "all_processes_stopped": true,
+    "external_writers": {
+      "platform": "macos",
+      "supported": true,
+      "checked": true,
+      "active_writers": [],
+      "detail": "lsof -nP -F pcfan +D /private/tmp/evobuddy-e5-e2e/workspace completed (write/update handles checked)"
+    }
+  },
+  "ready_credential": {
+    "credential_version": 1,
+    "credential_id": "cred_a3462a9e7cf43e4834d8ce3f0caeb462",
+    "migration_id": "migration-e5-evidence-0001",
+    "task_id": "task-e5-evidence-0001",
+    "target_runner_id": "evoremote-target-runner",
+    "target_attempt_id": "evoremote-attempt-1",
+    "platform_instance_id": "evoremote-instance-1",
+    "manifest_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+    "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "policy_version": 1,
+    "issued_epoch": 1,
+    "issued_at_unix_ms": 1797924001821,
+    "expires_at_unix_ms": 1797924301821
+  },
+  "confirmation": {
+    "migration_id": "migration-e5-evidence-0001",
+    "task_id": "task-e5-evidence-0001",
+    "execution_id": "exec-e5-evidence-0001",
+    "phase": "committed",
+    "state_version": 7,
+    "manifest_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+    "package_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+    "owner_kind": "remote_runner",
+    "owner_runner_id": "evoremote-target-runner",
+    "owner_attempt_id": "evoremote-attempt-1",
+    "execution_epoch": 2,
+    "commit_old_epoch": 1,
+    "commit_new_epoch": 2,
+    "commit_committed_at_unix_ms": 1797924001863,
+    "credential_id": "cred_a3462a9e7cf43e4834d8ce3f0caeb462",
+    "start_intent_id": "intent_3110d600519139d956648487af1e1fa1",
+    "start_state": "issued",
+    "start_runner_id": "evoremote-target-runner",
+    "start_attempt_id": "evoremote-attempt-1",
+    "platform_instance_id": "evoremote-instance-1",
+    "target_runner_id": "evoremote-target-runner",
+    "target_attempt_id": "evoremote-attempt-1",
+    "source_runner_id": "evobuddy-source-desktop",
+    "source_epoch": 1,
+    "stop_proof_digest": "sha256:36aa94455c0ce5cf3a70898aab67ff6df79e26285df0e5d6258257305ba4ebbb",
+    "migration_view": {
+      "commit": {
+        "committed_at_unix_ms": 1797924001863,
+        "credential_id": "cred_a3462a9e7cf43e4834d8ce3f0caeb462",
+        "manifest_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+        "new_epoch": 2,
+        "new_owner": {
+          "attempt_id": "evoremote-attempt-1",
+          "execution_epoch": 2,
+          "kind": "remote_runner",
+          "runner_id": "evoremote-target-runner"
+        },
+        "old_epoch": 1,
+        "old_owner": {
+          "attempt_id": "evobuddy-attempt-1",
+          "execution_epoch": 1,
+          "kind": "local_runner",
+          "runner_id": "evobuddy-source-desktop"
+        },
+        "start_intent_id": "intent_3110d600519139d956648487af1e1fa1"
+      },
+      "created_at_unix_ms": 1797924001782,
+      "direction": "forward",
+      "execution_id": "exec-e5-evidence-0001",
+      "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manifest_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+      "migration_id": "migration-e5-evidence-0001",
+      "needs_review_reason": null,
+      "owner": {
+        "attempt_id": "evoremote-attempt-1",
+        "execution_epoch": 2,
+        "kind": "remote_runner",
+        "runner_id": "evoremote-target-runner"
+      },
+      "owner_epoch": 2,
+      "package_verified": true,
+      "phase": "committed",
+      "platform_instance_id": "evoremote-instance-1",
+      "policy_version": 1,
+      "ready_credential_id": "cred_a3462a9e7cf43e4834d8ce3f0caeb462",
+      "recovery_credential_id": null,
+      "review_origin": null,
+      "source_owner": {
+        "attempt_id": "evobuddy-attempt-1",
+        "execution_epoch": 1,
+        "kind": "local_runner",
+        "runner_id": "evobuddy-source-desktop"
+      },
+      "source_release": {
+        "manifest_digest": "sha256:420cd209a909feabb26edd4e7464842fcbba938ceccc2fad28249788bdd978d9",
+        "released_at_unix_ms": 1797924001849,
+        "source_epoch": 1,
+        "source_runner_id": "evobuddy-source-desktop",
+        "stop_proof_digest": "sha256:36aa94455c0ce5cf3a70898aab67ff6df79e26285df0e5d6258257305ba4ebbb"
+      },
+      "start_intent": {
+        "attempt_id": "evoremote-attempt-1",
+        "claimed_at_unix_ms": null,
+        "confirmed_at_unix_ms": null,
+        "execution_epoch": 2,
+        "intent_id": "intent_3110d600519139d956648487af1e1fa1",
+        "platform_instance_id": "evoremote-instance-1",
+        "runner_id": "evoremote-target-runner",
+        "start_state": "issued"
+      },
+      "state_version": 7,
+      "target_attempt_id": "evoremote-attempt-1",
+      "target_kind": "remote_runner",
+      "target_runner_id": "evoremote-target-runner",
+      "task_id": "task-e5-evidence-0001",
+      "tenant_id": "tenant-e5",
+      "updated_at_unix_ms": 1797924001863
+    }
+  },
+  "completed_at_unix_ms": 1797924001884
+}

@@ -28,6 +28,7 @@ pub enum TaskAction {
     ContinueSession,
     SaveToWorkspace,
     ShareTask,
+    Transfer,
     OpenWindow,
     OpenFolder,
     Cancel,
@@ -1055,6 +1056,7 @@ fn attach_task_menu(
     } else {
         window_group.push(("Open Folder", TaskAction::OpenFolder));
     }
+    window_group.push(("Transfer to Remote…", TaskAction::Transfer));
     groups.push(window_group);
     groups.push(vec![
         ("Cancel", TaskAction::Cancel),

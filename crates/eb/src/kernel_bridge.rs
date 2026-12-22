@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -178,6 +178,7 @@ struct Shared {
     adopted: Mutex<HashSet<String>>,
     review_resolutions: Mutex<Vec<ReviewResolution>>,
     next_token: AtomicU64,
+    pending_host_requests: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -281,7 +282,9 @@ impl Shared {
     }
 
     fn ask_host(&self, request: HostRequest) {
+        self.pending_host_requests.fetch_add(1, Ordering::SeqCst);
         if self.host_tx.send(request).is_err() {
+            self.pending_host_requests.fetch_sub(1, Ordering::SeqCst);
             eprintln!("kernel-bridge: the window is gone; the request stays unanswered");
         }
     }
@@ -360,6 +363,7 @@ impl KernelBridge {
             adopted: Mutex::new(adopted),
             review_resolutions: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(0),
+            pending_host_requests: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
 
@@ -519,9 +523,25 @@ impl KernelBridge {
         let rx = self.shared.host_rx.lock().unwrap();
         let mut out = Vec::new();
         while let Ok(request) = rx.try_recv() {
+            self.shared.pending_host_requests.fetch_sub(1, Ordering::SeqCst);
             out.push(request);
         }
         out
+    }
+
+    /// Durable kernel log cursor, for quiescence evidence.
+    pub fn latest_cursor(&self) -> u64 {
+        self.shared.kernel().latest_cursor().0
+    }
+
+    /// Host events produced by the pump but not yet drained into the UI.
+    pub fn buffered_event_count(&self) -> usize {
+        self.shared.events.lock().unwrap().len()
+    }
+
+    /// Kernel host requests handed to the window but not yet taken.
+    pub fn pending_host_requests(&self) -> usize {
+        self.shared.pending_host_requests.load(Ordering::SeqCst)
     }
 
     /// Kernel review verdicts that landed since the last call, in order.

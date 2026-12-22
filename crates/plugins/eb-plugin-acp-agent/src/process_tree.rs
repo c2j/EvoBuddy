@@ -13,6 +13,18 @@
 
 use std::process::Command;
 
+/// Verified stop report for one process tree, mapped by the host into
+/// transfer quiescence evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessStopReport {
+    pub root_pid: u32,
+    pub group_id: Option<u32>,
+    pub observed_pids: Vec<u32>,
+    pub alive_pids: Vec<u32>,
+    pub verified_stopped: bool,
+    pub detail: String,
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -50,6 +62,7 @@ mod imp {
         root_start: Option<u64>,
         pgid: i32,
         known: Mutex<HashMap<i32, Option<u64>>>,
+        observed: Mutex<Vec<i32>>,
         stop_tx: Mutex<Option<Sender<()>>>,
         tracker: Mutex<Option<JoinHandle<()>>>,
         terminated: AtomicBool,
@@ -83,6 +96,7 @@ mod imp {
                 root_start: process_start(root_pid),
                 pgid: root_pid,
                 known: Mutex::new(HashMap::new()),
+                observed: Mutex::new(if root_pid > 1 { vec![root_pid] } else { Vec::new() }),
                 stop_tx: Mutex::new(None),
                 tracker: Mutex::new(None),
                 terminated: AtomicBool::new(false),
@@ -112,6 +126,21 @@ mod imp {
             std::thread::sleep(Duration::from_millis(5));
             self.inner.signal(SIGKILL);
             self.inner.stop_tracking();
+        }
+
+        pub fn root_pid(&self) -> u32 {
+            self.inner.root_pid.max(0) as u32
+        }
+
+        pub fn group_id(&self) -> u32 {
+            self.inner.pgid.max(0) as u32
+        }
+
+        /// Force-kill the tree and verify every observed pid and the process
+        /// group are gone. The caller must reap the root child first: an
+        /// unreaped zombie still answers `kill(pid, 0)` until waited.
+        pub fn stop_and_verify(&self, timeout: Duration) -> ProcessStopReport {
+            self.inner.stop_and_verify(timeout)
         }
     }
 
@@ -211,11 +240,104 @@ mod imp {
             for (pid, start) in found {
                 known.insert(pid, start);
             }
+            {
+                let mut observed = self.observed.lock().unwrap();
+                for &pid in known.keys() {
+                    if pid > 1 && !observed.contains(&pid) && observed.len() < MAX_NODES {
+                        observed.push(pid);
+                    }
+                }
+            }
             known
                 .iter()
                 .filter(|(pid, start)| alive_same(**pid, **start))
                 .map(|(&pid, &start)| (pid, start))
                 .collect()
+        }
+    }
+
+    impl Inner {
+        fn stop_and_verify(&self, timeout: Duration) -> ProcessStopReport {
+            self.signal(SIGKILL);
+            std::thread::sleep(Duration::from_millis(5));
+            self.signal(SIGKILL);
+            let mut targets: Vec<(i32, Option<u64>)> = Vec::new();
+            if self.root_pid > 1 {
+                targets.push((self.root_pid, self.root_start));
+            }
+            {
+                let known = self.known.lock().unwrap();
+                for (&pid, &start) in known.iter() {
+                    if pid > 1 && !targets.iter().any(|(known_pid, _)| *known_pid == pid) {
+                        targets.push((pid, start));
+                    }
+                }
+            }
+            let observed: Vec<u32> = {
+                let mut observed = self.observed.lock().unwrap().clone();
+                if self.root_pid > 1 {
+                    observed.push(self.root_pid);
+                }
+                for (pid, _) in &targets {
+                    observed.push(*pid);
+                }
+                observed.retain(|pid| *pid > 1);
+                observed.sort_unstable();
+                observed.dedup();
+                observed.into_iter().map(|pid| pid as u32).collect()
+            };
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let mut alive: Vec<u32> = Vec::new();
+                for (pid, start) in &targets {
+                    if alive_same(*pid, *start) {
+                        let pid = *pid as u32;
+                        if !alive.contains(&pid) {
+                            alive.push(pid);
+                        }
+                    }
+                }
+                alive.sort_unstable();
+                let group_live = self.pgid > 1 && process_group_exists(self.pgid);
+                if alive.is_empty() && !group_live {
+                    let observed_count = observed.len();
+                    return ProcessStopReport {
+                        root_pid: self.root_pid.max(0) as u32,
+                        group_id: if self.pgid > 1 { Some(self.pgid as u32) } else { None },
+                        observed_pids: observed,
+                        alive_pids: Vec::new(),
+                        verified_stopped: true,
+                        detail: format!(
+                            "process tree {} (group {}) stopped; verified {} observed pid(s) and group empty",
+                            self.root_pid,
+                            self.pgid,
+                            observed_count
+                        ),
+                    };
+                }
+                if std::time::Instant::now() >= deadline {
+                    let detail = if group_live {
+                        format!(
+                            "process group {} still has live members after {:?}; alive pids {:?}",
+                            self.pgid, timeout, alive
+                        )
+                    } else {
+                        format!(
+                            "alive pids {:?} survived {:?} after SIGKILL",
+                            alive, timeout
+                        )
+                    };
+                    return ProcessStopReport {
+                        root_pid: self.root_pid.max(0) as u32,
+                        group_id: if self.pgid > 1 { Some(self.pgid as u32) } else { None },
+                        observed_pids: observed,
+                        alive_pids: alive,
+                        verified_stopped: false,
+                        detail,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -249,6 +371,53 @@ mod imp {
         match start {
             Some(expected) => process_start(pid) == Some(expected),
             None => true,
+        }
+    }
+
+    fn process_group_exists(pgid: i32) -> bool {
+        if unsafe { killpg(pgid, 0) } != 0 {
+            // EPERM means the group exists but belongs to another user: fail
+            // closed. ESRCH is the only proof of absence.
+            return std::io::Error::last_os_error().raw_os_error() == Some(1);
+        }
+        // Containers whose PID 1 does not reap can keep zombies in the group;
+        // a zombie is stopped, so on Linux look for non-zombie members.
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(pid) = name.to_str().and_then(|value| value.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                        continue;
+                    };
+                    let Some(close) = stat.rfind(')') else {
+                        continue;
+                    };
+                    let mut fields = stat[close + 1..].split_whitespace();
+                    let Some(state) = fields.next() else {
+                        continue;
+                    };
+                    let Some(_ppid) = fields.next() else {
+                        continue;
+                    };
+                    let Some(pgrp) = fields.next().and_then(|value| value.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    if pgrp == pgid && state != "Z" {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
         }
     }
 
@@ -428,6 +597,29 @@ mod imp {
                 }
             }
         }
+
+        pub fn root_pid(&self) -> u32 {
+            0
+        }
+
+        pub fn group_id(&self) -> u32 {
+            0
+        }
+
+        /// Windows has no verified stop-evidence path yet; fail closed rather
+        /// than claiming the job is gone without checking.
+        pub fn stop_and_verify(&self, _timeout: std::time::Duration) -> ProcessStopReport {
+            self.terminate();
+            ProcessStopReport {
+                root_pid: 0,
+                group_id: None,
+                observed_pids: Vec::new(),
+                alive_pids: Vec::new(),
+                verified_stopped: false,
+                detail: "verified process-tree stop evidence is not implemented on Windows"
+                    .to_string(),
+            }
+        }
     }
 
     unsafe fn attach_job(pid: u32) -> Option<usize> {
@@ -481,6 +673,26 @@ mod imp {
         pub fn send_kill(&self) {}
 
         pub fn terminate(&self) {}
+
+        pub fn root_pid(&self) -> u32 {
+            0
+        }
+
+        pub fn group_id(&self) -> u32 {
+            0
+        }
+
+        pub fn stop_and_verify(&self, _timeout: std::time::Duration) -> ProcessStopReport {
+            ProcessStopReport {
+                root_pid: 0,
+                group_id: None,
+                observed_pids: Vec::new(),
+                alive_pids: Vec::new(),
+                verified_stopped: false,
+                detail: "verified process-tree stop evidence is unavailable on this platform"
+                    .to_string(),
+            }
+        }
     }
 }
 

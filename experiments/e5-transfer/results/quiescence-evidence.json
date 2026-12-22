@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "task_id": "task-e5-evidence-0001",
+  "migration_id": "migration-e5-evidence-0001",
+  "execution_id": "exec-e5-evidence-0001",
+  "workspace_root": "/private/tmp/evobuddy-e5-e2e/workspace",
+  "captured_at_unix_ms": 1797924001697,
+  "in_flight_turns": 0,
+  "flush": {
+    "state_saved": true,
+    "state_path": "/tmp/evobuddy-e5-e2e/state/tasks.json",
+    "state_sha256": "sha256:93b8daa1ac3bfd1a17c5c071c22521119c47ce7a9cbbb0c8c961ac20d92321c0",
+    "kernel_cursor": 1,
+    "kernel_events_flushed": true,
+    "pending_host_requests": 0,
+    "detail": "in-flight turns=0; host state saved and hashed; kernel event buffer drained at cursor 1; pending host requests=0"
+  },
+  "acp_processes": [],
+  "managed_processes": [
+    {
+      "root_pid": 27476,
+      "group_id": 27476,
+      "observed_pids": [
+        27476
+      ],
+      "alive_pids": [],
+      "verified_stopped": true,
+      "detail": "managed process 'transfer-harness-child-tree' pid 27476 (group Some(27476)) stopped and verified gone"
+    }
+  ],
+  "all_processes_stopped": true,
+  "external_writers": {
+    "platform": "macos",
+    "supported": true,
+    "checked": true,
+    "active_writers": [],
+    "detail": "lsof -nP -F pcfan +D /private/tmp/evobuddy-e5-e2e/workspace completed (write/update handles checked)"
+  }
+}

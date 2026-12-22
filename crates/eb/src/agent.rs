@@ -470,6 +470,9 @@ pub struct Runner {
     /// One timer drains every active stream; starting another timer per
     /// submit would double-drain the same streams.
     polling: Cell<bool>,
+    /// Set while a one-click transfer owns the source: new turns, scheduled
+    /// dispatches and guards are refused until the transfer finishes.
+    transfer_active: Cell<bool>,
     window: gtk::ApplicationWindow,
     permission_anchor: RefCell<Option<gtk::Widget>>,
     /// Window-level anchor used when the composer's anchor is unmapped, as it
@@ -587,6 +590,7 @@ impl Runner {
             bridge,
             active: RefCell::new(Vec::new()),
             polling: Cell::new(false),
+            transfer_active: Cell::new(false),
             window,
             permission_anchor: RefCell::new(None),
             permission_fallback_anchor: RefCell::new(None),
@@ -661,6 +665,9 @@ impl Runner {
     }
 
     fn submit_inner(self: &Rc<Self>, text: String, force_new_task: bool) {
+        if self.transfer_active.get() {
+            return;
+        }
         if std::env::var_os("EB_DEBUG").is_some() {
             eprintln!("runner: submit start {:?}", std::thread::current().id());
         }
@@ -709,6 +716,9 @@ impl Runner {
     /// A dispatched plan item does not move the open route. Its tool calls are
     /// pre-approved because the user already approved the plan item.
     fn launch_turn(self: &Rc<Self>, task: usize, text: String) {
+        if self.transfer_active.get() {
+            return;
+        }
         let dispatched = self
             .store
             .borrow()
@@ -1159,6 +1169,9 @@ impl Runner {
     /// is free. ACP has a single session, so a dispatched turn waits while any
     /// ACP turn — including the user's — is still running.
     pub fn pump_dispatches(self: &Rc<Self>) {
+        if self.transfer_active.get() {
+            return;
+        }
         let mut created = false;
         for item in crate::schedule::dispatch_queue() {
             let exists = self
@@ -1642,6 +1655,70 @@ impl Runner {
     pub fn is_busy(&self) -> bool {
         !self.active.borrow().is_empty()
     }
+
+    /// Claim the source for a one-click transfer. Fails closed while any turn
+    /// is still in flight, and blocks new turns until [`Self::end_transfer`].
+    pub fn begin_transfer(self: &Rc<Self>) -> Result<(), String> {
+        if self.transfer_active.get() {
+            return Err("a transfer is already in progress".into());
+        }
+        self.drain();
+        let in_flight = self.active.borrow().len();
+        if in_flight != 0 {
+            return Err(format!(
+                "{in_flight} turn(s) still in flight; stop the running turn before transferring"
+            ));
+        }
+        self.transfer_active.set(true);
+        Ok(())
+    }
+
+    pub fn end_transfer(&self) {
+        self.transfer_active.set(false);
+    }
+
+    pub fn is_transfer_active(&self) -> bool {
+        self.transfer_active.get()
+    }
+
+    /// Flush persisted state and capture the host-side half of the quiescence
+    /// evidence. Refuses to claim a flush while events or host requests are
+    /// still buffered, or while a turn is in flight.
+    pub fn transfer_flush_evidence(&self) -> Result<eb_transfer::FlushEvidence, String> {
+        if !self.transfer_active.get() {
+            return Err("transfer guard is not held".into());
+        }
+        let in_flight = self.active.borrow().len();
+        if in_flight != 0 {
+            return Err(format!("{in_flight} turn(s) still in flight during flush"));
+        }
+        let saved = crate::state::save_checked(&self.store)?;
+        let buffered = self.bridge.buffered_event_count();
+        if buffered != 0 {
+            return Err(format!(
+                "{buffered} kernel event(s) are still buffered; source is not quiescent"
+            ));
+        }
+        let pending = self.bridge.pending_host_requests();
+        if pending != 0 {
+            return Err(format!(
+                "{pending} host request(s) are still pending; answer or cancel them first"
+            ));
+        }
+        let cursor = self.bridge.latest_cursor();
+        Ok(eb_transfer::FlushEvidence {
+            state_saved: true,
+            state_path: saved.state_path,
+            state_sha256: saved.state_sha256,
+            kernel_cursor: cursor,
+            kernel_events_flushed: true,
+            pending_host_requests: 0,
+            detail: format!(
+                "in-flight turns=0; host state saved and hashed; kernel event buffer drained at cursor {cursor}; pending host requests=0"
+            ),
+        })
+    }
+
 
     /// Apply one agent event. An `Artifact` is a file report only: it must
     /// not clear the Read/tool preview or the shared WebView stack — the

@@ -2387,6 +2387,12 @@ pub fn finish(views: &Rc<Views>, store: &Store) {
 }
 
 impl Views {
+    /// Dispatch a task menu action through the same closure the sidebar menu
+    /// uses. Exposed for the transfer harness's one-click trigger.
+    pub fn run_task_action(&self, action: crate::sidebar::TaskAction, index: usize) {
+        (self.task_action)(action, index);
+    }
+
     /// The pane mounted for a plugin id. Cloned out so a repaint never holds a
     /// borrow of the table across a GTK call that could re-enter it.
     fn pane(&self, id: &str) -> Option<Rc<WorkbenchPane>> {

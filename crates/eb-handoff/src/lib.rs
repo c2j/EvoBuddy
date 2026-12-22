@@ -594,44 +594,9 @@ pub(crate) fn metadata_nlink(metadata: &Metadata) -> u64 {
     }
 }
 
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+#[cfg(unix)]
 pub(crate) fn open_flags() -> i32 {
-    // O_NONBLOCK | O_NOFOLLOW
-    0o4000 | 0o400000
-}
-
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    )
-))]
-pub(crate) fn open_flags() -> i32 {
-    // O_NONBLOCK | O_NOFOLLOW
-    0x0004 | 0x0100
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-pub(crate) fn open_flags() -> i32 {
-    // Unknown unix flavour: fall back to the descriptor identity check alone.
-    0
+    libc::O_NONBLOCK | libc::O_NOFOLLOW
 }
 
 /// Opens the source without following a symlink and without blocking on a FIFO

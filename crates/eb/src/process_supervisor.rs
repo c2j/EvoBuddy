@@ -71,6 +71,11 @@ pub fn shutdown_active() {
     }
 }
 
+/// The supervisor mounted by the running host, for transfer quiescence.
+pub fn active() -> Option<Arc<HostSupervisor>> {
+    ACTIVE.get().cloned()
+}
+
 impl HostSupervisor {
     pub fn new() -> Arc<Self> {
         let supervisor = Arc::new(Self {
@@ -245,6 +250,73 @@ impl ProcessSupervisor for HostSupervisor {
 }
 
 impl HostSupervisor {
+    /// Stop every managed child and return verified stop evidence. Fails
+    /// closed if any root pid or process group survives the stop deadline.
+    pub fn quiesce_all(&self) -> Result<Vec<eb_transfer::ProcessStopEvidence>, String> {
+        let snapshot: Vec<(ManagedPid, u32, Option<u64>, String)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .children
+                .iter()
+                .map(|(id, entry)| {
+                    let root = entry
+                        .child
+                        .lock()
+                        .map(|child| child.id())
+                        .unwrap_or(0);
+                    let group = *entry.group.lock().unwrap();
+                    (*id, root, group, entry.name.clone())
+                })
+                .collect()
+        };
+        #[cfg(not(unix))]
+        if !snapshot.is_empty() {
+            return Err(
+                "verified managed-process stop evidence is not implemented on this platform"
+                    .to_string(),
+            );
+        }
+        let mut reports = Vec::new();
+        for (id, root_pid, group, name) in snapshot {
+            #[cfg(unix)]
+            self.stop_managed(id)?;
+            #[cfg(unix)]
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    let pid_alive = root_pid != 0 && pid_exists(root_pid as i32);
+                    let group_alive = group
+                        .map(|pgid| process_group_alive(pgid))
+                        .unwrap_or(false);
+                    if !pid_alive && !group_alive {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "managed process '{name}' pid {root_pid} group {group:?} did not stop: pid_alive={pid_alive} group_alive={group_alive}"
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                reports.push(eb_transfer::ProcessStopEvidence {
+                    root_pid,
+                    group_id: group.map(|pgid| pgid as u32),
+                    observed_pids: if root_pid != 0 { vec![root_pid] } else { Vec::new() },
+                    alive_pids: Vec::new(),
+                    verified_stopped: true,
+                    detail: format!(
+                        "managed process '{name}' pid {root_pid} (group {:?}) stopped and verified gone",
+                        group
+                    ),
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = (id, root_pid, group, name);
+        }
+        reports.sort_by_key(|report| report.root_pid);
+        Ok(reports)
+    }
+
     fn wait_quiet(&self, pid: ManagedPid, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -424,6 +496,62 @@ fn register_group(child: &Child, kill_on_exit: bool) -> Option<u64> {
 
 /// Kill the whole group/job. Falls back to nothing when no group was
 /// registered; `stop_managed` still kills the direct child.
+#[cfg(unix)]
+fn pid_exists(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    // ESRCH is the only proof of absence; EPERM still means it exists.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: u64) -> bool {
+    if unsafe { libc::killpg(pgid as i32, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    // Containers whose PID 1 does not reap leave zombies; a zombie is stopped
+    // and not a running writer, so on Linux look past them.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name.to_str().and_then(|value| value.parse::<i32>().ok()) else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                let Some(close) = stat.rfind(')') else {
+                    continue;
+                };
+                let mut fields = stat[close + 1..].split_whitespace();
+                let Some(state) = fields.next() else {
+                    continue;
+                };
+                let Some(_ppid) = fields.next() else {
+                    continue;
+                };
+                let Some(pgrp) = fields.next().and_then(|value| value.parse::<i32>().ok()) else {
+                    continue;
+                };
+                if pgrp == pgid as i32 && state != "Z" {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn cascade_kill(group: Option<u64>) {
     #[cfg(unix)]
     if let Some(pgid) = group {
@@ -933,5 +1061,39 @@ mod tests {
         assert_eq!(supervisor.list_managed("test").len(), 3);
         supervisor.shutdown();
         assert!(supervisor.list_managed("test").is_empty());
+    }
+
+    #[test]
+    fn quiesce_all_stops_child_and_grandchild_group_and_verifies_gone() {
+        let supervisor = HostSupervisor::new();
+        assert!(supervisor.quiesce_all().unwrap().is_empty());
+        let pid = supervisor
+            .spawn_managed(
+                "test",
+                spec(
+                    "/bin/sh",
+                    vec!["-c".into(), "sleep 300 & sleep 300 & wait".into()],
+                ),
+            )
+            .unwrap();
+        let root_pid = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .and_then(|entry| entry.child.lock().ok().map(|child| child.id()))
+            .expect("registered");
+        let reports = supervisor.quiesce_all().unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.root_pid, root_pid);
+        assert_eq!(report.group_id, Some(root_pid));
+        assert_eq!(report.alive_pids, Vec::<u32>::new());
+        assert!(report.verified_stopped);
+        assert!(report.detail.contains("stopped and verified gone"));
+        assert!(supervisor.list_managed("test").is_empty());
+        assert!(!pid_exists(root_pid as i32));
+        assert!(!process_group_alive(root_pid as u64));
     }
 }

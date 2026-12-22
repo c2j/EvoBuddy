@@ -1,0 +1,31 @@
+mutation-2: skip alive_pids and verified_stopped checks in ProcessStopEvidence::validate (crates/eb-transfer/src/evidence.rs)
+before_sha256: df48ee1c2cbebcca2dbbe80024c9031ef5065ac900b971f36f2decb71c30ff7f
+mutated_sha256: 2ae1bfcab59b1d668fdc01b7e31c75281b46c5a265f193a59281bcad03f8a905
+restored_sha256: df48ee1c2cbebcca2dbbe80024c9031ef5065ac900b971f36f2decb71c30ff7f
+primitive_test_exit_status: 101 (expected non-zero)
+flow_test_exit_status: 0 (expected zero: flow fixture uses valid evidence)
+--- primitive test output ---
+
+running 1 test
+quiescence_evidence_validation_and_disk_probes --- FAILED
+
+failures:
+
+---- quiescence_evidence_validation_and_disk_probes stdout ----
+
+thread 'quiescence_evidence_validation_and_disk_probes' (3706172) panicked at crates/eb-transfer/tests/primitives.rs:319:5:
+assertion failed: bad.validate().is_err()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    quiescence_evidence_validation_and_disk_probes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p eb-transfer --test primitives`
+--- flow test output tail ---
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.21s

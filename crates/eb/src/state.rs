@@ -61,11 +61,55 @@ fn task_json(task: &Task) -> serde_json::Value {
     })
 }
 
-pub fn save(store: &Store) {
-    save_to(store, &path(), &workspaces_path());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveEvidence {
+    pub state_path: String,
+    pub state_sha256: String,
 }
 
+pub fn save(store: &Store) {
+    if let Err(error) = save_to_checked(store, &path(), &workspaces_path()) {
+        eprintln!("[evobuddy] could not save state: {error}");
+    }
+}
+
+/// Save the store and return the on-disk state file plus its SHA-256, so a
+/// transfer can prove the flushed state matches disk.
+pub fn save_checked(store: &Store) -> Result<SaveEvidence, String> {
+    save_checked_to(store, &path(), &workspaces_path())
+}
+
+fn save_checked_to(
+    store: &Store,
+    task_path: &Path,
+    workspace_path: &Path,
+) -> Result<SaveEvidence, String> {
+    save_to_checked(store, task_path, workspace_path)?;
+    let bytes = std::fs::read(task_path)
+        .map_err(|error| format!("could not reread {}: {error}", task_path.display()))?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(SaveEvidence {
+        state_path: task_path.to_string_lossy().into_owned(),
+        state_sha256: format!("sha256:{hex}"),
+    })
+}
+
+#[cfg(test)]
 fn save_to(store: &Store, task_path: &Path, workspaces_path: &Path) {
+    let _ = save_to_checked(store, task_path, workspaces_path);
+}
+
+fn save_to_checked(
+    store: &Store,
+    task_path: &Path,
+    workspaces_path: &Path,
+) -> Result<(), String> {
     let app = store.borrow();
     let tasks: Vec<_> = app.tasks.iter().map(task_json).collect();
     let workspaces = serde_json::to_value(&app.workspaces).unwrap_or_default();
@@ -74,15 +118,13 @@ fn save_to(store: &Store, task_path: &Path, workspaces_path: &Path) {
     let task_bytes = serde_json::to_vec_pretty(&tasks).unwrap_or_else(|_| b"[]".to_vec());
     let workspace_bytes =
         serde_json::to_vec_pretty(&workspaces).unwrap_or_else(|_| b"[]".to_vec());
-    if let Err(error) = write_atomic(task_path, &task_bytes) {
-        eprintln!("[evobuddy] could not save {}: {error}", task_path.display());
-    }
-    if let Err(error) = write_atomic(workspaces_path, &workspace_bytes) {
-        eprintln!(
-            "[evobuddy] could not save {}: {error}",
-            workspaces_path.display()
-        );
-    }
+    write_atomic(task_path, &task_bytes).map_err(|error| {
+        format!("could not save {}: {error}", task_path.display())
+    })?;
+    write_atomic(workspaces_path, &workspace_bytes).map_err(|error| {
+        format!("could not save {}: {error}", workspaces_path.display())
+    })?;
+    Ok(())
 }
 
 /// Write `bytes` to `path` through a same-directory temporary file so a crash
@@ -831,6 +873,32 @@ mod tests {
         );
         let loaded = load_readable_from(&task_path, &workspaces_path).unwrap();
         assert_eq!(loaded.tasks[0].title, "already saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_checked_reports_the_exact_flushed_state_digest() {
+        let dir = temp_dir("checked-save");
+        let task_path = dir.join("tasks.json");
+        let workspaces_path = dir.join("workspaces.json");
+        let mut app = crate::model::App::new();
+        let index = app.begin_task("flushed before transfer").unwrap();
+        app.tasks[index].adopted = true;
+        let store = crate::model::store(app);
+        let evidence = save_checked_to(&store, &task_path, &workspaces_path).unwrap();
+        assert_eq!(evidence.state_path, task_path.to_string_lossy());
+        let bytes = std::fs::read(&task_path).unwrap();
+        use sha2::{Digest, Sha256};
+        let actual = format!("sha256:{:x}", Sha256::digest(&bytes));
+        assert_eq!(evidence.state_sha256, actual);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed[0]["title"], "flushed before transfer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&task_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "flushed state must stay private");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

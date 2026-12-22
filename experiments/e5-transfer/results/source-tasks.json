@@ -1,0 +1,79 @@
+[
+  {
+    "title": "E5 one-click handoff evidence",
+    "session_id": null,
+    "acp_session_id": "ses_e5_source_0001",
+    "workspace_id": "ws-e5",
+    "last_workspace_id": "ws-e5",
+    "agent_route": null,
+    "last_route": null,
+    "expert": null,
+    "skills": null,
+    "context_seeded": true,
+    "updated_at": 1797923999,
+    "pinned": false,
+    "archived": false,
+    "failure_unseen": false,
+    "unread": false,
+    "origin": null,
+    "plan_item_id": null,
+    "dispatch_queued": false,
+    "adopted": true,
+    "cross_workspace": false,
+    "turns": [
+      {
+        "User": {
+          "text": "Prepare the release handoff for this workspace.",
+          "time": "12:00"
+        }
+      },
+      {
+        "Agent": {
+          "name": "EvoBuddy",
+          "status": "Finished",
+          "blocks": [
+            {
+              "Text": "I created the source workspace notes and verified the plan."
+            },
+            {
+              "Tool": {
+                "status": "done",
+                "primary": "fs.write",
+                "detail": "README.md",
+                "path": "README.md"
+              }
+            },
+            {
+              "Exec": {
+                "command": "printf 'handoff-ready\\n'",
+                "output": "handoff-ready\n",
+                "exit_code": 0
+              }
+            },
+            {
+              "Plan": {
+                "entries": [
+                  {
+                    "content": "Collect source quiescence evidence",
+                    "status": "done"
+                  },
+                  {
+                    "content": "Pack under capture_id barrier",
+                    "status": "done"
+                  },
+                  {
+                    "content": "Fence source and upload to Controller",
+                    "status": "done"
+                  }
+                ]
+              }
+            }
+          ],
+          "streaming": false,
+          "time": 1797923999,
+          "interrupted": false
+        }
+      }
+    ]
+  }
+]

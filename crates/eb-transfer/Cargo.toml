@@ -1,0 +1,17 @@
+[package]
+name = "eb-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "E5 one-click transfer: source quiescence, fence, handoff packaging, Controller client and orchestration"
+
+[dependencies]
+eb-handoff = { path = "../eb-handoff" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
