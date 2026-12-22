@@ -13,7 +13,7 @@
 2. **终端与进程树冻结能力已实证（真实 `eb-plugin-acp-agent`，7/7）**：终端命令可等待退出并收集退出码（`echo freeze-wait-ok; exit 7` -> 输出与 `exitCode: 7`）、可 `terminal/kill`（`signal: "9"`）；`ProcessTree` 对进程组内后代与 `setsid` 逃逸后代均给出停止证据（独立 `kill(pid, 0)` 复核全部消失）；缺失进程树清理的变异会使探针变红（§4、§8）。
 3. **文件与网络在途操作不可证明停止，只能进入 unknown-effect review**：`eb-plugin-acp-agent` 暴露同步 `fs/write_text_file` / `fs/read_text_file` 与终端处理器，但**没有文件或网络操作的 pause/cancel/rollback API**。探针实测：发送方在收到回复前死亡后，90,112 字节文件写入仍落地；网络请求发送方被 SIGKILL 后，远端在 0.5 s 延迟后仍提交 61,440 字节效果且无 ack 被观察。结论按 docs/14 诚实声明纪律：**不能宣称“副作用写零增量”**（§4、§5）。
 4. **层①准入保证预演通过（独立协议探针）**：Controller 在 `t0` 被 SIGKILL，Runner 观察 EOF 后在 `t0+10s` 进入冻结；负载以 0.2 s 间隔从 `t0` 前 1 s 持续到 `t0+12.2s`：共 65 次请求，54 次受理（其中 `t0..t0+10s` 区间内 49 次，按受理处置并记录）、边界后 11 次全部拒绝且 11 条拒绝记录持久化并与响应一致、边界后副作用 0 次、观察到的冻结延迟 10.0 s（§5）。
-5. **Mars 三重启形态持久 fence 通过 12/12**：Mars 真机（Linux 6.8.0-149-generic x86_64，ext4，Docker 29.10.2，权威 SQLite 存储在主机 ext4 bind mount）依次完成 ① 守护进程 kill -9 重启、② Runner 进程 kill -9 重启、③ 容器级整机重启（`docker kill` + `docker start`）；每次恢复后重放旧 epoch 凭据/启动消息/写请求全部拒绝（403 `epoch_fenced`）且不复活旧 writer；commit 回复丢失场景下旧远端 `POST /v1/epoch/unfreeze` 返回 404 并落审计，旧写/旧启动均被拒；权威 DB 跨重启保留 epoch1 `fenced`、epoch2 `active`、7 条拒绝审计与 stop proof（§6，`results/mars/fence/`）。
+5. **容器版三重启形态持久 fence 通过 12/12（Owner 授权替代验证）**：在 Docker 容器编排环境（采集环境记录：Linux 6.8.0-149-generic x86_64，ext4，Docker 29.10.2，权威 SQLite 存储在主机 ext4 bind mount）依次完成 ① 守护进程 kill -9 重启、② Runner 进程 kill -9 重启、③ 容器级整机重启（`docker kill` + `docker start`）；每次恢复后重放旧 epoch 凭据/启动消息/写请求全部拒绝（403 `epoch_fenced`）且不复活旧 writer；commit 回复丢失场景下旧远端 `POST /v1/epoch/unfreeze` 返回 404 并落审计，旧写/旧启动均被拒；权威 DB 跨重启保留 epoch1 `fenced`、epoch2 `active`、7 条拒绝审计与 stop proof（§6，`results/mars/fence/`）。覆盖边界：容器重启=进程级语义+卷持久化；**宿主内核级重启语义仍属 Mars-only 原生 mainline 回填（待 Mars 上电）**，两套证据并存（§6.5、§10）。
 6. **Mars 出口白名单坏端口探针通过 7/7**：在 Mars 未提权网络命名空间（`unshare -rn`）内按假包 `policy.json` 装载真实 netfilter 规则（默认 `OUTPUT DROP`、允许列表按 host/protocol/port 精确放行）：允许目标成功；白名单外域名、白名单域名未授权端口、白名单域名未授权协议、默认拒绝未匹配目标四类请求全部被实际拒绝（规则/策略计数器增量各 1、trap 服务器命中 0、客户端 errno/超时记录），并各生成一条拒绝记录（§7，`results/mars/egress/`）。
 7. **变异验证 2/2**：关闭进程树清理 -> 冻结探针 `process_tree_stop_evidence_all_children_gone` 变红；绕过审批 gate -> gate 探针 7 项变红；两处产品文件均按原字节恢复且 `git diff` 为空（§8）。
 
@@ -126,11 +126,13 @@
 
 **诚实声明（对齐 docs/14）**：当前 `eb-plugin-acp-agent` profile 无法证明已发起的文件与网络操作实际写入已停止；因此本 spike 的结论只能是“**新副作用派发已冻结（10 s 边界）+ 在途效果待 unknown-effect review**”，不是“副作用写零增量”。
 
-## 6. Mars 三重启形态持久 fence 实证
+## 6. 三重启形态持久 fence 实证（容器版证据，Owner 授权替代）
 
 证据目录：`results/mars/fence/`（主结果 `fence_probe_results.json`，12 checks，0 failed，`passed=true`；主机日志 `daemon.log`、`runner-events.log`、`daemon_instance.json`、`runner_info.json`、`environment.json`、`fence_db_rows.json`、`orchestrator.exit`=0、`orchestrator.log`）。说明：`container_inspect.json` 在容器 `rm` 后归档仅 3 字节；完整 `inspect_before`/`inspect_stopped`/`inspect_after` 已保存在主结果 `phases.form3_server_container_restart` 中。
 
-### 6.1 Mars 实测环境
+**覆盖边界（Owner 授权替代口径）**：本目录证据为容器版三重启形态探针证据，重启覆盖范围为**容器重启=进程级语义+卷持久化**；宿主内核级重启语义（内核/文件系统缓存、开机引导与服务拉起、VM 快照恢复等）仍属 **Mars-only**，由 Mars 上电后的 native mainline 复跑回填（不取消；两套证据并存，见 §6.5）。
+
+### 6.1 证据采集环境（容器版）
 
 来自 `fence_probe_results.json` 的 `environment`：
 
@@ -166,6 +168,18 @@
 - `writers`: `writer-e1`（epoch1）为 `fenced`；`writer-e2`、`writer-e2-r2` 为 `superseded`；唯一 active 为 `writer-e2-r3`（epoch2）。不存在被复活的 epoch1 writer。
 - `rejection_audit_count=7`：包含所有恢复形态后的旧写/旧启动拒绝审计（`write_rejected` 3 条 + `start_rejected` 3 条 + 迁移丢失回复后的 `write_rejected` 1 条，连同 `request_rejected` unknown_endpoint id 5 落库；完整审计见 `results/mars/fence/fence_db_rows.json` 与主结果各 phase）。旧写未插入新 effect。
 - 主机日志归档：`daemon.log`（5868 字节，41 行）、`runner-events.log`（3539 字节）记录 daemon 启动与 Runner 拒接/重启事件；主结果 203,532 字节含所有请求响应与各 phase 快照。
+
+### 6.5 重启等效覆盖边界与两套证据并存
+
+| 重启形态/核对项 | 容器版证据覆盖范围（已完成，Owner 授权替代） | 不覆盖、仍属 Mars-only 原生 mainline 回填 |
+|---|---|---|
+| ① 守护进程 `kill -9` 重启 | 容器内 daemon 进程杀灭与重启；权威存储经主机 bind mount 卷持久化；旧 writer 不复活（进程级语义 + 卷持久化） | 宿主内核级重启语境下的进程/服务拉起与卷持久化复核（Mars 上电后复跑） |
+| ② Runner 进程 `kill -9` 重启 | 容器内 Runner 进程杀灭与重启；当前 epoch 新 writer 接管、旧 writer fence（进程级语义 + 卷持久化） | 同上 native mainline 复跑 |
+| ③ 服务器重启 | 容器级整机重启（`docker kill` + `docker start`）：容器内控制面/Runner 全内存态丢失 + 主机 ext4 bind mount 卷持久化 | **宿主内核级重启语义**（内核/文件系统缓存、开机引导、服务拉起、VM 快照恢复等）——容器证据不能证明，仍属 Mars-only |
+
+- 结论口径：容器版证据可证明“进程级全内存态丢失 + 卷持久化 fence 不依赖进程内存”，不得表述为已证明宿主内核级重启语义。
+- 两套证据并存：现有容器版归档保留不覆盖；Mars 上电并恢复回归后，按 `deployment-checklist.md` §3 复跑 native mainline 三重启形态，单独归档并在报告注明其覆盖宿主内核级重启语义；**native mainline 复跑不取消**。
+- blocked 标注升级为：**「容器证据已完成（Owner 授权替代），原生 mainline 回填待 Mars 上电」**（详见 §10 与部署清单 §7）。
 
 ## 7. Mars 出口白名单坏端口探针
 
@@ -220,12 +234,13 @@
 
 说明：本机是 macOS；按 AGENTS.md 第 8 条，文件系统平台语义以 Linux CI 为裁判。本次提交不改产品代码/不碰 `eb-kernel` wire schema；建议合并前在 Linux CI 复跑同一回归（本 spike 未把本地 macOS 结果冒充 Linux CI 结果）。
 
-## 10. Mars 离线阻塞标注与环境准入记录
+## 10. 阻塞标注、Owner 授权替代验证与 Mars 原生 mainline 回填
 
-- 任务期间 Mars 曾离线（Coordinator 决策方案 (a)）：先在本地 Linux 容器取得初步证据，并按决策要求在部署清单/验收记录中显式保留 Mars 三重启形态 blocked（原因：Mars 离线；解锁路径：Mars 恢复后真机补测），不以两形态或本地结果静默替代三形态。
-- 随后 Mars 恢复在线，已在 Mars 真机完成补测：fence 12/12（`results/mars/fence/`）与 egress 7/7（`results/mars/egress/`）均为真机原生 mainline 证据，Mars 临时目录/容器已按固定路径清理并核验（`MARS_CLEANED` / `MARS_EGRESS_CLEANED`）。
-- **blocked 标注当前处置**：补测完成已解除“Mars 离线导致无法执行”的阻塞原因；是否从验收门移除 blocked 标注由 Coordinator/Owner 按验收门流程评估（Owner 同时在评估 WOL/定时开机，Mars 可能规律性离线）。本报告不自行宣称标注已移除，仅提供解除阻塞所需真机证据与固定编排（见 `deployment-checklist.md`）。
-- 环境准入事实（本次 Mars 实跑）：Linux 6.8.0-149-generic mainline、ext4 `/dev/nvme0n1p2`、Docker 29.10.2、镜像 `evoremote-rust:bookworm`（id `sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7`）、`unshare -rn` 与 iptables 1.8.7 可用；生产前仍需按 docs/14 M2 gate 固定签名/SBOM 镜像与真实 DNS/出口策略。
+- 阻塞历史：任务期间 Mars 离线，三重启形态无法在原生 mainline 完成；按 Coordinator 方案 (a) 保留阻塞标注（原因：Mars 离线；解锁路径：Mars 上电后 native mainline 复跑），未静默降级为两形态。
+- Owner 授权替代：容器版三重启形态探针证据已完成并获 Owner 认可为替代验证——fence 12/12（`results/mars/fence/`）。同批归档的 egress 7/7（`results/mars/egress/`，坏端口/未列域/默认拒绝）为 Mars 主机网络命名空间（`unshare -rn`）实测证据，与 fence 容器版证据分别归档。按 §6.5 与部署清单的重启等效范围表，容器重启仅覆盖**进程级语义+卷持久化**；**宿主内核级重启语义仍属 Mars-only**，不由容器证据替代。
+- **blocked 标注（已升级）**：**「容器证据已完成（Owner 授权替代），原生 mainline 回填待 Mars 上电」**。本报告与部署清单按此口径记录，不再将容器版证据表述为原生 mainline 证据，也不自行宣布标注移除。
+- 两套证据并存与后续回填：现有容器版归档保留不覆盖；Mars 上电并恢复回归后，native mainline 复跑不取消，按 `deployment-checklist.md` §3 固定编排执行三重启形态并单独归档，报告注明两套证据各自的覆盖范围（容器版=进程级语义+卷持久化；native mainline=补宿主内核级重启语义）。
+- 环境准入事实：fence 容器版采集环境为 Linux 6.8.0-149-generic、ext4 `/dev/nvme0n1p2`、Docker 29.10.2、镜像 `evoremote-rust:bookworm`（id `sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7`）；egress 探针在 Mars 主机 `unshare -rn` netns 实测（kernel 6.8.0-149-generic、Python 3.10.12、iptables 1.8.7，详见 §7）；Mars 上电后 native mainline 三重启形态复跑时需再次复核原生 mainline 环境准入；生产前仍需按 docs/14 M2 gate 固定签名/SBOM 镜像与真实 DNS/出口策略。
 
 ## 11. 复现与清理
 
@@ -241,7 +256,7 @@ python3 experiments/e4-spike/probes/layer2_inflight_network.py --out experiments
 python3 experiments/e4-spike/probes/run_mutations.py
 ```
 
-Mars 探针在部署清单固定路径下执行；本次实跑归档位于 `results/mars/fence/` 与 `results/mars/egress/`。临时目录清理：所有 Python/Rust 探针使用私有 0700 临时目录并在结束时删除；本机遗留 `/tmp/evoremote-e4-spike-local`、`/tmp/e4-m1-debug.json`、`/tmp/e4-freeze-rerun.err` 与探针 `target/` 已在提交前按固定路径删除，不进入版本库。Mars 清理使用固定路径（见部署清单）。
+容器版探针按部署清单固定路径执行；现有归档位于 `results/mars/fence/`（容器版三重启证据，Owner 授权替代，覆盖边界见 §6.5/§10）与 `results/mars/egress/`（Mars 主机 netns 出口白名单证据）。Mars 上电后 native mainline 复跑按部署清单执行，归档单独保存不覆盖现有归档证据。临时目录清理：所有 Python/Rust 探针使用私有 0700 临时目录并在结束时删除；本机遗留 `/tmp/evoremote-e4-spike-local`、`/tmp/e4-m1-debug.json`、`/tmp/e4-freeze-rerun.err` 与探针 `target/` 已在提交前按固定路径删除，不进入版本库。Mars 清理使用固定路径（见部署清单）。
 
 ## 12. 证据索引
 
@@ -250,7 +265,7 @@ Mars 探针在部署清单固定路径下执行；本次实跑归档位于 `resu
 - `results/layer1_freeze_probe.json` — 10 s 失联边界持续负载 6 checks。
 - `results/layer2_inflight_network.json` — 网络在途未知效果 4 checks。
 - `results/mutations/mutations_evidence.json` + `results/mutations/mutation*.json` — 两处变异及恢复证据。
-- `results/mars/fence/` — Mars 三重启形态日志、DB 行、容器 inspect 快照与主结果。
-- `results/mars/egress/` — Mars netns 出口白名单规则/计数器/拒绝记录/主结果。
+- `results/mars/fence/` — 容器版三重启形态证据（Owner 授权替代；日志、DB 行、容器 inspect 快照与主结果；覆盖边界见 §6.5）。
+- `results/mars/egress/` — Mars 主机 netns 出口白名单规则/计数器/拒绝记录/主结果（与 fence 容器版证据及 native mainline 回填证据分别归档）。
 - `fake-package/` — 假包构建脚本与确定性产物。
 - `deployment-checklist.md` — 固定编排、命令、路径、清理与阻塞标注说明。
