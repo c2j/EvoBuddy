@@ -1,0 +1,63 @@
+=== P2-2 CI-follow-up mutation: kernel read-lease workspace validation bypassed ===
+mutation_id=mutation-p2-2-ci-lease
+command=docker exec -u 1000:1000 -e TMPDIR=/tmp/ci-world eb-e5-ci-sim sh -c "umask 022; cd /work && cargo test -p eb-transfer --lib evidence::linux_probe_tests -- --test-threads=1"
+exit_code=101
+elapsed_seconds=2.72
+file=crates/eb-transfer/src/evidence.rs before_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68 mutated_sha256=a14890d41d562c7432470390831bb886a18f447bb091604c6ca4747d2b3db5ab
+
+
+running 10 tests
+test evidence::linux_probe_tests::non_dumpable_external_writer_is_caught_by_read_lease_validation ... FAILED
+test evidence::linux_probe_tests::permission_denied_same_uid_proc_metadata_is_lease_validated ... FAILED
+test evidence::linux_probe_tests::private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle ... FAILED
+test evidence::linux_probe_tests::readable_foreign_uid_writable_handle_is_not_exempted ... ok
+test evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked ... ok
+test evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked ... ok
+test evidence::linux_probe_tests::unreadable_other_uid_entry_requires_private_workspace ... ok
+test evidence::linux_probe_tests::workspace_privacy_detection_matches_filesystem_permissions ... ok
+test evidence::linux_probe_tests::writable_fd_is_active_and_read_only_fd_is_clean ... ok
+test evidence::linux_probe_tests::zombie_proc_entry_with_unreadable_fd_dir_is_skipped_even_when_exposed ... ok
+
+failures:
+
+---- evidence::linux_probe_tests::non_dumpable_external_writer_is_caught_by_read_lease_validation stdout ----
+
+thread 'evidence::linux_probe_tests::non_dumpable_external_writer_is_caught_by_read_lease_validation' (9351) panicked at crates/eb-transfer/src/evidence.rs:1306:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned readable /proc/*/fd write bits at /tmp/ci-world/eb-probe-nondumpable-9350-4aaecb6093f952a7/workspace; ignored 2 unreadable other-UID proc metadata item(s) because the workspace is inaccessible to other UIDs/groups (a current-UID-owned path component denies group/other access) and encountered 3 unreadable same-UID/unidentifiable proc metadata item(s); validated 0 workspace regular file(s) with kernel read leases that fail while any writable open handle exists" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- evidence::linux_probe_tests::permission_denied_same_uid_proc_metadata_is_lease_validated stdout ----
+
+thread 'evidence::linux_probe_tests::permission_denied_same_uid_proc_metadata_is_lease_validated' (9353) panicked at crates/eb-transfer/src/evidence.rs:1137:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned readable /proc/*/fd write bits at /tmp/ci-world/eb-probe-permission-denied-9350-7c4d2d672c9ad9f6/workspace; encountered 1 unreadable same-UID/unidentifiable proc metadata item(s); validated 0 workspace regular file(s) with kernel read leases that fail while any writable open handle exists" }
+
+---- evidence::linux_probe_tests::private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle stdout ----
+
+thread 'evidence::linux_probe_tests::private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle' (9354) panicked at crates/eb-transfer/src/evidence.rs:1247:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned readable /proc/*/fd write bits at /tmp/ci-world/eb-probe-foreign-preexisting-9350-a5930f6039fa60c2/workspace; ignored 1 unreadable other-UID proc metadata item(s) because the workspace is inaccessible to other UIDs/groups (a current-UID-owned path component denies group/other access); validated 0 workspace regular file(s) with kernel read leases that fail while any writable open handle exists" }
+
+
+failures:
+    evidence::linux_probe_tests::non_dumpable_external_writer_is_caught_by_read_lease_validation
+    evidence::linux_probe_tests::permission_denied_same_uid_proc_metadata_is_lease_validated
+    evidence::linux_probe_tests::private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle
+
+test result: FAILED. 7 passed; 3 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.08s
+
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+warning: function `validate_workspace_read_leases` is never used
+   --> crates/eb-transfer/src/evidence.rs:543:4
+    |
+543 | fn validate_workspace_read_leases(canonical: &Path) -> std::result::Result<usize, String> {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `eb-transfer` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.57s
+     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-transfer/e31b98cf9c6d4ec6/out/eb_transfer-e31b98cf9c6d4ec6)
+error: test failed, to rerun pass `-p eb-transfer --lib`
+
+
+after_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68
+verdict=RED_EXPECTED_PASS

@@ -257,6 +257,51 @@ impl AgentRouter {
         self.config.read().unwrap().clone()
     }
 
+    /// Stop every cached ACP agent process tree and return verified stop
+    /// evidence. Fails closed if an ACP turn is in flight or a tree survives.
+    pub fn quiesce_all(&self) -> Result<Vec<eb_transfer::ProcessStopEvidence>, String> {
+        let agents: Vec<Arc<AcpAgent>> = {
+            let cache = self
+                .acp
+                .lock()
+                .map_err(|_| "ACP agent cache lock is poisoned".to_string())?;
+            cache.values().cloned().collect()
+        };
+        let mut evidence: Vec<eb_transfer::ProcessStopEvidence> = Vec::new();
+        for agent in agents {
+            for report in agent.quiesce()? {
+                if !report.verified_stopped
+                    || !report.root_stopped
+                    || !report.alive_pids.is_empty()
+                {
+                    return Err(format!(
+                        "ACP process {} (group {:?}) not verified stopped: {}",
+                        report.root_pid, report.group_id, report.detail
+                    ));
+                }
+                if evidence.iter().any(|existing| existing.root_pid == report.root_pid) {
+                    continue;
+                }
+                evidence.push(eb_transfer::ProcessStopEvidence {
+                    root_pid: report.root_pid,
+                    group_id: report.group_id,
+                    observed_pids: report.observed_pids,
+                    root_stopped: report.root_stopped,
+                    in_group_pids: report.in_group_pids,
+                    escaped_pids: report.escaped_pids,
+                    alive_pids: report.alive_pids,
+                    verified_stopped: report.verified_stopped,
+                    detail: format!(
+                        "ACP agent pid {} (group {:?}) stopped and verified",
+                        report.root_pid, report.group_id
+                    ),
+                });
+            }
+        }
+        evidence.sort_by_key(|report| report.root_pid);
+        Ok(evidence)
+    }
+
     pub fn set_default(&self, route: DefaultRoute) -> Result<(), String> {
         let mut config = self.config.write().unwrap();
         config.default = route;
@@ -426,6 +471,15 @@ pub fn install(router: Arc<AgentRouter>) {
 
 pub fn router() -> Option<Arc<AgentRouter>> {
     ROUTER.get().cloned()
+}
+
+/// Stop every ACP process tree owned by the installed router and return
+/// verified stop evidence. Called by the transfer quiescence orchestrator.
+pub fn quiesce_all() -> Result<Vec<eb_transfer::ProcessStopEvidence>, String> {
+    match router() {
+        Some(router) => router.quiesce_all(),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn set_default(route: DefaultRoute) -> Result<(), String> {
@@ -789,6 +843,12 @@ mod tests {
         })();
         let _ = std::fs::remove_dir_all(&temp);
         outcome.unwrap();
+    }
+
+    #[test]
+    fn quiesce_all_without_live_agents_is_empty() {
+        let router = AgentRouter::new(RouterConfig::default());
+        assert!(router.quiesce_all().expect("idle router quiesce").is_empty());
     }
 }
 

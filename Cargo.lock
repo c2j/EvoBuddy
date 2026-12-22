@@ -981,6 +981,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "eb-transfer"
+version = "0.7.42"
+dependencies = [
+ "eb-handoff",
+ "getrandom",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1075,6 +1088,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
  "eb-api",
+ "eb-handoff",
  "eb-kernel",
  "eb-plugin-acp-agent",
  "eb-plugin-composer",
@@ -1082,6 +1096,7 @@ dependencies = [
  "eb-plugin-ext-loader",
  "eb-plugin-nav",
  "eb-plugin-notices",
+ "eb-transfer",
  "glib",
  "globset",
  "grep-regex",

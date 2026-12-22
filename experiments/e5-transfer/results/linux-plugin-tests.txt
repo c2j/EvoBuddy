@@ -1,0 +1,81 @@
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> vendor/rutis/src/key.rs:23:14
+   |
+23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |              ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |
+
+warning: `rutis` (lib) generated 1 warning (run `cargo fix --lib -p rutis` to apply 1 suggestion)
+   Compiling eb-plugin-acp-agent v0.7.42 (/work/crates/plugins/eb-plugin-acp-agent)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.98s
+     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-plugin-acp-agent/0bab7c1799af4f55/out/eb_plugin_acp_agent-0bab7c1799af4f55)
+
+running 54 tests
+test integration_tests::a_failed_continuation_ends_the_turn_with_the_agent_reason ... ok
+test integration_tests::agent_exit_with_background_children_is_cleaned_on_rebuild ... ok
+test integration_tests::connector_files_become_acp_mcp_servers ... ok
+test integration_tests::client_fs_and_terminal_methods_serve_a_real_turn ... ok
+test integration_tests::agent_without_permission_mode_capability_keeps_existing_behavior ... ok
+test integration_tests::agent_without_load_session_keeps_behavior_and_never_loads ... ok
+test integration_tests::fake_acp_cancel_sends_session_cancel_and_reports_cancelled ... ok
+test integration_tests::fake_acp_maps_text_usage_exec_and_diff ... ok
+test integration_tests::dropping_agent_session_kills_group_and_escaped_descendants ... ok
+test integration_tests::connectors_are_injected_per_session_and_not_per_turn ... ok
+test integration_tests::a_working_session_outlives_the_probe_and_idle_closes_the_turn ... ok
+test integration_tests::load_refuses_trailing_request_before_returning ... ok
+test integration_tests::capability_agent_honors_permission_mode ... ok
+test integration_tests::long_replay_is_bounded_and_marked_by_the_plugin ... ok
+test integration_tests::loadable_agent_without_list_can_load_by_manual_id ... ok
+test integration_tests::probe_handshakes_without_prompting ... ok
+test integration_tests::permission_mode_capability_is_parsed_from_initialize_extension ... ok
+test integration_tests::process_tree_stop_and_verify_reaps_children_and_reports_evidence ... ok
+test integration_tests::quiesce_fails_closed_while_a_turn_holds_the_session ... ok
+test integration_tests::capability_agent_read_only_without_reject_option_cancels ... ok
+test integration_tests::quiesce_without_a_live_session_is_empty_and_clean ... ok
+test integration_tests::replay_budget_bounds_events_bytes_and_updates ... ok
+test integration_tests::load_capability_prefers_session_load_over_fallback_transcript ... ok
+test integration_tests::provider_retries_reach_the_status_line ... ok
+test integration_tests::session_capabilities_are_parsed_from_initialize ... ok
+test integration_tests::session_list_paginates_and_dedupes_while_checking_capability ... ok
+test integration_tests::load_session_rebuilds_after_cleaning_the_previous_process_tree ... ok
+test integration_tests::session_rebuild_detection_senses_workspace_change_and_dead_child ... ok
+test integration_tests::stale_session_load_failure_uses_fallback_transcript ... ok
+test integration_tests::a_late_agent_cannot_answer_the_next_turn ... ok
+test integration_tests::tool_row_keeps_the_file_it_acted_on ... ok
+test integration_tests::terminal_kill_reaps_group_and_escaped_descendants ... ok
+test integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports ... ok
+test integration_tests::restart_loads_session_and_stale_id_falls_back_to_new_session ... ok
+test integration_tests::user_permission_mode_outranks_agent_slot_auto_approve ... ok
+test integration_tests::unadvertised_load_session_is_never_sent_for_continuation ... ok
+test process_tree::linux_zombie_tests::unreaped_zombie_is_not_alive_and_does_not_keep_the_tree_running ... ok
+test tests::args_accept_json_or_whitespace ... ok
+test tests::diff_keeps_context_and_counts_changes ... ok
+test tests::fs_read_honours_line_and_limit ... ok
+test tests::fs_write_then_read_round_trips ... ok
+test tests::permission_policy_picks_the_requested_kind ... ok
+test integration_tests::session_load_replays_through_map_update_and_refuses_side_effects ... ok
+test tests::terminal_create_output_wait_and_release ... ok
+test tests::terminal_output_trim_keeps_the_tail ... ok
+test tests::terminal_kill_stops_a_long_process ... ok
+test integration_tests::a_session_still_working_from_an_earlier_turn_keeps_the_next_one_open ... ok
+test integration_tests::late_updates_stay_in_the_same_turn ... ok
+test integration_tests::workspace_rebuild_without_load_cap_replays_transcript_only_on_fresh_session ... ok
+test integration_tests::workspace_switch_continues_loadable_session_without_replaying_it ... ok
+test integration_tests::workspace_switch_kills_the_previous_session_process_tree ... ok
+test integration_tests::an_idle_that_arrives_between_turns_starts_the_next_one ... ok
+test integration_tests::output_that_follows_the_idle_signal_survives_the_probe ... ok
+test integration_tests::the_transcript_log_records_every_raw_message ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+
+   Doc-tests eb_plugin_acp_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

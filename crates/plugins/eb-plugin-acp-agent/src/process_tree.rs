@@ -13,6 +13,21 @@
 
 use std::process::Command;
 
+/// Verified stop report for one process tree, mapped by the host into
+/// transfer quiescence evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessStopReport {
+    pub root_pid: u32,
+    pub group_id: Option<u32>,
+    pub observed_pids: Vec<u32>,
+    pub root_stopped: bool,
+    pub in_group_pids: Vec<u32>,
+    pub escaped_pids: Vec<u32>,
+    pub alive_pids: Vec<u32>,
+    pub verified_stopped: bool,
+    pub detail: String,
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -34,6 +49,11 @@ mod imp {
         fn killpg(pgrp: i32, sig: i32) -> i32;
     }
 
+    #[cfg(not(target_os = "linux"))]
+    extern "C" {
+        fn getpgid(pid: i32) -> i32;
+    }
+
     #[cfg(target_os = "macos")]
     #[link(name = "proc")]
     extern "C" {
@@ -50,6 +70,9 @@ mod imp {
         root_start: Option<u64>,
         pgid: i32,
         known: Mutex<HashMap<i32, Option<u64>>>,
+        observed: Mutex<Vec<i32>>,
+        in_group: Mutex<HashSet<i32>>,
+        escaped: Mutex<HashSet<i32>>,
         stop_tx: Mutex<Option<Sender<()>>>,
         tracker: Mutex<Option<JoinHandle<()>>>,
         terminated: AtomicBool,
@@ -83,6 +106,9 @@ mod imp {
                 root_start: process_start(root_pid),
                 pgid: root_pid,
                 known: Mutex::new(HashMap::new()),
+                observed: Mutex::new(if root_pid > 1 { vec![root_pid] } else { Vec::new() }),
+                in_group: Mutex::new(HashSet::new()),
+                escaped: Mutex::new(HashSet::new()),
                 stop_tx: Mutex::new(None),
                 tracker: Mutex::new(None),
                 terminated: AtomicBool::new(false),
@@ -112,6 +138,30 @@ mod imp {
             std::thread::sleep(Duration::from_millis(5));
             self.inner.signal(SIGKILL);
             self.inner.stop_tracking();
+        }
+
+        /// Stop tracking without signalling anything. Used once the host has
+        /// confirmed the root was reaped on its own, so its process-group id
+        /// may already have been recycled by the kernel and must not be
+        /// signalled again on drop.
+        pub fn detach(&self) {
+            self.inner.terminated.store(true, Ordering::SeqCst);
+            self.inner.stop_tracking();
+        }
+
+        pub fn root_pid(&self) -> u32 {
+            self.inner.root_pid.max(0) as u32
+        }
+
+        pub fn group_id(&self) -> u32 {
+            self.inner.pgid.max(0) as u32
+        }
+
+        /// Force-kill the tree and verify every observed pid and the process
+        /// group are gone. The caller must reap the root child first: an
+        /// unreaped zombie still answers `kill(pid, 0)` until waited.
+        pub fn stop_and_verify(&self, timeout: Duration) -> ProcessStopReport {
+            self.inner.stop_and_verify(timeout)
         }
     }
 
@@ -211,11 +261,162 @@ mod imp {
             for (pid, start) in found {
                 known.insert(pid, start);
             }
+            for &pid in known.keys() {
+                self.classify(pid);
+            }
+            {
+                let mut observed = self.observed.lock().unwrap();
+                for &pid in known.keys() {
+                    if pid > 1 && !observed.contains(&pid) && observed.len() < MAX_NODES {
+                        observed.push(pid);
+                    }
+                }
+            }
             known
                 .iter()
                 .filter(|(pid, start)| alive_same(**pid, **start))
                 .map(|(&pid, &start)| (pid, start))
                 .collect()
+        }
+
+        /// Record a descendant as either still inside the tree's process group
+        /// or escaped from it. A descendant whose group cannot be read is
+        /// treated as escaped (fail closed) so it remains an explicit stop
+        /// target instead of disappearing into the group.
+        fn classify(&self, pid: i32) {
+            if pid <= 1 || pid == self.root_pid {
+                return;
+            }
+            let in_group = self.pgid > 1 && process_group_of(pid) == Some(self.pgid);
+            let mut group = self.in_group.lock().unwrap();
+            let mut escaped = self.escaped.lock().unwrap();
+            if in_group {
+                escaped.remove(&pid);
+                if group.len() < MAX_NODES {
+                    group.insert(pid);
+                }
+            } else {
+                group.remove(&pid);
+                if escaped.len() < MAX_NODES {
+                    escaped.insert(pid);
+                }
+            }
+        }
+
+        fn category_pids(&self, set: &Mutex<HashSet<i32>>) -> Vec<u32> {
+            let mut pids: Vec<u32> = set
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|pid| *pid > 1)
+                .map(|pid| pid as u32)
+                .collect();
+            pids.sort_unstable();
+            pids
+        }
+    }
+
+    impl Inner {
+        fn stop_and_verify(&self, timeout: Duration) -> ProcessStopReport {
+            self.signal(SIGKILL);
+            std::thread::sleep(Duration::from_millis(5));
+            self.signal(SIGKILL);
+            let mut targets: Vec<(i32, Option<u64>)> = Vec::new();
+            if self.root_pid > 1 {
+                targets.push((self.root_pid, self.root_start));
+            }
+            {
+                let known = self.known.lock().unwrap();
+                for (&pid, &start) in known.iter() {
+                    if pid > 1 && !targets.iter().any(|(known_pid, _)| *known_pid == pid) {
+                        targets.push((pid, start));
+                    }
+                }
+            }
+            let in_group_pids = self.category_pids(&self.in_group);
+            let escaped_pids = self.category_pids(&self.escaped);
+            let observed: Vec<u32> = {
+                let mut observed = self.observed.lock().unwrap().clone();
+                if self.root_pid > 1 {
+                    observed.push(self.root_pid);
+                }
+                for (pid, _) in &targets {
+                    observed.push(*pid);
+                }
+                for pid in &in_group_pids {
+                    observed.push(*pid as i32);
+                }
+                for pid in &escaped_pids {
+                    observed.push(*pid as i32);
+                }
+                observed.retain(|pid| *pid > 1);
+                observed.sort_unstable();
+                observed.dedup();
+                observed.into_iter().map(|pid| pid as u32).collect()
+            };
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let mut alive: Vec<u32> = Vec::new();
+                for (pid, start) in &targets {
+                    if alive_same(*pid, *start) {
+                        let pid = *pid as u32;
+                        if !alive.contains(&pid) {
+                            alive.push(pid);
+                        }
+                    }
+                }
+                alive.sort_unstable();
+                let group_live = self.pgid > 1 && process_group_exists(self.pgid);
+                if alive.is_empty() && !group_live {
+                    let observed_count = observed.len();
+                    let root_stopped = !alive_same(self.root_pid, self.root_start);
+                    return ProcessStopReport {
+                        root_pid: self.root_pid.max(0) as u32,
+                        group_id: if self.pgid > 1 { Some(self.pgid as u32) } else { None },
+                        observed_pids: observed,
+                        root_stopped,
+                        in_group_pids,
+                        escaped_pids,
+                        alive_pids: Vec::new(),
+                        verified_stopped: root_stopped,
+                        detail: format!(
+                            "process tree {} (group {}) stopped; root_stopped={} verified {} observed pid(s) ({} in-group, {} escaped) and group empty",
+                            self.root_pid,
+                            self.pgid,
+                            root_stopped,
+                            observed_count,
+                            self.in_group.lock().unwrap().len(),
+                            self.escaped.lock().unwrap().len()
+                        ),
+                    };
+                }
+                if std::time::Instant::now() >= deadline {
+                    let detail = if group_live {
+                        format!(
+                            "process group {} still has live members after {:?}; alive pids {:?}",
+                            self.pgid, timeout, alive
+                        )
+                    } else {
+                        format!(
+                            "alive pids {:?} survived {:?} after SIGKILL",
+                            alive, timeout
+                        )
+                    };
+                    return ProcessStopReport {
+                        root_pid: self.root_pid.max(0) as u32,
+                        group_id: if self.pgid > 1 { Some(self.pgid as u32) } else { None },
+                        observed_pids: observed,
+                        root_stopped: !alive_same(self.root_pid, self.root_start),
+                        in_group_pids,
+                        escaped_pids,
+                        alive_pids: alive,
+                        verified_stopped: false,
+                        detail,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -243,13 +444,102 @@ mod imp {
         if pid <= 1 {
             return false;
         }
-        if unsafe { kill(pid, 0) } != 0 {
+        #[cfg(target_os = "linux")]
+        {
+            // Containers whose PID 1 does not reap leave killed descendants as
+            // zombies that still answer `kill(pid, 0)`; a zombie is stopped.
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next() else {
+                return false;
+            };
+            if matches!(state, "Z" | "X" | "x") {
+                return false;
+            }
+            let Some(actual_start) = fields.nth(18).and_then(|value| value.parse::<u64>().ok())
+            else {
+                return false;
+            };
+            start.is_none_or(|expected| actual_start == expected)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe { kill(pid, 0) } != 0 {
+                return false;
+            }
+            match start {
+                Some(expected) => process_start(pid) == Some(expected),
+                None => true,
+            }
+        }
+    }
+
+    fn process_group_exists(pgid: i32) -> bool {
+        if unsafe { killpg(pgid, 0) } != 0 {
+            // EPERM means the group exists but belongs to another user: fail
+            // closed. ESRCH is the only proof of absence.
+            return std::io::Error::last_os_error().raw_os_error() == Some(1);
+        }
+        // Containers whose PID 1 does not reap can keep zombies in the group;
+        // a zombie is stopped, so on Linux look for non-zombie members.
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(pid) = name.to_str().and_then(|value| value.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                        continue;
+                    };
+                    let Some(close) = stat.rfind(')') else {
+                        continue;
+                    };
+                    let mut fields = stat[close + 1..].split_whitespace();
+                    let Some(state) = fields.next() else {
+                        continue;
+                    };
+                    let Some(_ppid) = fields.next() else {
+                        continue;
+                    };
+                    let Some(pgrp) = fields.next().and_then(|value| value.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    if pgrp == pgid && state != "Z" {
+                        return true;
+                    }
+                }
+            }
             return false;
         }
-        match start {
-            Some(expected) => process_start(pid) == Some(expected),
-            None => true,
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_group_of(pid: i32) -> Option<i32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1;
+        rest.split_whitespace().nth(2)?.parse::<i32>().ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process_group_of(pid: i32) -> Option<i32> {
+        if pid <= 1 {
+            return None;
+        }
+        let pgid = unsafe { getpgid(pid) };
+        (pgid > 0).then_some(pgid)
     }
 
     #[cfg(target_os = "linux")]
@@ -311,6 +601,16 @@ mod imp {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn direct_children(_pid: i32) -> Vec<i32> {
         Vec::new()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn alive_same_for_test(pid: i32, start: Option<u64>) -> bool {
+        alive_same(pid, start)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn process_start_for_test(pid: i32) -> Option<u64> {
+        process_start(pid)
     }
 }
 
@@ -428,6 +728,41 @@ mod imp {
                 }
             }
         }
+
+        pub fn detach(&self) {
+            let job = self.inner.job.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(job) = job {
+                unsafe {
+                    CloseHandle(job as Handle);
+                }
+            }
+        }
+
+        pub fn root_pid(&self) -> u32 {
+            0
+        }
+
+        pub fn group_id(&self) -> u32 {
+            0
+        }
+
+        /// Windows has no verified stop-evidence path yet; fail closed rather
+        /// than claiming the job is gone without checking.
+        pub fn stop_and_verify(&self, _timeout: std::time::Duration) -> ProcessStopReport {
+            self.terminate();
+            ProcessStopReport {
+                root_pid: 0,
+                group_id: None,
+                observed_pids: Vec::new(),
+                root_stopped: false,
+                in_group_pids: Vec::new(),
+                escaped_pids: Vec::new(),
+                alive_pids: Vec::new(),
+                verified_stopped: false,
+                detail: "verified process-tree stop evidence is not implemented on Windows"
+                    .to_string(),
+            }
+        }
     }
 
     unsafe fn attach_job(pid: u32) -> Option<usize> {
@@ -481,7 +816,66 @@ mod imp {
         pub fn send_kill(&self) {}
 
         pub fn terminate(&self) {}
+
+        pub fn detach(&self) {}
+
+        pub fn root_pid(&self) -> u32 {
+            0
+        }
+
+        pub fn group_id(&self) -> u32 {
+            0
+        }
+
+        pub fn stop_and_verify(&self, _timeout: std::time::Duration) -> ProcessStopReport {
+            ProcessStopReport {
+                root_pid: 0,
+                group_id: None,
+                observed_pids: Vec::new(),
+                root_stopped: false,
+                in_group_pids: Vec::new(),
+                escaped_pids: Vec::new(),
+                alive_pids: Vec::new(),
+                verified_stopped: false,
+                detail: "verified process-tree stop evidence is unavailable on this platform"
+                    .to_string(),
+            }
+        }
     }
 }
 
 pub use imp::ProcessTree;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_zombie_tests {
+    use super::*;
+
+    #[test]
+    fn unreaped_zombie_is_not_alive_and_does_not_keep_the_tree_running() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id() as i32;
+        let start = imp::process_start_for_test(pid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let is_zombie = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z");
+            if is_zombie {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not become a zombie: {stat:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!imp::alive_same_for_test(pid, start));
+        let status = child.wait().expect("reap zombie child");
+        assert!(status.success());
+    }
+}

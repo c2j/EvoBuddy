@@ -1,0 +1,54 @@
+=== P2-2 mutation: report checked=true despite hard-unchecked proc entries ===
+mutation_id=mutation-p2-2-linux-fail-closed
+command=docker exec -u 1000:1000 -e TMPDIR=/tmp/ci-world eb-e5-ci-sim sh -c "umask 022; cd /work && cargo test -p eb-transfer --lib evidence::linux_probe_tests -- --test-threads=1"
+exit_code=101
+elapsed_seconds=0.97
+file=crates/eb-transfer/src/evidence.rs before_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68 mutated_sha256=e95d41b5a23c64c926b01418f86b6d1c15565454c5591071e524e13e60980dc6
+
+
+running 10 tests
+test evidence::linux_probe_tests::non_dumpable_external_writer_is_caught_by_read_lease_validation ... ok
+test evidence::linux_probe_tests::permission_denied_same_uid_proc_metadata_is_lease_validated ... ok
+test evidence::linux_probe_tests::private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle ... ok
+test evidence::linux_probe_tests::readable_foreign_uid_writable_handle_is_not_exempted ... ok
+test evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked ... FAILED
+test evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked ... FAILED
+test evidence::linux_probe_tests::unreadable_other_uid_entry_requires_private_workspace ... FAILED
+test evidence::linux_probe_tests::workspace_privacy_detection_matches_filesystem_permissions ... ok
+test evidence::linux_probe_tests::writable_fd_is_active_and_read_only_fd_is_clean ... ok
+test evidence::linux_probe_tests::zombie_proc_entry_with_unreadable_fd_dir_is_skipped_even_when_exposed ... ok
+
+failures:
+
+---- evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked stdout ----
+
+thread 'evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked' (8539) panicked at crates/eb-transfer/src/evidence.rs:967:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned /proc/*/fd write bits for all visible processes at /tmp/ci-world/eb-probe-metadata-8533-314a92a08eb242d7/workspace" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked stdout ----
+
+thread 'evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked' (8540) panicked at crates/eb-transfer/src/evidence.rs:952:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned /proc/*/fd write bits for all visible processes at /tmp/ci-world/eb-probe-unreadable-8533-44cf263236c5703a/workspace" }
+
+---- evidence::linux_probe_tests::unreadable_other_uid_entry_requires_private_workspace stdout ----
+
+thread 'evidence::linux_probe_tests::unreadable_other_uid_entry_requires_private_workspace' (8541) panicked at crates/eb-transfer/src/evidence.rs:1062:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned /proc/*/fd write bits for all visible processes at /tmp/ci-world/eb-probe-other-uid-8533-786c74d392a63eb9/workspace" }
+
+
+failures:
+    evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked
+    evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked
+    evidence::linux_probe_tests::unreadable_other_uid_entry_requires_private_workspace
+
+test result: FAILED. 7 passed; 3 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.02s
+
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s
+     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-transfer/e31b98cf9c6d4ec6/out/eb_transfer-e31b98cf9c6d4ec6)
+error: test failed, to rerun pass `-p eb-transfer --lib`
+
+
+after_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68
+verdict=RED_EXPECTED_PASS

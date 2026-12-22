@@ -1,0 +1,32 @@
+=== P3 mutation: remove get_migration transient network retry ===
+mutation_id=p3-get-migration-retry
+command=cargo test -p eb-transfer --test flow client_get_migration_retries_single_dropped_connection -- --test-threads=1
+exit_code=101
+elapsed_seconds=1.53
+file=crates/eb-transfer/src/client.rs before_sha256=6abaaa3c02b5c6f12e208633548adda77b2707dd6eced337ac66b4ea8ce400a4
+  mutation in crates/eb-transfer/src/client.rs: old='        let response = match self.request_json("GET", &path, None) {\n            Err(error) if error.is_network() => self.request_json("GET", &path, None),\n            other => other,\n        }\n        .map_err(|error| error.into_transfer("get migration"))?;\n' new='        let response = self\n            .request_json("GET", &path, None)\n            .map_err(|error| error.into_transfer("get migration"))?;\n'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test client_get_migration_retries_single_dropped_connection ... FAILED
+
+failures:
+
+---- client_get_migration_retries_single_dropped_connection stdout ----
+
+thread 'client_get_migration_retries_single_dropped_connection' (4173224) panicked at crates/eb-transfer/tests/flow.rs:1308:52:
+called `Result::unwrap()` on an `Err` value: Protocol("get migration: http status 0 code connection_closed: connection closed before response headers")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    client_get_migration_retries_single_dropped_connection
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s
+
+
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.67s
+     Running tests/flow.rs (target/debug/build/eb-transfer/9c764030e05e532b/out/flow-9c764030e05e532b)
+error: test failed, to rerun pass `-p eb-transfer --test flow`

@@ -1,0 +1,6 @@
+kernel: owning /tmp/evobuddy-e5-e2e/state/kernel as factory 'host' (resume_session=false, workspace_constraint=false, permission_approval=true, cancel_confirm=true, exit_probe=true)
+kernel: capability limit — the task directory is the backend's working directory, not a sandbox: a backend can still write outside it
+kernel: capability limit — no backend resumes a kernel-persisted session; every turn starts a fresh backend session
+kernel: capability limit — the durable kernel log keeps audit summaries only; full blocks, artifacts and file reports stay in memory for the running turn
+[evobuddy] kernel data directory: /tmp/evobuddy-e5-e2e/state/kernel
+[evobuddy] identity: plugin=evoqa-assets event=declaration_ignored identity.json is missing

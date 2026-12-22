@@ -1,0 +1,730 @@
+=== P1-2 mutation: allow child spawn/operations while host freeze is active ===
+mutation_id=p1-2-host-freeze
+command=cargo test -p evobuddy --bin evobuddy transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush -- --test-threads=1
+exit_code=101
+elapsed_seconds=5.10
+file=crates/eb/src/state.rs before_sha256=f8f160135e62461998c2e4f8aacb3b87a99bdbe936c3e745c78b869e5dad413f
+  mutation in crates/eb/src/state.rs: old='    let freeze = freeze_lock()?;\n    if freeze.is_some() {\n        return Err("host source is frozen for transfer; operation blocked".to_string());\n    }\n    Ok(f())\n' new='    let _freeze = freeze_lock()?;\n    Ok(f())\n'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test state::tests::transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush ... FAILED
+
+failures:
+
+---- state::tests::transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush stdout ----
+
+thread 'state::tests::transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush' (4171117) panicked at crates/eb/src/state.rs:1069:9:
+assertion failed: with_unfrozen(|| 7).is_err()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    state::tests::transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 345 filtered out; finished in 0.01s
+
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> vendor/rutis/src/key.rs:23:14
+   |
+23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |              ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |
+
+warning: `rutis` (lib) generated 1 warning (run `cargo fix --lib -p rutis` to apply 1 suggestion)
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+   Compiling eb-plugin-acp-agent v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/plugins/eb-plugin-acp-agent)
+   Compiling evobuddy v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb)
+warning: function `rejection_message` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1094:4
+     |
+1094 | fn rejection_message(plugin_id: &str, capability: &str, reason: &str) -> String {
+     |    ^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `HostInvokeOutcome` is never constructed
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1118:8
+     |
+1118 | struct HostInvokeOutcome {
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `record_rejection` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1123:4
+     |
+1123 | fn record_rejection(plugin_id: &str, capability: &str, reason: &str) -> RejectionRecord {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `finish_rejection` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1144:4
+     |
+1144 | fn finish_rejection(plugin_id: &str, record: &RejectionRecord) {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `reject_outcome` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1170:4
+     |
+1170 | fn reject_outcome(plugin_id: &str, capability: &str, reason: &str) -> HostInvokeOutcome {
+     |    ^^^^^^^^^^^^^^
+
+warning: enum `InvokeLookup` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1181:6
+     |
+1181 | enum InvokeLookup {
+     |      ^^^^^^^^^^^^
+
+warning: function `host_invoke` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1194:15
+     |
+1194 | pub(crate) fn host_invoke(
+     |               ^^^^^^^^^^^
+
+warning: function `host_invoke_under_gate` is never used
+    --> crates/plugins/eb-plugin-ext-loader/src/lib.rs:1214:4
+     |
+1214 | fn host_invoke_under_gate(
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `eb-plugin-ext-loader` (lib) generated 8 warnings
+warning: unused import: `super::*`
+    --> crates/eb/src/agent.rs:2702:5
+     |
+2702 | use super::*;
+     |     ^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `DenyAll`
+  --> crates/eb/src/custom_model.rs:21:56
+   |
+21 |     AgentEvent, AgentSink, AnswerHandle, AnswerSource, DenyAll, PermissionDecision,
+   |                                                        ^^^^^^^
+
+warning: unused import: `std::cell::RefCell as RcCell`
+    --> crates/eb/src/custom_model.rs:1402:13
+     |
+1402 |         use std::cell::RefCell as RcCell;
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused doc comment
+    --> crates/eb/src/shell.rs:976:5
+     |
+ 976 | /     /// The WorkBuddy-style global search popover: an entry, All / Tasks /
+ 977 | |     /// Spaces / Artifacts / Library tabs, live results, and the keyboard
+ 978 | |     /// hints footer.
+     | |_____________________^
+ 979 | /     let global_search: Rc<dyn Fn(&gtk::Button)> = {
+ 980 | |         let store = store.clone();
+ 981 | |         let open_task = open_task.clone();
+ 982 | |         let refresher = std::rc::Rc::new(refresher.clone());
+...    |
+1199 | |         })
+1200 | |     };
+     | |______- rustdoc does not generate documentation for statements
+     |
+     = help: use `//` for a plain comment
+     = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `NSFloatingWindowLevel`
+  --> crates/eb/src/theme_view.rs:18:67
+   |
+18 |     NSAutoresizingMaskOptions, NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSPanel,
+   |                                                                   ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::sync::Arc`
+  --> crates/eb/src/tools/mod.rs:17:5
+   |
+17 | use std::sync::Arc;
+   |     ^^^^^^^^^^^^^^
+
+warning: unnecessary parentheses around assigned value
+   --> crates/eb/src/workspace_ui.rs:146:22
+    |
+146 |     let unassigned = ({
+    |                      ^
+...
+151 |     });
+    |      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+146 ~     let unassigned = {
+147 |         let app = store.borrow();
+...
+150 |             .is_some_and(|task| task.workspace_id.is_none())
+151 ~     };
+    |
+
+warning: use of deprecated method `objc2_app_kit::NSApplication::activateIgnoringOtherApps`: This method will be deprecated in a future release. Use NSApp.activate instead.
+   --> crates/eb/src/theme_view.rs:254:43
+    |
+254 |     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: unused variable: `prompt`
+    --> crates/eb/src/agent.rs:1906:26
+     |
+1906 |         let (session_id, prompt, answer, tools) = {
+     |                          ^^^^^^ help: if this is intentional, prefix it with an underscore: `_prompt`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/eb/src/catalog.rs:437:13
+    |
+437 |         let mut request = serde_json::json!({
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `model_label` is never read
+   --> crates/eb/src/composer.rs:241:31
+    |
+241 |         let mut model_label = gtk::Label::new(None);
+    |                               ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+249 |                 model_label = label;
+    |                 ----------- `model_label` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `model_choice` is never read
+   --> crates/eb/src/composer.rs:242:32
+    |
+242 |         let mut model_choice = Rc::new(Cell::new(model));
+    |                                ^^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+250 |                 model_choice = choice;
+    |                 ------------ `model_choice` is overwritten here before the previous value is read
+
+warning: unused variable: `event`
+   --> crates/eb/src/custom_model.rs:945:23
+    |
+945 |             for (key, event) in [("reasoning_content", "thought"), ("reasoning", "thought")] {
+    |                       ^^^^^ help: if this is intentional, prefix it with an underscore: `_event`
+
+warning: variable does not need to be mutable
+    --> crates/eb/src/custom_model.rs:1353:13
+     |
+1353 |         let mut consent = ToolConsent::default();
+     |             ----^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `consent`
+    --> crates/eb/src/custom_model.rs:1353:13
+     |
+1353 |         let mut consent = ToolConsent::default();
+     |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_consent`
+
+warning: value assigned to `start_iter` is never read
+    --> crates/eb/src/detail.rs:1694:9
+     |
+1694 |         start_iter = end_iter;
+     |         ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+1695 |         end_iter.forward_chars(line.chars().count() as i32 + 1);
+1696 |         start_iter = end_iter;
+     |         --------------------- `start_iter` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+    --> crates/eb/src/identity.rs:2801:13
+     |
+2801 |         let mut seen_views = resolve_handle.join().expect("resolve thread");
+     |             ----^^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: value assigned to `audited_on` is never read
+    --> crates/eb/src/mcp_entry.rs:2535:30
+     |
+2535 |         let mut audited_on = String::new();
+     |                              ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+2541 |         audited_on = lines[0].session.clone();
+     |         ---------- `audited_on` is overwritten here before the previous value is read
+
+warning: unused variable: `tree`
+   --> crates/eb/src/process_supervisor.rs:335:48
+    |
+335 |         if let Some((_, root_pid, group, name, tree)) = snapshot
+    |                                                ^^^^ help: if this is intentional, prefix it with an underscore: `_tree`
+
+warning: unused variable: `scope`
+   --> crates/eb/src/schedule.rs:150:9
+    |
+150 |         scope,
+    |         ^^^^^ help: try ignoring the field: `scope: _`
+
+warning: unused variable: `name_row`
+   --> crates/eb/src/schedule_ui.rs:817:10
+    |
+817 |     let (name_row, name) = labeled_entry(&root, "Name");
+    |          ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_name_row`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:793:17
+    |
+793 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:797:17
+    |
+797 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `views`
+   --> crates/eb/src/selftest.rs:830:17
+    |
+830 |             let views = views.clone();
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_views`
+
+warning: unused variable: `search_for_filter`
+    --> crates/eb/src/settings.rs:1705:9
+     |
+1705 |     let search_for_filter = search.clone();
+     |         ^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_search_for_filter`
+
+warning: unused variable: `index`
+    --> crates/eb/src/shell.rs:1018:18
+     |
+1018 |             for (index, label) in ["All", "Tasks", "Spaces", "Artifacts", "Library"]
+     |                  ^^^^^ help: if this is intentional, prefix it with an underscore: `_index`
+
+warning: unused variable: `store`
+    --> crates/eb/src/shell.rs:1613:13
+     |
+1613 |         let store = store.clone();
+     |             ^^^^^ help: if this is intentional, prefix it with an underscore: `_store`
+
+warning: value assigned to `detail_ms` is never read
+    --> crates/eb/src/shell.rs:2875:42
+     |
+2875 |         let mut detail_ms: Option<f64> = None;
+     |                                          ^^^^ this value is reassigned later and never used
+...
+3297 |         detail_ms = Some(detail_started.elapsed().as_secs_f64() * 1000.0);
+     |         ----------------------------------------------------------------- `detail_ms` is overwritten here before the previous value is read
+
+warning: variable does not need to be mutable
+   --> crates/eb/src/state.rs:632:13
+    |
+632 |         let mut turns: Vec<Turn> = serde_json::from_value(legacy).unwrap();
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unnecessary `unsafe` block
+   --> crates/eb/src/theme_view.rs:215:36
+    |
+215 |     let panel: Retained<NSPanel> = unsafe {
+    |                                    ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> crates/eb/src/theme_view.rs:318:17
+    |
+318 |                 unsafe { NSApplication::sharedApplication(mtm).sendEvent(&event) };
+    |                 ^^^^^^ unnecessary `unsafe` block
+
+warning: unused variable: `ax`
+   --> crates/eb/src/theme_view.rs:189:10
+    |
+189 |     let (ax, ay) = anchor
+    |          ^^ help: if this is intentional, prefix it with an underscore: `_ax`
+
+warning: unused variable: `paths`
+   --> crates/eb/src/tools/mod.rs:309:17
+    |
+309 |     if let Some(paths) = args["paths"].as_array() {
+    |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_paths`
+
+warning: unused variable: `id`
+  --> crates/eb/src/workspace_ui.rs:95:13
+   |
+95 |         let id = workspace.id.clone();
+   |             ^^ help: if this is intentional, prefix it with an underscore: `_id`
+
+warning: unreachable pattern
+   --> crates/eb/src/workspace_ui.rs:253:17
+    |
+253 |                 _ => {}
+    |                 ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> crates/eb/src/workspace_ui.rs:253:17
+    |
+239 |                 crate::model::Turn::User { text, .. } => {
+    |                 ------------------------------------- matches some of the same values
+...
+243 |                 crate::model::Turn::Agent { name, blocks, .. } => {
+    |                 ---------------------------------------------- matches some of the same values
+...
+253 |                 _ => {}
+    |                 ^ collectively making this unreachable
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates/eb/src/workspace_ui.rs:290:17
+    |
+290 |                 _ => {}
+    |                 ^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> crates/eb/src/workspace_ui.rs:290:17
+    |
+274 |                 crate::model::Turn::User { text, .. } => {
+    |                 ------------------------------------- matches some of the same values
+...
+279 |                 crate::model::Turn::Agent { name, blocks, .. } => {
+    |                 ---------------------------------------------- matches some of the same values
+...
+290 |                 _ => {}
+    |                 ^ collectively making this unreachable
+
+warning: value captured by `tree` is never read
+    --> crates/eb/src/main.rs:2121:13
+     |
+2121 |             tree = count_widgets(&sidebar_rows.clone().upcast())
+     |             ^^^^
+     |
+     = help: did you mean to capture by reference instead?
+
+warning: type `TurnRender` is more private than the item `Conversation::turns`
+   --> crates/eb/src/conversation.rs:148:5
+    |
+148 |     pub turns: std::rc::Rc<std::cell::RefCell<Vec<TurnRender>>>,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ field `Conversation::turns` is reachable at visibility `pub(crate)`
+    |
+note: but type `TurnRender` is only usable at visibility `pub(self)`
+   --> crates/eb/src/conversation.rs:665:1
+    |
+665 | struct TurnRender {
+    | ^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: method `is_transfer_active` is never used
+    --> crates/eb/src/agent.rs:1682:12
+     |
+ 580 | impl Runner {
+     | ----------- method in this implementation
+...
+1682 |     pub fn is_transfer_active(&self) -> bool {
+     |            ^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `min_version` is never read
+  --> crates/eb/src/agents.rs:63:5
+   |
+48 | pub struct AgentEntry {
+   |            ---------- field in this struct
+...
+63 |     min_version: Option<String>,
+   |     ^^^^^^^^^^^
+   |
+   = note: `AgentEntry` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: method `min_version` is never used
+   --> crates/eb/src/agents.rs:156:12
+    |
+ 89 | impl AgentEntry {
+    | --------------- method in this implementation
+...
+156 |     pub fn min_version(&self) -> Option<&str> {
+    |            ^^^^^^^^^^^
+
+warning: function `status` is never used
+   --> crates/eb/src/bridge.rs:200:8
+    |
+200 | pub fn status() -> String {
+    |        ^^^^^^
+
+warning: function `bind_conversation` is never used
+   --> crates/eb/src/bridge.rs:212:8
+    |
+212 | pub fn bind_conversation(prompt: &str, answer: &str) -> Result<String, String> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `append_turn` is never used
+   --> crates/eb/src/bridge.rs:262:8
+    |
+262 | pub fn append_turn(
+    |        ^^^^^^^^^^^
+
+warning: function `session_turns` is never used
+   --> crates/eb/src/bridge.rs:292:8
+    |
+292 | pub fn session_turns() -> Vec<(String, String)> {
+    |        ^^^^^^^^^^^^^
+
+warning: function `session_projection` is never used
+   --> crates/eb/src/bridge.rs:367:8
+    |
+367 | pub fn session_projection() -> Vec<serde_json::Value> {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: field `path` is never read
+  --> crates/eb/src/catalog.rs:15:9
+   |
+ 6 | pub struct Skill {
+   |            ----- field in this struct
+...
+15 |     pub path: String,
+   |         ^^^^
+   |
+   = note: `Skill` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `experts` is never used
+   --> crates/eb/src/catalog.rs:160:8
+    |
+160 | pub fn experts() -> Vec<(&'static str, &'static str)> {
+    |        ^^^^^^^
+
+warning: field `path` is never read
+   --> crates/eb/src/catalog.rs:424:9
+    |
+421 | pub struct ConnectorEntry {
+    |            -------------- field in this struct
+...
+424 |     pub path: String,
+    |         ^^^^
+
+warning: function `connectors` is never used
+   --> crates/eb/src/catalog.rs:637:8
+    |
+637 | pub fn connectors() -> Vec<(String, String)> {
+    |        ^^^^^^^^^^
+
+warning: function `add_scheduled` is never used
+   --> crates/eb/src/catalog.rs:661:8
+    |
+661 | pub fn add_scheduled(title: &str, prompt: &str, delay_secs: u64) {
+    |        ^^^^^^^^^^^^^
+
+warning: function `remove_scheduled` is never used
+   --> crates/eb/src/catalog.rs:766:8
+    |
+766 | pub fn remove_scheduled(index: usize) {
+    |        ^^^^^^^^^^^^^^^^
+
+warning: function `run_scheduled` is never used
+   --> crates/eb/src/catalog.rs:770:8
+    |
+770 | pub fn run_scheduled(index: usize) {
+    |        ^^^^^^^^^^^^^
+
+warning: field `search_state` is never read
+   --> crates/eb/src/conversation.rs:118:9
+    |
+106 | pub struct Conversation {
+    |            ------------ field in this struct
+...
+118 |     pub search_state: Rc<std::cell::RefCell<SearchState>>,
+    |         ^^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> crates/eb/src/conversation.rs:1204:12
+     |
+1201 | impl Conversation {
+     | ----------------- methods in this implementation
+...
+1204 |     pub fn show_search(&self) {
+     |            ^^^^^^^^^^^
+...
+1211 |     pub fn hide_search(&self) {
+     |            ^^^^^^^^^^^
+...
+1219 |     pub fn search_set_query(&self, query: String) {
+     |            ^^^^^^^^^^^^^^^^
+...
+1226 |     pub fn search_step(&self, delta: i32) {
+     |            ^^^^^^^^^^^
+...
+1240 |     pub fn search_close(&self) {
+     |            ^^^^^^^^^^^^
+...
+1245 |     fn search_recompute(&self) {
+     |        ^^^^^^^^^^^^^^^^
+...
+1261 |     fn search_refresh(&self) {
+     |        ^^^^^^^^^^^^^^
+...
+1268 |     fn search_jump(&self, hit: usize) {
+     |        ^^^^^^^^^^^
+
+warning: constant `TOOL_OUTPUT_CAP` is never used
+  --> crates/eb/src/custom_model.rs:31:7
+   |
+31 | const TOOL_OUTPUT_CAP: usize = 8_000;
+   |       ^^^^^^^^^^^^^^^
+
+warning: field `tabs` is never read
+   --> crates/eb/src/detail.rs:107:9
+    |
+103 | pub struct Detail {
+    |            ------ field in this struct
+...
+107 |     pub tabs: gtk::Box,
+    |         ^^^^
+
+warning: function `menu_labels` is never used
+   --> crates/eb/src/models.rs:558:8
+    |
+558 | pub fn menu_labels() -> Vec<&'static str> {
+    |        ^^^^^^^^^^^
+
+warning: function `select` is never used
+   --> crates/eb/src/models.rs:563:8
+    |
+563 | pub fn select(_index: usize) {}
+    |        ^^^^^^
+
+warning: constant `PLUGINS` is never used
+ --> crates/eb/src/plugin_panel.rs:3:11
+  |
+3 | pub const PLUGINS: &[(&str, &str)] = &[
+  |           ^^^^^^^
+
+warning: function `set_action_handler` is never used
+   --> crates/eb/src/plugin_web_server.rs:157:8
+    |
+157 | pub fn set_action_handler(handler: ActionFn) {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: field `0` is never read
+   --> crates/eb/src/plugin_web_server.rs:462:8
+    |
+462 |     Io(std::io::Error),
+    |     -- ^^^^^^^^^^^^^^
+    |     |
+    |     field in this variant
+    |
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+462 -     Io(std::io::Error),
+462 +     Io(()),
+    |
+
+warning: field `headers` is never read
+    --> crates/eb/src/plugin_web_server.rs:1152:9
+     |
+1150 |     struct Http {
+     |            ---- field in this struct
+1151 |         status: u16,
+1152 |         headers: HashMap<String, String>,
+     |         ^^^^^^^
+
+warning: function `add_plan` is never used
+   --> crates/eb/src/schedule.rs:813:8
+    |
+813 | pub fn add_plan(title: &str, daily_minutes: u32, suggest: &[String]) {
+    |        ^^^^^^^^
+
+warning: function `job_template_of` is never used
+    --> crates/eb/src/schedule.rs:1268:8
+     |
+1268 | pub fn job_template_of(plan: &PlanRun) -> Option<String> {
+     |        ^^^^^^^^^^^^^^^
+
+warning: enum `Freq` is never used
+   --> crates/eb/src/schedule_ui.rs:767:6
+    |
+767 | enum Freq {
+    |      ^^^^
+
+warning: function `act2` is never used
+    --> crates/eb/src/shell.rs:3593:4
+     |
+3593 | fn act2<A: 'static, B: 'static>(
+     |    ^^^^
+
+warning: fields `workspace_action`, `new_workspace`, and `task_action` are never read
+  --> crates/eb/src/sidebar.rs:65:9
+   |
+49 | pub struct Wiring {
+   |            ------ fields in this struct
+...
+65 |     pub workspace_action: std::rc::Rc<dyn Fn(WorkspaceAction, String)>,
+   |         ^^^^^^^^^^^^^^^^
+66 |     /// The Workspaces-section header "+" (new workspace dialog).
+67 |     pub new_workspace: std::rc::Rc<dyn Fn()>,
+   |         ^^^^^^^^^^^^^
+68 |     /// Task row menu action.
+69 |     pub task_action: std::rc::Rc<dyn Fn(TaskAction, usize)>,
+   |         ^^^^^^^^^^^
+   |
+   = note: `Wiring` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `save_checked` is never used
+   --> crates/eb/src/state.rs:151:8
+    |
+151 | pub fn save_checked(store: &Store) -> Result<SaveEvidence, String> {
+    |        ^^^^^^^^^^^^
+
+warning: field `dropped` is never read
+  --> crates/eb/src/tools/exec.rs:26:5
+   |
+21 | pub struct Job {
+   |            --- field in this struct
+...
+26 |     dropped: Arc<AtomicU32>,
+   |     ^^^^^^^
+
+warning: methods `is_empty` and `reap` are never used
+   --> crates/eb/src/tools/exec.rs:160:12
+    |
+152 | impl JobTable {
+    | ------------- methods in this implementation
+...
+160 |     pub fn is_empty(&self) -> bool {
+    |            ^^^^^^^^
+...
+166 |     fn reap(&mut self) {
+    |        ^^^^
+
+warning: function `find` is never used
+   --> crates/eb/src/workspace.rs:175:8
+    |
+175 | pub fn find<'a>(workspaces: &'a [Workspace], id: &str) -> Option<&'a Workspace> {
+    |        ^^^^
+
+warning: function `find_mut` is never used
+   --> crates/eb/src/workspace.rs:179:8
+    |
+179 | pub fn find_mut<'a>(
+    |        ^^^^^^^^
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> crates/eb/src/main.rs:747:9
+    |
+747 |         drop(cleaned);
+    |         ^^^^^-------^
+    |              |
+    |              argument has type `usize`
+    |
+    = note: `#[warn(dropping_copy_types)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+    |
+747 -         drop(cleaned);
+747 +         let _ = cleaned;
+    |
+
+warning: `evobuddy` (bin "evobuddy" test) generated 74 warnings (run `cargo fix --bin "evobuddy" -p evobuddy --tests` to apply 25 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.36s
+     Running unittests src/main.rs (target/debug/build/evobuddy/050e3990b008205d/out/evobuddy-050e3990b008205d)
+error: test failed, to rerun pass `-p evobuddy --bin evobuddy`

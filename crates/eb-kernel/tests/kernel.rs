@@ -5,7 +5,7 @@
 use eb_kernel::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -1802,13 +1802,50 @@ impl AgentFactory for IgnoreCancelFactory {
     }
 }
 
-/// `spawn()` blocks, then hands back a worker that keeps its sink for `hold`.
-struct SlowSpawnHoldFactory {
-    delay: Duration,
+/// Test-controlled gate that keeps `spawn()` blocked in flight until released.
+struct SpawnGate {
+    state: Mutex<(bool, bool)>,
+    ready: Condvar,
+}
+
+impl SpawnGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait_until_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self.ready.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.ready.notify_all();
+    }
+}
+
+/// `spawn()` blocks until the gate opens, then hands back a worker that keeps
+/// its sink for `hold`. The gate makes the post-shutdown ordering deterministic
+/// regardless of scheduler delays.
+struct GatedSpawnHoldFactory {
+    gate: Arc<SpawnGate>,
     hold: Duration,
 }
 
-impl AgentFactory for SlowSpawnHoldFactory {
+impl AgentFactory for GatedSpawnHoldFactory {
     fn id(&self) -> &str {
         "fake"
     }
@@ -1816,7 +1853,13 @@ impl AgentFactory for SlowSpawnHoldFactory {
         caps()
     }
     fn spawn(&self, _spec: WorkerSpec, sink: WorkerEventSink) -> Result<Box<dyn WorkerHandle>, String> {
-        std::thread::sleep(self.delay);
+        let mut state = self.gate.state.lock().unwrap();
+        state.0 = true;
+        self.gate.ready.notify_all();
+        while !state.1 {
+            state = self.gate.ready.wait(state).unwrap();
+        }
+        drop(state);
         let hold = self.hold;
         std::thread::spawn(move || {
             std::thread::sleep(hold);
@@ -1899,10 +1942,11 @@ fn channel_close_never_rewrites_a_worker_that_awaits_a_cancel_verdict() {
 #[test]
 fn spawn_returning_after_shutdown_never_announces_a_running_worker() {
     let dir = tmpdir("p2");
+    let gate = Arc::new(SpawnGate::new());
     let k = Kernel::open(
         &dir,
-        vec![Arc::new(SlowSpawnHoldFactory {
-            delay: Duration::from_millis(350),
+        vec![Arc::new(GatedSpawnHoldFactory {
+            gate: gate.clone(),
             hold: Duration::from_millis(300),
         })],
         KernelConfig {
@@ -1919,8 +1963,13 @@ fn spawn_returning_after_shutdown_never_announces_a_running_worker() {
         let joined = s.spawn(|| k.dispatch(&ctl, &task, IdempotencyKey::new("d-p2")).unwrap());
         assert!(wait_for(|| intent_dispatch(&k).is_some(), Duration::from_secs(3)));
         let d = intent_dispatch(&k).unwrap();
-
+        // Hold spawn() in flight until shutdown has deterministically converged
+        // the attempt; wall-clock sleeps alone can let spawn finish first under
+        // scheduler load and turn this into a different (valid) Running path.
+        assert!(gate.wait_until_entered(Duration::from_secs(3)));
         k.shutdown();
+        assert_eq!(k.get_dispatch(&d).unwrap().status, DispatchStatus::NeedsReview);
+        gate.release();
         joined.join().unwrap();
         // Let the driver observe the channel close too.
         std::thread::sleep(Duration::from_millis(500));

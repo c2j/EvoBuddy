@@ -74,6 +74,7 @@ pub fn requested() -> bool {
         "EB_PERMISSION_MAX",
         "EB_SCOPE_HINT",
         "EB_MAX_SHOT",
+        "EB_TRANSFER_TASK",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
@@ -196,6 +197,10 @@ pub fn attach(
                 }
                 if std::env::var_os("EB_ARTIFACT_MAX").is_some() {
                     start_artifact_max(&views, &application);
+                    return;
+                }
+                if std::env::var_os("EB_TRANSFER_TASK").is_some() {
+                    start_transfer_flow(&views, &application);
                     return;
                 }
                 if click_requested() {
@@ -951,6 +956,75 @@ fn drive_flow(
 
 /// `EB_SCHEDULE_SMOKE=1` opens Scheduled, saves a daily plan, runs it, approves
 /// the standing task, and checks the open page stays put.
+/// `EB_TRANSFER_TASK=<index>` drives the one-click transfer entry through the
+/// same sidebar task action menu callback the app uses, then polls the status
+/// JSON written by `crate::transfer`.
+fn start_transfer_flow(views: &Rc<Views>, application: &gtk::Application) {
+    let index = std::env::var("EB_TRANSFER_TASK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let Some(status_path) = std::env::var("EVOBUDDY_TRANSFER_STATUS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(std::path::PathBuf::from)
+    else {
+        eprintln!("transfer-flow: FAIL EVOBUDDY_TRANSFER_STATUS is required");
+        std::process::exit(1);
+    };
+    let views = views.clone();
+    let application = application.clone();
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+        if std::env::var_os("EB_TRANSFER_CHILD_TREE").is_some() {
+            use eb_api::process::{ProcessSupervisor, SidecarSpec};
+            let supervisor = crate::process_supervisor::active()
+                .expect("host process supervisor not mounted");
+            let spec = SidecarSpec {
+                name: "transfer-harness-child-tree".into(),
+                program: std::path::PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "sleep 300 & sleep 300 & wait".into()],
+                env: Vec::new(),
+                cwd: None,
+                kill_on_host_exit: true,
+            };
+            match supervisor.spawn_managed("transfer-harness", spec) {
+                Ok(pid) => println!("transfer-flow: spawned live child tree {:?}", pid),
+                Err(error) => {
+                    eprintln!("transfer-flow: FAIL could not spawn child tree: {error}");
+                    std::process::exit(1);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        (views.open_task)(index);
+        views.run_task_action(crate::sidebar::TaskAction::Transfer, index);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let application = application.clone();
+        let status_path = status_path.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            if let Ok(text) = std::fs::read_to_string(&status_path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let state = value["state"].as_str().unwrap_or("");
+                    if state == "succeeded" {
+                        println!("transfer-flow: OK {}", text);
+                        application.quit();
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    if state == "failed" {
+                        eprintln!("transfer-flow: FAIL {}", text);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("transfer-flow: FAIL timed out waiting for {}", status_path.display());
+                std::process::exit(1);
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    });
+}
+
 fn start_schedule_smoke(views: &Rc<Views>, application: &gtk::Application) {
     views.window.present();
     if let Some(window) = views.window.window() {

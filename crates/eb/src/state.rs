@@ -61,11 +61,178 @@ fn task_json(task: &Task) -> serde_json::Value {
     })
 }
 
-pub fn save(store: &Store) {
-    save_to(store, &path(), &workspaces_path());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveEvidence {
+    pub state_path: String,
+    pub state_sha256: String,
 }
 
+struct TransferFreeze {
+    task_path: PathBuf,
+    workspaces_path: PathBuf,
+    flushed: bool,
+}
+
+static TRANSFER_FREEZE: std::sync::Mutex<Option<TransferFreeze>> =
+    std::sync::Mutex::new(None);
+
+fn freeze_lock() -> Result<std::sync::MutexGuard<'static, Option<TransferFreeze>>, String> {
+    TRANSFER_FREEZE
+        .lock()
+        .map_err(|_| "transfer freeze state is poisoned".to_string())
+}
+
+fn ensure_writable(
+    freeze: &Option<TransferFreeze>,
+    task_path: &Path,
+    workspace_path: &Path,
+) -> Result<(), String> {
+    if let Some(freeze) = freeze {
+        if task_path == freeze.task_path || workspace_path == freeze.workspaces_path {
+            return Err(
+                "host state writes are blocked while the transfer freeze window is active"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Begin the held source freeze window: normal host state saves are refused
+/// from here until [`end_transfer_freeze`], leaving room for exactly one
+/// privileged flush of the frozen state files.
+pub(crate) fn begin_transfer_freeze() -> Result<(), String> {
+    let task_path = path();
+    let workspaces_path = workspaces_path();
+    begin_transfer_freeze_paths(task_path, workspaces_path)
+}
+
+pub(crate) fn begin_transfer_freeze_paths(
+    task_path: PathBuf,
+    workspaces_path: PathBuf,
+) -> Result<(), String> {
+    let mut freeze = freeze_lock()?;
+    if freeze.is_some() {
+        return Err("a transfer freeze window is already active".to_string());
+    }
+    *freeze = Some(TransferFreeze {
+        task_path,
+        workspaces_path,
+        flushed: false,
+    });
+    Ok(())
+}
+
+pub(crate) fn end_transfer_freeze() {
+    if let Ok(mut freeze) = freeze_lock() {
+        *freeze = None;
+    }
+}
+
+pub(crate) fn transfer_freeze_active() -> bool {
+    freeze_lock().map(|freeze| freeze.is_some()).unwrap_or(true)
+}
+
+/// Run `f` while holding the transfer freeze gate, failing if a freeze window
+/// is active. Used to make child spawning atomic with freeze activation.
+pub(crate) fn with_unfrozen<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let freeze = freeze_lock()?;
+    if freeze.is_some() {
+        return Err("host source is frozen for transfer; operation blocked".to_string());
+    }
+    Ok(f())
+}
+
+pub fn save(store: &Store) {
+    if let Err(error) = save_to_checked(store, &path(), &workspaces_path()) {
+        eprintln!("[evobuddy] could not save state: {error}");
+    }
+}
+
+/// Save the store and return the on-disk state file plus its SHA-256, so a
+/// transfer can prove the flushed state matches disk.
+pub fn save_checked(store: &Store) -> Result<SaveEvidence, String> {
+    save_checked_to(store, &path(), &workspaces_path())
+}
+
+fn save_checked_to(
+    store: &Store,
+    task_path: &Path,
+    workspace_path: &Path,
+) -> Result<SaveEvidence, String> {
+    let freeze = freeze_lock()?;
+    ensure_writable(&freeze, task_path, workspace_path)?;
+    save_to_checked_locked(store, task_path, workspace_path)?;
+    read_save_evidence(task_path)
+}
+
+fn read_save_evidence(task_path: &Path) -> Result<SaveEvidence, String> {
+    let bytes = std::fs::read(task_path)
+        .map_err(|error| format!("could not reread {}: {error}", task_path.display()))?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(SaveEvidence {
+        state_path: task_path.to_string_lossy().into_owned(),
+        state_sha256: format!("sha256:{hex}"),
+    })
+}
+
+/// The single privileged state flush inside a held transfer freeze. Normal
+/// saves stay blocked; a second flush is refused so UI/state mutations made
+/// after the flush cannot slip into the frozen snapshot.
+pub(crate) fn save_transfer_flush(store: &Store) -> Result<SaveEvidence, String> {
+    save_transfer_flush_to(store, &path(), &workspaces_path())
+}
+
+fn save_transfer_flush_to(
+    store: &Store,
+    task_path: &Path,
+    workspace_path: &Path,
+) -> Result<SaveEvidence, String> {
+    let mut freeze = freeze_lock()?;
+    let Some(freeze) = freeze.as_mut() else {
+        return Err("transfer state flush requires an active freeze window".to_string());
+    };
+    if task_path != freeze.task_path || workspace_path != freeze.workspaces_path {
+        return Err("transfer state flush paths do not match the frozen state paths".to_string());
+    }
+    if freeze.flushed {
+        return Err(
+            "transfer state flush was already performed; post-flush state writes are blocked"
+                .to_string(),
+        );
+    }
+    save_to_checked_locked(store, task_path, workspace_path)?;
+    let evidence = read_save_evidence(task_path)?;
+    freeze.flushed = true;
+    Ok(evidence)
+}
+
+#[cfg(test)]
 fn save_to(store: &Store, task_path: &Path, workspaces_path: &Path) {
+    let _ = save_to_checked(store, task_path, workspaces_path);
+}
+
+fn save_to_checked(
+    store: &Store,
+    task_path: &Path,
+    workspaces_path: &Path,
+) -> Result<(), String> {
+    let freeze = freeze_lock()?;
+    ensure_writable(&freeze, task_path, workspaces_path)?;
+    save_to_checked_locked(store, task_path, workspaces_path)
+}
+
+fn save_to_checked_locked(
+    store: &Store,
+    task_path: &Path,
+    workspaces_path: &Path,
+) -> Result<(), String> {
     let app = store.borrow();
     let tasks: Vec<_> = app.tasks.iter().map(task_json).collect();
     let workspaces = serde_json::to_value(&app.workspaces).unwrap_or_default();
@@ -74,15 +241,13 @@ fn save_to(store: &Store, task_path: &Path, workspaces_path: &Path) {
     let task_bytes = serde_json::to_vec_pretty(&tasks).unwrap_or_else(|_| b"[]".to_vec());
     let workspace_bytes =
         serde_json::to_vec_pretty(&workspaces).unwrap_or_else(|_| b"[]".to_vec());
-    if let Err(error) = write_atomic(task_path, &task_bytes) {
-        eprintln!("[evobuddy] could not save {}: {error}", task_path.display());
-    }
-    if let Err(error) = write_atomic(workspaces_path, &workspace_bytes) {
-        eprintln!(
-            "[evobuddy] could not save {}: {error}",
-            workspaces_path.display()
-        );
-    }
+    write_atomic(task_path, &task_bytes).map_err(|error| {
+        format!("could not save {}: {error}", task_path.display())
+    })?;
+    write_atomic(workspaces_path, &workspace_bytes).map_err(|error| {
+        format!("could not save {}: {error}", workspaces_path.display())
+    })?;
+    Ok(())
 }
 
 /// Write `bytes` to `path` through a same-directory temporary file so a crash
@@ -396,6 +561,12 @@ pub fn apply_review_resolution(tasks: &mut [Task], resolution: &ReviewResolution
 }
 
 #[cfg(test)]
+pub(crate) fn test_freeze_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -610,6 +781,7 @@ mod tests {
     /// restart; a task saved before the field existed still loads as `None`.
     #[test]
     fn acp_session_id_round_trips_through_state_save_and_load() {
+        let _serial = test_freeze_serial();
         struct EnvGuard(Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -833,4 +1005,137 @@ mod tests {
         assert_eq!(loaded.tasks[0].title, "already saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn save_checked_reports_the_exact_flushed_state_digest() {
+        let dir = temp_dir("checked-save");
+        let task_path = dir.join("tasks.json");
+        let workspaces_path = dir.join("workspaces.json");
+        let mut app = crate::model::App::new();
+        let index = app.begin_task("flushed before transfer").unwrap();
+        app.tasks[index].adopted = true;
+        let store = crate::model::store(app);
+        let evidence = save_checked_to(&store, &task_path, &workspaces_path).unwrap();
+        assert_eq!(evidence.state_path, task_path.to_string_lossy());
+        let bytes = std::fs::read(&task_path).unwrap();
+        use sha2::{Digest, Sha256};
+        let actual = format!("sha256:{:x}", Sha256::digest(&bytes));
+        assert_eq!(evidence.state_sha256, actual);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed[0]["title"], "flushed before transfer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&task_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "flushed state must stay private");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FreezeRelease;
+    impl Drop for FreezeRelease {
+        fn drop(&mut self) {
+            end_transfer_freeze();
+        }
+    }
+
+    #[test]
+    fn transfer_freeze_blocks_ui_state_mutations_and_allows_exactly_one_flush() {
+        let _serial = test_freeze_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "eb-state-freeze-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let task_path = dir.join("tasks.json");
+        let workspaces_path = dir.join("workspaces.json");
+        let mut app = crate::model::App::new();
+        let index = app.begin_task("frozen task").unwrap();
+        app.tasks[index].title = "frozen task".into();
+        let store = std::rc::Rc::new(std::cell::RefCell::new(app));
+
+        begin_transfer_freeze_paths(task_path.clone(), workspaces_path.clone()).unwrap();
+        let _release = FreezeRelease;
+        assert!(transfer_freeze_active());
+
+        // Normal UI state saves are refused while the freeze is held.
+        let blocked = save_checked_to(&store, &task_path, &workspaces_path).unwrap_err();
+        assert!(blocked.contains("blocked"), "{blocked}");
+        assert!(!task_path.exists());
+        assert!(save_to_checked(&store, &task_path, &workspaces_path)
+            .unwrap_err()
+            .contains("blocked"));
+        assert!(with_unfrozen(|| 7).is_err());
+
+        // The one-shot privileged flush lands the frozen snapshot.
+        let evidence = save_transfer_flush_to(&store, &task_path, &workspaces_path).unwrap();
+        let flushed = std::fs::read(&task_path).unwrap();
+        assert_eq!(
+            evidence.state_sha256,
+            format!("sha256:{}", {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(&flushed);
+                let mut hex = String::new();
+                for byte in digest {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                hex
+            })
+        );
+
+        // Post-flush UI mutation and a second flush are both refused.
+        store.borrow_mut().tasks[index].title = "mutated after flush".into();
+        let blocked = save_checked_to(&store, &task_path, &workspaces_path).unwrap_err();
+        assert!(blocked.contains("blocked"), "{blocked}");
+        let second = save_transfer_flush_to(&store, &task_path, &workspaces_path).unwrap_err();
+        assert!(second.contains("already"), "{second}");
+        assert_eq!(std::fs::read(&task_path).unwrap(), flushed);
+        assert!(!with_unfrozen(|| 7).is_ok());
+
+        // Releasing the freeze reopens normal writes.
+        drop(_release);
+        assert!(!transfer_freeze_active());
+        save_checked_to(&store, &task_path, &workspaces_path).unwrap();
+        let saved = std::fs::read_to_string(&task_path).unwrap();
+        assert!(saved.contains("mutated after flush"), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_flush_refuses_without_active_freeze_and_wrong_paths() {
+        let _serial = test_freeze_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "eb-state-freeze-none-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let task_path = dir.join("tasks.json");
+        let workspaces_path = dir.join("workspaces.json");
+        let store = std::rc::Rc::new(std::cell::RefCell::new(crate::model::App::new()));
+        assert!(save_transfer_flush_to(&store, &task_path, &workspaces_path)
+            .unwrap_err()
+            .contains("active freeze"));
+
+        begin_transfer_freeze_paths(task_path.clone(), workspaces_path.clone()).unwrap();
+        let _release = FreezeRelease;
+        assert!(begin_transfer_freeze_paths(task_path.clone(), workspaces_path.clone())
+            .unwrap_err()
+            .contains("already active"));
+        let other = dir.join("other-tasks.json");
+        assert!(save_transfer_flush_to(&store, &other, &workspaces_path)
+            .unwrap_err()
+            .contains("do not match"));
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

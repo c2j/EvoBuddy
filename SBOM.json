@@ -1156,6 +1156,18 @@
    "version": "0.7.42"
   },
   {
+   "bom-ref": "pkg:cargo/eb-transfer@0.7.42",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "name": "eb-transfer",
+   "purl": "pkg:cargo/eb-transfer@0.7.42",
+   "type": "library",
+   "version": "0.7.42"
+  },
+  {
    "bom-ref": "pkg:cargo/encoding_rs@0.8.44",
    "licenses": [
     {

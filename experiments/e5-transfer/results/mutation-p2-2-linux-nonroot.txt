@@ -1,0 +1,133 @@
+=== P2-2 CI-follow-up mutation: private-workspace check removed (exposed workspace must fail closed) ===
+mutation_id=mutation-p2-2-linux-nonroot
+command=docker exec -u 1000:1000 -e TMPDIR=/tmp/ci-world eb-e5-ci-sim sh -c "umask 022; cd /work && cargo test -p eb-transfer --test flow"
+exit_code=101
+elapsed_seconds=1.22
+file=crates/eb-transfer/src/evidence.rs before_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68 mutated_sha256=8027843255aaf8cd9720475a6948f89dd667d96ddb6a1768e8f2556519cfcdf4
+
+
+running 18 tests
+test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
+test orchestrator_needs_review_fails_closed_without_source_release ... ok
+test orchestrator_one_click_end_to_end ... FAILED
+test orchestrator_concurrent_second_process_lock_is_busy ... FAILED
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... FAILED
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... FAILED
+test orchestrator_precommit_recheck_detects_external_writable_handle ... FAILED
+test client_get_migration_retries_single_dropped_connection ... FAILED
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test client_wire_protocol_and_validation ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... FAILED
+test orchestrator_settings_and_journal_identity_are_strict ... FAILED
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... FAILED
+test orchestrator_resumes_after_quiesce_and_pack_failures ... FAILED
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... FAILED
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... FAILED
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... FAILED
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+
+failures:
+
+---- orchestrator_one_click_end_to_end stdout ----
+
+thread 'orchestrator_one_click_end_to_end' (8928) panicked at crates/eb-transfer/tests/flow.rs:351:10:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_concurrent_second_process_lock_is_busy stdout ----
+
+thread 'orchestrator_concurrent_second_process_lock_is_busy' (8924) panicked at crates/eb-transfer/tests/flow.rs:947:55:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- orchestrator_confirmed_journal_requires_resumed_target_evidence stdout ----
+
+thread 'orchestrator_confirmed_journal_requires_resumed_target_evidence' (8925) panicked at crates/eb-transfer/tests/flow.rs:1251:55:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent stdout ----
+
+thread 'orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent' (8926) panicked at crates/eb-transfer/tests/flow.rs:516:47:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_precommit_recheck_detects_external_writable_handle stdout ----
+
+thread 'orchestrator_precommit_recheck_detects_external_writable_handle' (8952) panicked at crates/eb-transfer/tests/flow.rs:1224:5:
+assertion `left == right` failed
+  left: String("ready")
+ right: "source_released"
+
+---- client_get_migration_retries_single_dropped_connection stdout ----
+
+thread 'client_get_migration_retries_single_dropped_connection' (8919) panicked at crates/eb-transfer/tests/flow.rs:1328:55:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_resumes_after_source_release_and_commit_failures stdout ----
+
+thread 'orchestrator_resumes_after_source_release_and_commit_failures' (9050) panicked at crates/eb-transfer/tests/flow.rs:593:9:
+release: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_settings_and_journal_identity_are_strict stdout ----
+
+thread 'orchestrator_settings_and_journal_identity_are_strict' (9052) panicked at crates/eb-transfer/tests/flow.rs:895:42:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_resumes_after_fence_stage_failure_without_requiescing stdout ----
+
+thread 'orchestrator_resumes_after_fence_stage_failure_without_requiescing' (9046) panicked at crates/eb-transfer/tests/flow.rs:564:54:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_resumes_after_quiesce_and_pack_failures stdout ----
+
+thread 'orchestrator_resumes_after_quiesce_and_pack_failures' (9049) panicked at crates/eb-transfer/tests/flow.rs:684:53:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_precommit_rechecks_held_freeze_workspace_and_state stdout ----
+
+thread 'orchestrator_precommit_rechecks_held_freeze_workspace_and_state' (9039) panicked at crates/eb-transfer/tests/flow.rs:1186:58:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_target_registration_preflight_failure_leaves_authority_unmoved stdout ----
+
+thread 'orchestrator_target_registration_preflight_failure_leaves_authority_unmoved' (9062) panicked at crates/eb-transfer/tests/flow.rs:1111:46:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+---- orchestrator_tamper_probes_fail_closed_before_controller_mutation stdout ----
+
+thread 'orchestrator_tamper_probes_fail_closed_before_controller_mutation' (9056) panicked at crates/eb-transfer/tests/flow.rs:859:54:
+called `Result::unwrap()` on an `Err` value: Evidence("external writer probe could not complete (fail-closed): could not inspect some process handles (fail-closed): pid 1 fd dir: Permission denied (os error 13); pid 2531 fd dir: Permission denied (os error 13); pid 2537 fd \"0\": Permission denied (os error 13); pid 2537 fd \"1\": Permission denied (os error 13); pid 2537 fd \"2\": Permission denied (os error 13); pid 2543 fd dir: Permission denied (os error 13)")
+
+
+failures:
+    client_get_migration_retries_single_dropped_connection
+    orchestrator_concurrent_second_process_lock_is_busy
+    orchestrator_confirmed_journal_requires_resumed_target_evidence
+    orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent
+    orchestrator_one_click_end_to_end
+    orchestrator_precommit_recheck_detects_external_writable_handle
+    orchestrator_precommit_rechecks_held_freeze_workspace_and_state
+    orchestrator_resumes_after_fence_stage_failure_without_requiescing
+    orchestrator_resumes_after_quiesce_and_pack_failures
+    orchestrator_resumes_after_source_release_and_commit_failures
+    orchestrator_settings_and_journal_identity_are_strict
+    orchestrator_tamper_probes_fail_closed_before_controller_mutation
+    orchestrator_target_registration_preflight_failure_leaves_authority_unmoved
+
+test result: FAILED. 5 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+warning: function `workspace_private_to_other_uids` is never used
+   --> crates/eb-transfer/src/evidence.rs:504:4
+    |
+504 | fn workspace_private_to_other_uids(canonical: &Path) -> bool {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `eb-transfer` (lib) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.98s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+error: test failed, to rerun pass `-p eb-transfer --test flow`
+
+
+after_sha256=ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68
+verdict=RED_EXPECTED_PASS

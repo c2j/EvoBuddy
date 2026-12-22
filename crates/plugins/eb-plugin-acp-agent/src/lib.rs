@@ -39,7 +39,7 @@ use eb_api::{
 use serde_json::{json, Value};
 
 mod process_tree;
-use process_tree::ProcessTree;
+pub use process_tree::{ProcessStopReport, ProcessTree};
 
 /// Grok's private "a session row changed" notification. Its upserted row carries
 /// `activity`: `working` for as long as the session has running work — including
@@ -324,6 +324,79 @@ impl AcpAgent {
 
     pub fn from_env() -> Option<Self> {
         AcpConfig::from_env().map(Self::new)
+    }
+
+    /// Stop every process owned by this agent and return verified stop
+    /// evidence. Fails closed if a turn is in flight (the session lock is
+    /// held for the full turn) or if any process tree or process group
+    /// survives the stop deadline.
+    pub fn quiesce(&self) -> Result<Vec<ProcessStopReport>, String> {
+        let mut slot = match self.session.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("ACP session lock is poisoned; process state is unknown".to_string())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("an ACP turn is still in flight".to_string())
+            }
+        };
+        let session = slot.take();
+        let mut trees: Vec<ProcessTree> = Vec::new();
+        let mut terminal_children: Vec<(ProcessTree, Arc<Mutex<Option<Child>>>)> = Vec::new();
+        if let Some(mut session) = session {
+            trees.push(session.tree.clone());
+            for terminal in session.terminals.values_mut() {
+                trees.push(terminal.tree.clone());
+                terminal_children.push((terminal.tree.clone(), terminal.process.clone()));
+            }
+            // Kill and reap the root child before verifying liveness: an
+            // unreaped zombie still answers kill(pid, 0).
+            let _ = session.child.kill();
+            let _ = session.child.wait();
+        }
+        for (_, process) in &terminal_children {
+            let child = {
+                let mut guard = process.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        {
+            let mut cancel = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+            cancel.stdin = None;
+            cancel.session_id = None;
+            cancel.pid = None;
+            if let Some(tree) = cancel.tree.take() {
+                trees.push(tree);
+            }
+        }
+        let mut reports: Vec<ProcessStopReport> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for tree in trees {
+            let root = tree.root_pid();
+            if root == 0 || reports.iter().any(|report| report.root_pid == root) {
+                continue;
+            }
+            let report = tree.stop_and_verify(Duration::from_secs(3));
+            if !report.verified_stopped || !report.alive_pids.is_empty() {
+                failed.push(format!(
+                    "pid {} (group {:?}) not verified stopped: {}",
+                    report.root_pid, report.group_id, report.detail
+                ));
+            }
+            reports.push(report);
+        }
+        if !failed.is_empty() {
+            return Err(format!(
+                "ACP processes did not stop: {}",
+                failed.join("; ")
+            ));
+        }
+        reports.sort_by_key(|report| report.root_pid);
+        Ok(reports)
     }
 
     /// Whether the next turn at `workspace` cannot reuse the live session
@@ -5136,4 +5209,119 @@ time.sleep(60)\n";
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+
+    #[test]
+    fn quiesce_without_a_live_session_is_empty_and_clean() {
+        let agent = AcpAgent::new(fixture_config());
+        let reports = agent.quiesce().expect("idle agent quiesce");
+        assert!(reports.is_empty());
+    }
+
+    #[test]
+    fn quiesce_fails_closed_while_a_turn_holds_the_session() {
+        let agent = AcpAgent::new(fixture_config());
+        let held = lock(&agent.session);
+        let error = agent.quiesce().unwrap_err();
+        assert!(error.contains("in flight"), "{error}");
+        drop(held);
+        assert!(agent.quiesce().expect("idle after lock release").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_stop_and_verify_reaps_children_and_reports_evidence() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 300 & sleep 300 & wait"]);
+        ProcessTree::prepare_command(&mut command);
+        let mut child = command.spawn().expect("spawn tree root");
+        let root_pid = child.id();
+        let tree = ProcessTree::attach(root_pid);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = child.kill();
+        let _ = child.wait();
+        let report = tree.stop_and_verify(Duration::from_secs(3));
+        assert!(report.verified_stopped, "{}", report.detail);
+        assert!(report.root_stopped, "{}", report.detail);
+        assert_eq!(report.root_pid, root_pid);
+        assert_eq!(report.group_id, Some(root_pid));
+        assert!(report.alive_pids.is_empty());
+        assert!(report.observed_pids.contains(&root_pid));
+        assert!(report.in_group_pids.iter().all(|pid| *pid != root_pid));
+        assert!(report.escaped_pids.iter().all(|pid| *pid != root_pid));
+        assert!(report.detail.contains("stopped"));
+        assert!(!ps_running(root_pid));
+        let _ = tree.stop_and_verify(Duration::from_millis(100));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiesce_stops_a_live_agent_tree_and_returns_verified_reports() {
+        if !python_available() {
+            eprintln!("skipping ACP integration test: python3 not available");
+            return;
+        }
+        let dir = temp_workspace("quiesce-tree");
+        let marker = dir.join("tree-pids.txt");
+        let agent = AcpAgent::new(tree_config("tree", &marker));
+        start_tree_turn(&agent, "hello", &dir);
+        let pids = wait_tree_marker(&marker, 2);
+        assert_eq!(pids.len(), 2, "expected in-group and escaped children: {pids:?}");
+        std::thread::sleep(Duration::from_millis(150));
+        let reports = agent.quiesce().expect("quiesce live agent");
+        assert!(!reports.is_empty(), "live session must produce stop evidence");
+        let in_group_pid = pids
+            .iter()
+            .find(|(name, _)| name == "in_group")
+            .map(|(_, pid)| *pid)
+            .expect("in-group pid marker");
+        let escaped_pid = pids
+            .iter()
+            .find(|(name, _)| name == "escaped")
+            .map(|(_, pid)| *pid)
+            .expect("escaped pid marker");
+        let mut saw_in_group = false;
+        let mut saw_escaped = false;
+        for report in &reports {
+            assert!(report.verified_stopped, "{}", report.detail);
+            assert!(report.root_stopped, "{}", report.detail);
+            assert!(report.alive_pids.is_empty());
+            assert!(report.root_pid != 0);
+            assert!(report.group_id.is_some());
+            assert!(!report.observed_pids.is_empty());
+            assert!(report.detail.contains("stopped"));
+            assert!(report.observed_pids.contains(&report.root_pid));
+            assert!(report.in_group_pids.iter().all(|pid| *pid != report.root_pid));
+            assert!(report.escaped_pids.iter().all(|pid| *pid != report.root_pid));
+            assert!(report
+                .in_group_pids
+                .iter()
+                .all(|pid| report.observed_pids.contains(pid)));
+            assert!(report
+                .escaped_pids
+                .iter()
+                .all(|pid| report.observed_pids.contains(pid)));
+            if report.in_group_pids.contains(&in_group_pid) {
+                saw_in_group = true;
+            }
+            if report.escaped_pids.contains(&escaped_pid) {
+                saw_escaped = true;
+            }
+        }
+        assert!(
+            saw_in_group,
+            "stop evidence must classify the in-group descendant: {reports:?}"
+        );
+        assert!(
+            saw_escaped,
+            "stop evidence must classify the escaped descendant: {reports:?}"
+        );
+        for (name, pid) in &pids {
+            assert!(
+                wait_pid_gone(*pid, Duration::from_secs(5)),
+                "{name} child {pid} survived quiesce"
+            );
+        }
+        assert!(agent.quiesce().expect("requiesce idle agent").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

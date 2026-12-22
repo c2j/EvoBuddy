@@ -51,6 +51,8 @@ eb-api = { path = "../eb-api" }
 # The execution kernel. The host adapts to it (src/kernel_bridge.rs); the
 # kernel never learns anything about the host.
 eb-kernel = { path = "../eb-kernel" }
+eb-handoff = { path = "../eb-handoff" }
+eb-transfer = { path = "../eb-transfer" }
 eb-plugin-nav = { path = "../plugins/eb-plugin-nav" }
 eb-plugin-notices = { path = "../plugins/eb-plugin-notices" }
 eb-plugin-composer = { path = "../plugins/eb-plugin-composer" }

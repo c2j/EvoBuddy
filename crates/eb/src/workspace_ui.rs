@@ -341,6 +341,9 @@ pub fn run_task(
             save_task_to_workspace(window, store, refresher, index);
         }
         crate::sidebar::TaskAction::ShareTask => share_task(store, index),
+        crate::sidebar::TaskAction::Transfer => {
+            crate::transfer::start(window, store, refresher, agent, index);
+        }
         crate::sidebar::TaskAction::OpenWindow => open_in_window(store, index),
         crate::sidebar::TaskAction::Archive => {
             let mut app = store.borrow_mut();
