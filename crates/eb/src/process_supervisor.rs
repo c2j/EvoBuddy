@@ -340,7 +340,7 @@ impl HostSupervisor {
                 "managed process '{name}' pid {root_pid} group {group:?} has no tracked process tree; cannot verify descendant stop"
             ));
         }
-        let mut reports = Vec::new();
+        let mut reports: Vec<eb_transfer::ProcessStopEvidence> = Vec::new();
         for (id, root_pid, group, name, tree) in snapshot {
             #[cfg(unix)]
             self.stop_managed(id)?;

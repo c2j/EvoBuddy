@@ -1,0 +1,7 @@
+# command: docker exec -i eb-e5-ci-sim sh -c 'python3 -' < /tmp/p2_2_foreign_lease.py
+# exit_code=0
+workspace=/tmp/eb-p2-2-foreign-lease-17227/ws mode=0o700 owner=1000:1000
+file=/tmp/eb-p2-2-foreign-lease-17227/ws/f mode=0o666 owner=1000:1000
+foreign_writer_pid=17228 uid=65534 holds open write handle opened before chmod 0700
+with_foreign_writer: read_lease=refused errno=11 (Resource temporarily unavailable)
+after_writer_stopped: read_lease=acquired

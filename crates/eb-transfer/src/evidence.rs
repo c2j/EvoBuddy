@@ -520,13 +520,108 @@ fn workspace_private_to_other_uids(canonical: &Path) -> bool {
     false
 }
 
-/// Scan a Linux-style procfs tree. Unreadable entries fail closed (`checked =
-/// false`) unless the entry belongs to another UID and the workspace path is
-/// private to the current UID, in which case other UIDs/groups cannot reach the
-/// workspace and the unreadable entry is irrelevant. Root-owned entries use the
-/// same rule because a non-root probe cannot inspect them and root already
-/// bypasses DAC. Same-UID or unidentifiable entries, and unreadable metadata
-/// for a handle that points into the workspace, always fail closed.
+/// True when `/proc/<pid>` identifies a zombie/dead task: dead tasks hold no
+/// file descriptors, so unreadable `/proc/<pid>/fd` entries for them are safe
+/// to skip instead of treating them as hidden writers.
+#[cfg(target_os = "linux")]
+fn linux_process_is_dead(proc_path: &Path) -> bool {
+    let Ok(status) = std::fs::read_to_string(proc_path.join("status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .and_then(|state| state.trim_start().chars().next())
+        .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'))
+}
+
+/// Acquire and immediately release a kernel read lease on every regular file in
+/// the workspace tree. A read lease is refused while any process holds a
+/// writable open handle on the inode, regardless of whether that process is
+/// visible in `/proc`; any error is reported so the probe fails closed.
+#[cfg(target_os = "linux")]
+fn validate_workspace_read_leases(canonical: &Path) -> std::result::Result<usize, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    fn walk(dir: &Path, checked: &mut usize) -> std::result::Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|error| format!("cannot enumerate workspace directory {}: {error}", dir.display()))?;
+        let mut entries = entries
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot enumerate workspace directory {}: {error}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("cannot stat workspace entry {}: {error}", path.display()))?;
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                walk(&path, checked)?;
+                continue;
+            }
+            if !file_type.is_file() {
+                return Err(format!(
+                    "workspace entry {} is not a regular file or directory; cannot lease-check",
+                    path.display()
+                ));
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|error| {
+                    format!(
+                        "cannot open workspace file {} for lease check: {error}",
+                        path.display()
+                    )
+                })?;
+            let lease = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
+            if lease == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EAGAIN) {
+                    return Err(format!(
+                        "workspace file {} has a conflicting writable open handle (read lease refused: {error})",
+                        path.display()
+                    ));
+                }
+                return Err(format!(
+                    "read lease on workspace file {} failed: {error}",
+                    path.display()
+                ));
+            }
+            let release = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
+            if release == -1 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!(
+                    "releasing read lease on workspace file {} failed: {error}",
+                    path.display()
+                ));
+            }
+            *checked += 1;
+        }
+        Ok(())
+    }
+
+    let mut checked = 0;
+    walk(canonical, &mut checked)?;
+    Ok(checked)
+}
+
+/// Scan a Linux-style procfs tree. Dead/zombie tasks are skipped (they hold no
+/// descriptors). Unreadable metadata fails closed (`checked = false`) unless
+/// the workspace is private to the current UID and the uncertainty is resolved
+/// by a kernel read-lease sweep of every regular workspace file: that sweep
+/// proves no existing writable open handle exists at probe time, including
+/// handles held by unreadable same-UID processes, unreadable other-UID/root
+/// processes, or a pre-existing foreign-UID handle opened before the workspace
+/// became private. Readable metadata for a writable foreign-UID handle is still
+/// reported as an active writer; only unreadable `/proc` entries are exempted
+/// by the private-workspace check. Unreadable metadata for a handle already
+/// known to point into the workspace, and any lease failure, always fail closed.
 #[cfg(target_os = "linux")]
 fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> ExternalWriterProbeEvidence {
     let owner_uid = |path: &Path| {
@@ -548,6 +643,7 @@ fn linux_probe_at_with_owner(
     let euid = unsafe { libc::geteuid() };
     let mut active = Vec::new();
     let mut unchecked: Vec<String> = Vec::new();
+    let mut lease_pending: Vec<String> = Vec::new();
     let mut ignored_other_uid = 0usize;
     let proc_dir = match std::fs::read_dir(proc_root) {
         Ok(proc_dir) => proc_dir,
@@ -577,14 +673,27 @@ fn linux_probe_at_with_owner(
             continue;
         }
         let proc_path = entry.path();
+        if linux_process_is_dead(&proc_path) {
+            continue;
+        }
         let other_uid_unreadable = workspace_private
             && owner_uid(&proc_path).is_some_and(|uid| uid != euid);
+        let mut pid_lease_pending = false;
+        let mut pid_permission_detail: Option<String> = None;
+        let mut pid_permission_count = 0usize;
         let fds_path = proc_path.join("fd");
         let fds = match std::fs::read_dir(&fds_path) {
             Ok(fds) => fds,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if linux_process_is_dead(&proc_path) => continue,
             Err(_) if other_uid_unreadable => {
                 ignored_other_uid += 1;
+                continue;
+            }
+            Err(error)
+                if workspace_private && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                lease_pending.push(format!("pid {pid} fd dir: {error}"));
                 continue;
             }
             Err(error) => {
@@ -595,8 +704,17 @@ fn linux_probe_at_with_owner(
         let command = match std::fs::read_to_string(proc_path.join("comm")) {
             Ok(text) => text.trim().to_string(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if linux_process_is_dead(&proc_path) => continue,
             Err(_) if other_uid_unreadable => {
                 ignored_other_uid += 1;
+                format!("pid-{pid}")
+            }
+            Err(error)
+                if workspace_private && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                pid_lease_pending = true;
+                pid_permission_detail = Some(format!("pid {pid} comm: {error}"));
+                pid_permission_count = 1;
                 format!("pid-{pid}")
             }
             Err(error) => {
@@ -604,11 +722,26 @@ fn linux_probe_at_with_owner(
                 format!("pid-{pid}")
             }
         };
+        let mut dead = false;
         for fd_entry in fds {
             let fd_entry = match fd_entry {
                 Ok(fd_entry) => fd_entry,
+                Err(_) if linux_process_is_dead(&proc_path) => {
+                    dead = true;
+                    break;
+                }
                 Err(_) if other_uid_unreadable => {
                     ignored_other_uid += 1;
+                    continue;
+                }
+                Err(error)
+                    if workspace_private && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    pid_lease_pending = true;
+                    pid_permission_count += 1;
+                    if pid_permission_detail.is_none() {
+                        pid_permission_detail = Some(format!("pid {pid} fd entry: {error}"));
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -620,8 +753,22 @@ fn linux_probe_at_with_owner(
             let target = match std::fs::read_link(fd_entry.path()) {
                 Ok(target) => target,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if linux_process_is_dead(&proc_path) => {
+                    dead = true;
+                    break;
+                }
                 Err(_) if other_uid_unreadable => {
                     ignored_other_uid += 1;
+                    continue;
+                }
+                Err(error)
+                    if workspace_private && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    pid_lease_pending = true;
+                    pid_permission_count += 1;
+                    if pid_permission_detail.is_none() {
+                        pid_permission_detail = Some(format!("pid {pid} fd {fd_name:?}: {error}"));
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -639,10 +786,18 @@ fn linux_probe_at_with_owner(
             let info = match std::fs::read_to_string(&fdinfo) {
                 Ok(info) => info,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if linux_process_is_dead(&proc_path) {
+                        dead = true;
+                        break;
+                    }
                     unchecked.push(format!("pid {pid} fdinfo {fd_name:?}: disappeared"));
                     continue;
                 }
                 Err(error) => {
+                    if linux_process_is_dead(&proc_path) {
+                        dead = true;
+                        break;
+                    }
                     unchecked.push(format!("pid {pid} fdinfo {fd_name:?}: {error}"));
                     continue;
                 }
@@ -667,6 +822,21 @@ fn linux_probe_at_with_owner(
                 });
             }
         }
+        if dead {
+            continue;
+        }
+        if pid_lease_pending {
+            let detail = pid_permission_detail
+                .unwrap_or_else(|| format!("pid {pid} proc metadata: Permission denied"));
+            if pid_permission_count > 1 {
+                lease_pending.push(format!(
+                    "{detail} (plus {} more unreadable proc metadata item(s) for pid {pid})",
+                    pid_permission_count - 1
+                ));
+            } else {
+                lease_pending.push(detail);
+            }
+        }
     }
     active.sort_by(|a, b| (a.pid, &a.path).cmp(&(b.pid, &b.path)));
     active.dedup();
@@ -682,7 +852,65 @@ fn linux_probe_at_with_owner(
             ),
         };
     }
-    let detail = if ignored_other_uid == 0 {
+    let lease_checked_files = if workspace_private
+        && (ignored_other_uid > 0 || !lease_pending.is_empty())
+    {
+        match validate_workspace_read_leases(canonical) {
+            Ok(checked_files) => Some(checked_files),
+            Err(error) => {
+                let mut reasons = Vec::new();
+                if !lease_pending.is_empty() {
+                    reasons.push(format!(
+                        "unreadable proc metadata: {}",
+                        lease_pending.join("; ")
+                    ));
+                }
+                if ignored_other_uid > 0 {
+                    reasons.push(format!(
+                        "ignored {ignored_other_uid} unreadable other-UID proc metadata item(s)"
+                    ));
+                }
+                reasons.push(format!(
+                    "workspace read-lease validation failed (fail-closed): {error}"
+                ));
+                return ExternalWriterProbeEvidence {
+                    platform,
+                    supported: true,
+                    checked: false,
+                    active_writers: active,
+                    detail: format!(
+                        "could not inspect some process handles (fail-closed): {}",
+                        reasons.join("; ")
+                    ),
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let detail = if let Some(checked_files) = lease_checked_files {
+        let mut detail = format!(
+            "scanned readable /proc/*/fd write bits at {}",
+            canonical.display()
+        );
+        let mut reasons = Vec::new();
+        if ignored_other_uid > 0 {
+            reasons.push(format!(
+                "ignored {ignored_other_uid} unreadable other-UID proc metadata item(s) because the workspace is inaccessible to other UIDs/groups (a current-UID-owned path component denies group/other access)"
+            ));
+        }
+        if !lease_pending.is_empty() {
+            reasons.push(format!(
+                "encountered {} unreadable same-UID/unidentifiable proc metadata item(s)",
+                lease_pending.len()
+            ));
+        }
+        detail.push_str(&format!(
+            "; {}; validated {checked_files} workspace regular file(s) with kernel read leases that fail while any writable open handle exists",
+            reasons.join(" and ")
+        ));
+        detail
+    } else if ignored_other_uid == 0 {
         format!(
             "scanned /proc/*/fd write bits for all visible processes at {}",
             canonical.display()
@@ -817,8 +1045,8 @@ mod linux_probe_tests {
             }
         };
 
-        // Private workspace: other UIDs/groups cannot reach it, so unreadable
-        // foreign-UID proc metadata does not make the probe unchecked.
+        // Private workspace: unreadable foreign-UID proc metadata is exempted
+        // only after the kernel read-lease sweep validates the workspace tree.
         let private = linux_probe_at_with_owner(
             "linux".into(),
             &workspace,
@@ -845,7 +1073,7 @@ mod linux_probe_tests {
         assert!(!exposed.checked, "{exposed:?}");
         assert!(exposed.detail.contains("fail-closed"), "{}", exposed.detail);
 
-        // Same-UID unreadable entries always fail closed, even for a private workspace.
+        // Same-UID non-permission unreadable entries still fail closed.
         let same_uid = |path: &Path| {
             if path.starts_with(&proc_root) {
                 Some(unsafe { libc::geteuid() })
@@ -881,6 +1109,210 @@ mod linux_probe_tests {
         assert!(!workspace_private_to_other_uids(&workspace));
         std::fs::remove_dir_all(&root).unwrap();
     }
+    #[test]
+    fn permission_denied_same_uid_proc_metadata_is_lease_validated() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = temp_root("permission-denied");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("nested")).unwrap();
+        let file = workspace.join("nested/data.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let fd_dir = proc_root.join("4242/fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(proc_root.join("4242/status"), b"State:\tS (sleeping)\n").unwrap();
+        std::fs::write(proc_root.join("4242/comm"), b"nondumpable\n").unwrap();
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let clean = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(clean.checked, "{clean:?}");
+        assert!(clean.detail.contains("read leases"), "{}", clean.detail);
+        assert!(clean.active_writers.is_empty(), "{clean:?}");
+
+        let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let blocked = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(!blocked.checked, "{blocked:?}");
+        assert!(blocked.detail.contains("fail-closed"), "{}", blocked.detail);
+        assert!(
+            blocked.detail.contains("conflicting writable open handle")
+                || blocked.detail.contains("writable open handle"),
+            "{}",
+            blocked.detail
+        );
+        drop(writer);
+
+        let clean_again = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(clean_again.checked, "{clean_again:?}");
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn zombie_proc_entry_with_unreadable_fd_dir_is_skipped_even_when_exposed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = temp_root("zombie-skip");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("77/fd")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(proc_root.join("77/status"), b"State:\tZ (zombie)\n").unwrap();
+        std::fs::write(proc_root.join("77/comm"), b"defunct\n").unwrap();
+        let fd_dir = proc_root.join("77/fd");
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let same_uid = |path: &Path| {
+            if path.starts_with(&proc_root) {
+                Some(unsafe { libc::geteuid() })
+            } else {
+                None
+            }
+        };
+        let evidence = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &same_uid,
+            false,
+        );
+        assert!(evidence.checked, "{evidence:?}");
+        assert!(evidence.active_writers.is_empty(), "{evidence:?}");
+        std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn readable_foreign_uid_writable_handle_is_not_exempted() {
+        let root = temp_root("foreign-readable");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("88/fd")).unwrap();
+        std::fs::create_dir_all(proc_root.join("88/fdinfo")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("data.txt");
+        std::fs::write(&file, b"x").unwrap();
+        symlink(&file, proc_root.join("88/fd/3")).unwrap();
+        std::fs::write(proc_root.join("88/fdinfo/3"), b"flags:\t0100001\n").unwrap();
+        std::fs::write(proc_root.join("88/comm"), b"foreign-writer\n").unwrap();
+        let foreign_uid = |path: &Path| {
+            if path.starts_with(&proc_root) {
+                Some(65_534)
+            } else {
+                None
+            }
+        };
+        let evidence = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &foreign_uid,
+            true,
+        );
+        assert!(evidence.checked, "{evidence:?}");
+        assert_eq!(evidence.active_writers.len(), 1, "{evidence:?}");
+        assert_eq!(evidence.active_writers[0].command, "foreign-writer");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn private_foreign_uid_exemption_fails_closed_on_preexisting_writable_handle() {
+        let root = temp_root("foreign-preexisting");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("999")).unwrap();
+        std::fs::write(proc_root.join("999/fd"), b"not a directory").unwrap();
+        std::fs::write(proc_root.join("999/comm"), b"foreign\n").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("data.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let foreign_uid = |path: &Path| {
+            if path.starts_with(&proc_root) {
+                Some(65_534)
+            } else {
+                None
+            }
+        };
+        let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let blocked = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &foreign_uid,
+            true,
+        );
+        assert!(!blocked.checked, "{blocked:?}");
+        assert!(blocked.detail.contains("fail-closed"), "{}", blocked.detail);
+        assert!(blocked.detail.contains("writable open handle"), "{}", blocked.detail);
+        drop(writer);
+        let clean = linux_probe_at_with_owner(
+            "linux".into(),
+            &workspace,
+            &proc_root,
+            &foreign_uid,
+            true,
+        );
+        assert!(clean.checked, "{clean:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn non_dumpable_external_writer_is_caught_by_read_lease_validation() {
+        let root = temp_root("nondumpable");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("data.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let marker = root.join("ready");
+        let script = r#"
+import ctypes, os, sys, time
+libc = ctypes.CDLL(None)
+if libc.prctl(4, 0, 0, 0, 0) != 0:
+    os._exit(3)
+f = open(sys.argv[1], 'r+')
+with open(sys.argv[2], 'w') as marker:
+    marker.write(str(os.getpid()))
+    marker.flush()
+time.sleep(30)
+"#;
+        let mut child = match std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(&file)
+            .arg(&marker)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                std::fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !marker.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("non-dumpable helper did not start");
+        }
+        let blocked = linux_probe_at("linux".into(), &workspace, Path::new("/proc"));
+        assert!(!blocked.checked, "{blocked:?}");
+        assert!(blocked.detail.contains("fail-closed"), "{}", blocked.detail);
+        assert!(blocked.detail.contains("writable open handle"), "{}", blocked.detail);
+        let _ = child.kill();
+        let _ = child.wait();
+        let clean = linux_probe_at("linux".into(), &workspace, Path::new("/proc"));
+        assert!(clean.checked, "{clean:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
 }
 
 #[cfg(target_os = "macos")]

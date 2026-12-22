@@ -1,19 +1,21 @@
 mutation-2: skip alive_pids and verified_stopped checks in ProcessStopEvidence::validate (crates/eb-transfer/src/evidence.rs)
-before_sha256: df48ee1c2cbebcca2dbbe80024c9031ef5065ac900b971f36f2decb71c30ff7f
-mutated_sha256: 2ae1bfcab59b1d668fdc01b7e31c75281b46c5a265f193a59281bcad03f8a905
-restored_sha256: df48ee1c2cbebcca2dbbe80024c9031ef5065ac900b971f36f2decb71c30ff7f
+before_sha256: ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68
+mutated_sha256: a7826f40e424b3926ed079fd08e5e59f0bc2b3234092b0460125c9baa8f93948
+restored_sha256: ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68
 primitive_test_exit_status: 101 (expected non-zero)
 flow_test_exit_status: 0 (expected zero: flow fixture uses valid evidence)
+primitive_elapsed_seconds: 0.77
+flow_elapsed_seconds: 0.99
 --- primitive test output ---
 
 running 1 test
-quiescence_evidence_validation_and_disk_probes --- FAILED
+test quiescence_evidence_validation_and_disk_probes ... FAILED
 
 failures:
 
 ---- quiescence_evidence_validation_and_disk_probes stdout ----
 
-thread 'quiescence_evidence_validation_and_disk_probes' (3706172) panicked at crates/eb-transfer/tests/primitives.rs:319:5:
+thread 'quiescence_evidence_validation_and_disk_probes' (9842) panicked at crates/eb-transfer/tests/primitives.rs:319:5:
 assertion failed: bad.validate().is_err()
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
@@ -23,9 +25,30 @@ failures:
 
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
 
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.70s
+     Running tests/primitives.rs (/tmp/eb-target/debug/build/eb-transfer/c4dad3230526ef55/out/primitives-c4dad3230526ef55)
 error: test failed, to rerun pass `-p eb-transfer --test primitives`
---- flow test output tail ---
 
-running 1 test
-.
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.21s
+--- flow test output tail ---
+test client_wire_protocol_and_validation ... ok
+test orchestrator_one_click_end_to_end ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
+test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_settings_and_journal_identity_are_strict ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
+test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
+test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
+verdict=RED_EXPECTED_PASS

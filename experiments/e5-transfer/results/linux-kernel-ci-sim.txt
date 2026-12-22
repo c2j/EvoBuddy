@@ -1,0 +1,137 @@
+# command: docker exec -u 1000:1000 -e TMPDIR=/tmp/ci-world eb-e5-ci-sim sh -c 'umask 022; cd /work && cargo test -p eb-kernel --test kernel && repeat spawn_returning_after_shutdown_never_announces_a_running_worker 10x'
+# exit_code=0
+=== kernel integration tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 46 tests
+test a_batch_refuses_a_second_writable_task_in_the_same_directory ... ok
+test cancelling_a_run_without_dispatches_reaches_cancelled ... ok
+test cancel_of_a_settled_or_reviewed_dispatch_is_refused_not_silently_dropped ... ok
+test cancelling_a_dispatch_invalidates_its_pending_approvals ... ok
+test crash_after_intent_write_leaves_dispatch_in_review_not_redispatched ... ok
+test approval_persists_pending_and_answers_with_version ... ok
+test crash_after_spawn_before_result_is_reviewed_and_never_auto_settled ... ok
+test crash_after_result_before_terminal_write_is_reviewed_not_settled ... ok
+test crash_before_intent_write_leaves_key_unconsumed_and_retryable ... ok
+test create_run_and_add_task_are_idempotent ... ok
+test event_log_gap_refuses_to_open_instead_of_replaying ... ok
+test dispatch_persists_intent_then_runs_to_settlement ... ok
+test confirmed_exited_in_a_cancelling_run_lands_the_task_terminal ... ok
+test granted_scope_is_refused_once_the_dispatch_is_cancelled ... ok
+test control_session_close_cancels_its_run ... ok
+test granted_scope_is_reused_within_the_same_dispatch_only ... ok
+test idempotency_key_reused_across_entities_is_a_conflict ... ok
+test late_result_after_cancel_is_dropped_and_reviewed_not_settled ... ok
+test observer_cannot_mutate_and_control_drop_cancels_run ... ok
+test reconcile_calls_the_factory_orphan_reaper ... ok
+test queue_policy_parks_task_instead_of_dispatching ... ok
+test pending_approval_is_invalidated_when_its_control_session_closes ... ok
+test refused_spawn_settles_the_run_instead_of_hanging_active ... ok
+test second_kernel_on_same_dir_reports_owner_conflict ... ok
+test settled_dispatch_is_not_re_reviewed_after_restart ... ok
+test run_completes_when_every_task_settles ... ok
+test revoked_grant_is_invalidated_and_cannot_be_answered ... ok
+test settled_dispatch_with_unconfirmed_exit_is_surfaced_not_reviewed ... ok
+test shared_writable_dir_is_rejected ... ok
+test slow_live_subscriber_gets_gap_but_log_stays_complete ... ok
+test short_lived_observer_command_acts_on_an_explicit_id_and_owns_nothing ... ok
+test cursor_resume_never_loses_events_across_reopen ... ok
+test cancel_run_during_spawn_never_reports_a_cancelled_run_with_a_settled_task ... ok
+test cancel_dispatch_during_spawn_is_recorded_and_never_settles_as_success ... ok
+test task_requiring_approval_is_refused_without_the_capability ... ok
+test terminal_run_refuses_new_tasks_and_dispatches ... ok
+test shutdown_refuses_new_work_and_records_unconfirmed_cancels ... ok
+test unconfirmed_cancel_escalates_to_review_not_silent_death ... ok
+test still_running_in_a_cancelling_run_reissues_the_cancel_instead_of_dropping_it ... ok
+test a_batch_persists_every_intent_before_any_worker_settles ... ok
+test unanswered_approval_expires_at_the_configured_ttl ... ok
+test spawn_failure_after_shutdown_convergence_settles_instead_of_staying_in_review ... ok
+test channel_close_never_rewrites_a_worker_that_awaits_a_cancel_verdict ... ok
+test shutdown_during_spawn_waits_out_the_grace_and_never_leaves_a_successful_attempt ... ok
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+test confirmed_exited_never_parks_a_ready_task_in_a_concurrently_cancelled_run ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+=== shutdown/spawn regression repeated 10x
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.63s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.63s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.62s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.63s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.63s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/kernel.rs (/tmp/eb-target/debug/build/eb-kernel/40404a1fdab277c0/out/kernel-40404a1fdab277c0)
+
+running 1 test
+test spawn_returning_after_shutdown_never_announces_a_running_worker ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.63s
+

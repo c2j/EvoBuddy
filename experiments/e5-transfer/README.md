@@ -7,14 +7,18 @@ confirmation, and the "no manual script steps" acceptance gate. Runner-side
 execution is out of scope; EvoRemote was used read-only as the Controller
 reference implementation.
 
-This revision also resolves the 118-r1 review findings: target `Resumed`
-acceptance, a held source-freeze window, concurrent test-harness lifecycle
-stability, Linux external-writer fail-closed probing, symlink-safe evidence
-loading, complete process-tree classification and documented configuration
-dependencies. The follow-up CI fixes regenerate the compliance manifest for
-`eb-transfer@0.7.42`, gate the `eb-handoff` `open_flags` import on Unix for the
-Windows target, and refine the Linux probe for non-root runners while keeping
-exposed workspaces fail-closed.
+This revision resolves the 118-r1 review findings and the 118-r2 CI follow-up:
+target `Resumed` acceptance, a held source-freeze window, concurrent test-harness
+lifecycle stability, Linux external-writer fail-closed probing, symlink-safe
+evidence loading, complete process-tree classification and documented
+configuration dependencies. The follow-up CI fixes regenerate the compliance
+manifest for `eb-transfer@0.7.42`, gate the `eb-handoff` `open_flags` import on
+Unix for the Windows target, refine the Linux probe for non-root runners while
+keeping exposed workspaces fail-closed, close the private-workspace foreign-UID
+writable-handle fail-open with kernel read-lease validation, skip unreaped
+zombie tasks, fix the Windows `evobuddy` E0282 type annotation, make the kernel
+spawn/shutdown regression test deterministic under scheduler load, and refresh
+mutation logs from the final head hashes.
 
 ## Review-finding fixes
 
@@ -57,24 +61,48 @@ exposed workspaces fail-closed.
   tolerates transient errors, and `Drop` joins the listener and all
   connection threads. Regression:
   `mock_controller_serves_concurrent_clients_despite_stalled_connections`.
-- **P2-2 Linux external-writer fail-closed (refined for non-root runners).**
-  Unreadable `/proc/<pid>/fd`, `comm` or link entries report `checked=false`
-  with an explicit fail-closed detail, except when the entry's `/proc/<pid>`
-  owner UID differs from the probe's effective UID *and* the canonical
-  workspace path is verified on the live filesystem to be inaccessible to
-  other UIDs/groups (a current-UID-owned path component is mode 0700 or
-  stricter). That unreadable foreign-UID entry cannot open a path into the
-  private workspace and is ignored (counted in the detail), which lets a
-  non-root Linux process pass despite unreadable root/system `/proc/*/fd`
-  entries; root-owned entries are included because a non-root probe cannot
-  inspect them and root privileges already bypass DAC. Same-UID or
-  unidentifiable entries, unreadable metadata for any handle whose link target
-  resolves inside the workspace, and any exposed workspace (including a
-  0755 workspace with no private owned ancestor) still fail closed with
-  `checked=false`. Quiescence and the pre-commit gate reject unsupported,
-  unchecked or non-empty probes. Five Linux-only tests cover unreadable fd
-  directory, comm/fdlink/fdinfo, private vs exposed foreign-UID entries, and
-  filesystem privacy detection.
+- **P2-2 Linux external-writer fail-closed (zombie + lease refinement).**
+  The probe fails closed on unreadable `/proc` metadata instead of silently
+  trusting it, with the following refinements:
+  - Dead/zombie `/proc/<pid>` entries (`State:` first char `Z`/`X`/`x`) hold
+    no file descriptors and are skipped before and during inspection (re-checked
+    if an fd entry/read fails or disappears), so unreaped defunct processes in a
+    non-root container no longer break quiescence.
+  - A workspace is private only when some current-UID-owned directory on its
+    canonical path has mode `& 0o077 == 0` (verified against the live
+    filesystem; euid 0 never qualifies).
+  - Readable `/proc/<pid>/fd` metadata is always inspected: a readable
+    foreign-UID process holding a writable handle under the workspace is still
+    reported in `active_writers` and is never exempted.
+  - Unreadable `/proc` metadata on a private workspace (other-UID entries,
+    including root-owned entries when running non-root, and same-UID or
+    unidentifiable `PermissionDenied` entries) is not blindly exempted. It
+    triggers a recursive kernel read-lease sweep of every regular file in the
+    canonical workspace: open read-only with `O_NOFOLLOW|O_CLOEXEC`, acquire
+    `F_SETLEASE`/`F_RDLCK`, then release with `F_UNLCK`. Linux refuses a read
+    lease with `EAGAIN` while any process holds a writable open handle on the
+    inode, so the sweep detects a pre-existing foreign-UID writable handle
+    opened before the workspace became private, a same-UID non-dumpable writer,
+    and writers hidden by unreadable `/proc`. Refusal or any open/lease/release
+    error yields `checked=false` with an explicit fail-closed detail; success
+    records the validated regular-file count.
+  - Exposed workspaces (no private current-UID-owned path component) still fail
+    closed on any unreadable entry; there is no exemption or lease fallback.
+    Hard uncertainty also fails closed without lease fallback:
+    non-PermissionDenied metadata errors, unreadable metadata for a handle
+    already known to point into the workspace (`fdinfo`/flags), missing or bad
+    fdinfo flags, and unsupported lease errors all yield `checked=false`.
+  Quiescence and the pre-commit gate reject unsupported, unchecked or non-empty
+  probes. Ten Linux-only tests cover unreadable fd directory,
+  comm/fdlink/fdinfo, private vs exposed foreign-UID entries, filesystem
+  privacy detection, same-UID `PermissionDenied` lease validation (clean,
+  writable-handle blocked, clean after drop), zombie entry skipped even when
+  the workspace is exposed, readable foreign-UID writable handle reported,
+  private-workspace pre-existing writable handle blocked then clean, and a
+  real non-dumpable helper caught through actual `/proc` lease validation.
+  The manual container check in
+  `results/linux-p2-2-foreign-writer-lease.txt` also shows `F_SETLEASE`
+  returning errno 11 against a uid 65534 handle opened before `chmod 0700`.
 - **P2-3 symlink-safe persistent evidence loading.** `secure_fs.rs` adds
   descriptor-anchored reads using `openat`/`O_NOFOLLOW` (parent directory and
   final component), `fstat` identity/size checks and content reads on the same
@@ -98,15 +126,29 @@ exposed workspaces fail-closed.
   below. `get_migration` retries once on a network/connection error (HTTP
   protocol/status errors are not retried), so one dropped GET reply does not
   abort a journaled run; regression test and mutation are included.
-- **CI follow-up (PR #118 head).** Regenerated `SBOM.json` and
-  `THIRD_PARTY_NOTICES.md` with `eb-transfer@0.7.42` via
-  `python3 packaging/generate_compliance.py`; gated the `open_flags` import in
-  `crates/eb-handoff/src/archive.rs` with `#[cfg(unix)]` (the function is
-  Unix-only) and verified
-  `cargo check -p eb-handoff -p eb-transfer --target x86_64-pc-windows-gnu`
-  exits 0; fixed the Linux non-root probe behavior above so the 18-test flow
-  suite passes 18/18 as a non-root user in a Linux container (previously 13
-  failed on unreadable `/proc/<root-pid>/fd` entries).
+- **CI follow-up (PR #118 head, including 118-r2 findings).**
+  - Linux non-root flow failures (13/18) reproduced under CI-like conditions
+    (`uid=1000 gid=1000`, `umask 022`, world-traversable `TMPDIR=/tmp/ci-world`)
+    with active foreign-UID, same-UID different-GID, same-UID non-dumpable and
+    un-reaped zombie processes. Root causes were fail-closed on zombie/unreadable
+    `/proc` metadata and a fail-open where the private-workspace exemption missed
+    a pre-existing foreign-UID writable handle. Fixes are the zombie skip,
+    readable foreign-handle reporting, kernel read-lease validation for private
+    workspaces, and continued fail-closed behavior for exposed workspaces.
+  - Windows smoke `E0282` at `reports.sort_by_key(|report| report.root_pid)` in
+    `crates/eb/src/process_supervisor.rs` fixed with an explicit
+    `Vec<eb_transfer::ProcessStopEvidence>` annotation; `cargo check -p evobuddy
+    --target x86_64-pc-windows-gnu` exits 0 (see evidence below).
+  - Linux smoke `eb-kernel` test
+    `spawn_returning_after_shutdown_never_announces_a_running_worker` failed
+    under scheduler delay with `bogus running transition: [(11, Registered,
+    Running), (15, Running, CancelUnconfirmed)]`. It was a wall-clock test race
+    (spawn could finish before `shutdown()` began), not a production kernel bug;
+    the test now holds `spawn()` in flight with a Condvar `SpawnGate` until
+    after `shutdown()` convergence while keeping the existing assertions.
+  - Regenerated compliance manifest via
+    `python3 packaging/generate_compliance.py`; `SBOM.json` and
+    `THIRD_PARTY_NOTICES.md` are unchanged for the current head.
 
 ## Code map
 
@@ -114,8 +156,8 @@ exposed workspaces fail-closed.
   - `evidence.rs`: quiescence evidence schema v3, fail-closed validation,
     held-freeze window evidence, streaming workspace tree digest, disk
     re-hash, stop-proof digest, external-writer probe (Linux `/proc/<pid>/fd` +
-    `fdinfo` fail-closed with private-workspace other-UID exemption, macOS
-    `lsof`).
+    `fdinfo` fail-closed with zombie skip + private-workspace kernel
+    read-lease validation, macOS `lsof`).
   - `secure_fs.rs`: descriptor-anchored symlink-refusing reads/stat/hashing.
   - `fence.rs`: `FenceMarker` (`state=handoff_fenced`, epoch, stop-proof and
     package digests, marker digest), exclusive atomic marker persistence, and
@@ -311,37 +353,56 @@ matching the host environment, and a host bind mount for `/data`.
 
 ## Tests, Linux semantics and mutations
 
-- Host default-concurrent workspace tests: `cargo test --workspace` exit 0 in
-  three consecutive rounds after the 118-r1 source changes, logged in
-  `results/workspace-tests-concurrent-rounds.txt`; a single 118-r1 run is in
-  `results/workspace-tests.txt`, and the CI-follow-up full macOS regression is
-  in `results/workspace-tests-ci-fixes.txt` (exit 0). Counts include
-  `eb-transfer` 4 lib tests (macOS; 9 on Linux), 18 flow + 9 primitive tests,
-  `eb-plugin-acp-agent` 53 tests (54 on Linux), `evobuddy` 346 tests,
-  `eb-handoff` 51 tests, and all other workspace crates; tests were only
-  added, none removed.
-- Linux container (aarch64 Debian bookworm, rustc 1.100.1):
-  root `cargo test -p eb-transfer -p eb-handoff` -> 51 `eb-handoff` + 7
-  `eb-transfer` lib (includes 3 Linux external-probe tests) + 18 flow + 9
-  primitives passed (`results/linux-tests.txt`); `cargo test -p
-  eb-plugin-acp-agent` -> 54 passed (`results/linux-plugin-tests.txt`,
-  includes the Linux zombie regression). CI-follow-up non-root run
-  (`uid=1000`): `cargo test -p eb-transfer -p eb-handoff` -> 51 `eb-handoff` +
-  9 `eb-transfer` lib (5 Linux external-probe tests) + 18 flow + 9 primitives
-  passed (`results/linux-tests-nonroot.txt`), and five default-concurrent
-  `cargo test -p eb-transfer --test flow` rounds each passed 18/18
-  (`results/linux-flow-rounds-nonroot.txt`). Windows target library check
-  `cargo check -p eb-handoff -p eb-transfer --target x86_64-pc-windows-gnu`
-  exit 0 (`results/windows-check-libs.txt`); a full-workspace cross-check
-  locally stops in GTK `pango-sys`/`cairo-sys` pkg-config because no MSYS2
-  GTK sysroot is installed. Platform issues fixed in this work: Linux-only
-  `OsString` formatting in `evidence.rs`; baseline `eb-handoff` hardcoded
-  x86_64 `O_NOFOLLOW`/`O_NONBLOCK` flags (now `libc` flags); Linux `alive_same`
-  zombie handling for containers whose PID 1 does not reap; Windows cfg gate
-  for the Unix `open_flags` import.
-- Mutations (temporarily reverted then restored byte-for-byte; new logs in
-  `results/mutation-p*.txt`, each `verdict=RED_EXPECTED_PASS` with restored
-  sha256 recorded):
+- Host final-head workspace tests: `cargo test --workspace` on macOS (aarch64)
+  exit 0, 38 test binaries, 1103 passed / 0 failed
+  (`results/workspace-tests-final.txt`). Counts include `eb-transfer` 4 lib
+  tests (macOS; 14 on Linux, including 10 Linux-only probe tests), 18 flow + 9
+  primitive tests, `eb-plugin-acp-agent` 53 tests (54 on Linux), `evobuddy`
+  346 tests, `eb-handoff` 51 tests, `eb-kernel` lib 53 plus integration suites
+  46/10/5/31/12, and all other workspace crates; tests were only added, none
+  removed. Earlier concurrent-round logs (`results/workspace-tests.txt`,
+  `results/workspace-tests-concurrent-rounds.txt`,
+  `results/workspace-tests-ci-fixes.txt`) are from the preceding 118-r1 head.
+- Linux container (aarch64 Debian bookworm, rustc 1.100.1, final head): run as
+  non-root `uid=1000 gid=1000`, `umask 022`, `TMPDIR=/tmp/ci-world` under a
+  world-traversable path with live foreign-UID (65534), same-UID different-GID
+  (1000:65534), same-UID non-dumpable and unreaped zombie processes present:
+  - `cargo test -p eb-handoff -p eb-transfer` exit 0: 51 `eb-handoff` + 14
+    `eb-transfer` lib + 18 flow + 9 primitives passed
+    (`results/linux-tests-ci-sim.txt`).
+  - Five default-concurrent `cargo test -p eb-transfer --test flow` rounds each
+    passed 18/18 (`results/linux-flow-rounds-ci-sim.txt`).
+  - `cargo test -p eb-kernel --test kernel` passed 46/46, and the
+    spawn/shutdown regression passed 10/10 repeated runs
+    (`results/linux-kernel-ci-sim.txt`).
+  - `cargo test -p eb-plugin-acp-agent` passed 54/54
+    (`results/linux-plugin-tests-ci-sim.txt`).
+  - Manual kernel read-lease check: uid 65534 writer holding an `r+` handle
+    opened while workspace was 0755, then workspace tightened to 0700; uid 1000
+    `F_SETLEASE`/`F_RDLCK` refused with errno 11 (`EAGAIN`), and succeeded after
+    the writer exited (`results/linux-p2-2-foreign-writer-lease.txt`).
+- Windows target check (final head): `DOCS_RS=1
+  WINDRES=/tmp/eb-win-tools/windres AR=/tmp/eb-win-tools/ar cargo check -p
+  evobuddy --target x86_64-pc-windows-gnu` exit 0
+  (`results/windows-check-evobuddy.txt`). `DOCS_RS=1` lets gtk-rs sys crates
+  skip native pkg-config probes, and temporary `WINDRES`/`AR` stub scripts
+  (windres creates an empty output file; ar touches the requested archive)
+  stand in for absent MSYS2/GTK cross tools because `cargo check` type-checks
+  without linking. This covers the `evobuddy` Windows cfg path where E0282
+  occurred; the earlier `results/windows-check-libs.txt` was library-only, and
+  the final Linux logs cover the remaining crates.
+- Platform issues fixed in this work: Linux-only `OsString` formatting in
+  `evidence.rs`; baseline `eb-handoff` hardcoded x86_64
+  `O_NOFOLLOW`/`O_NONBLOCK` flags (now `libc` flags); Linux `alive_same` zombie
+  handling for containers whose PID 1 does not reap; Windows cfg gate for the
+  Unix `open_flags` import; explicit Windows `Vec` type at
+  `process_supervisor.rs`; deterministic `SpawnGate` for the kernel
+  spawn-after-shutdown test.
+- Mutations (temporarily reverted then restored byte-for-byte; each log records
+  the tested file's `before_sha256`, `mutated_sha256`, restored
+  `after_sha256` and `verdict=RED_EXPECTED_PASS`; all final P2-2 and
+  stop-evidence logs record the current `crates/eb-transfer/src/evidence.rs`
+  hash `ebac54e34ab548b8f95af0820b90b28aea3d2e42cf0f0b52eb527456f7c50a68`):
   - P1-1 confirmation phase guard removed -> client lib test failed.
   - P1-1 journal `Confirmed` phase/start-state/timestamp validation removed ->
     flow test `orchestrator_confirmed_journal_requires_resumed_target_evidence`
@@ -353,20 +414,26 @@ matching the host environment, and a host bind mount for `/data`.
     failed.
   - P2-1 MockController connection handling serialized -> concurrent
     stalled-connection test failed.
-  - P2-2 Linux probe reports `checked=true` on unreadable entries -> both
-    Linux fail-closed tests failed (`results/mutation-p2-2-linux-fail-closed.txt`).
-  - P2-2 CI-follow-up mutation: unreadable foreign-UID entries no longer
-    ignored even for a private workspace -> non-root flow suite reproduced
-    5 passed/13 failed and
-    `unreadable_other_uid_entry_requires_private_workspace` failed
+  - P2-2 Linux probe reports `checked=true` on unreadable entries -> 3
+    fail-closed tests failed (`results/mutation-p2-2-linux-fail-closed.txt`).
+  - P2-2 private-workspace check removed -> non-root flow suite reproduced
+    5 passed / 13 failed, showing exposed workspaces stay fail-closed
     (`results/mutation-p2-2-linux-nonroot.txt`).
+  - P2-2 kernel read-lease validation bypassed -> 3 probe tests failed
+    (non-dumpable external writer, same-UID permission-denied lease validation,
+    private-workspace pre-existing writable handle)
+    (`results/mutation-p2-2-ci-lease.txt`).
+  - P2-2 zombie/dead proc skip disabled -> zombie unreadable-fd test failed
+    (`results/mutation-p2-2-ci-zombie-skip.txt`).
   - P2-3 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW` removed -> secure_fs lib test and
     flow tamper-probe symlink test failed.
   - P2-4 descendant classification skipped -> plugin process-tree quiesce test
     failed; Linux zombie filter removed -> Linux zombie test failed.
   - P3 `get_migration` network retry removed -> dropped-GET flow test failed.
-  - Earlier gate mutation and stop-evidence mutation logs remain in
-    `results/mutation-1-gate.txt` and `results/mutation-2-stop-evidence.txt`.
+  - Gate mutation remains valid at the current `gate.rs` hash
+    (`results/mutation-1-gate.txt`), and the stop-evidence mutation is refreshed
+    from the final head (`results/mutation-2-stop-evidence.txt`: primitive
+    validation test fails, flow stays green on valid evidence).
 
 ## Public API / behavior disclosures for review
 
@@ -413,22 +480,43 @@ matching the host environment, and a host bind mount for `/data`.
   (fixes aarch64 Linux symlink refusal; contract behavior unchanged). The
   `archive.rs` `open_flags` import is `#[cfg(unix)]`, matching the function's
   Unix-only definition; no Unix behavior changes.
-- `eb-transfer` Linux probe behavior (refinement, disclosed): unreadable
-  other-UID `/proc` metadata (including root-owned entries when running
-  non-root) is accepted only when the workspace path is verified private
-  (current-UID-owned component with no group/other permission); exposed
-  workspaces, same-UID/unidentifiable entries and unreadable workspace-target
-  handle metadata remain fail-closed.
-- Frozen boundary: `crates/eb-kernel` and its wire schema were not modified;
-  E1 `capture_id` barrier contract semantics were not regressed; EvoRemote was
-  not modified.
+- `eb-transfer` Linux probe behavior (refinement, disclosed): dead/zombie
+  tasks (`State` `Z`/`X`/`x`) are skipped; readable `/proc` writable handles
+  (including foreign UID) are reported; unreadable `/proc` metadata on an
+  exposed workspace always fails closed; on a private workspace
+  (current-UID-owned path component with no group/other permission), unreadable
+  proc metadata triggers kernel read-lease validation of every regular
+  workspace file, which fails closed (`checked=false`) while any writable open
+  handle exists, including pre-existing foreign-UID handles and unreadable
+  same-UID/non-dumpable processes. Lease open/acquire/release errors fail
+  closed.
+- Windows/E0282 fix: `crates/eb/src/process_supervisor.rs` now annotates the
+  `reports` vector explicitly as `Vec<eb_transfer::ProcessStopEvidence>`; no
+  behavior change, verified by the Windows target check of `evobuddy`.
+- Frozen boundary (disclosed per AGENTS #20): production `crates/eb-kernel/src`
+  and its wire schema were not modified. The frozen **test** file
+  `crates/eb-kernel/tests/kernel.rs` was modified: replaced wall-clock
+  `SlowSpawnHoldFactory` with Condvar `SpawnGate`/`GatedSpawnHoldFactory` and
+  held `spawn()` until after `shutdown()` convergence in
+  `spawn_returning_after_shutdown_never_announces_a_running_worker`. All
+  existing assertions remain; the change removes a scheduler-load timing race
+  that let spawn finish first and take the valid Running path. E1 `capture_id`
+  barrier contract semantics were not regressed; EvoRemote was not modified.
 
 ## Cleanup
 
-The fixed paths used for the run were cleaned up and verified absent:
-`docker rm -f evobuddy-e5-controller eb-e5-linux-tests eb-e5-linux-nonroot`,
-and removal of
-`/tmp/evobuddy-e5-e2e`, `/tmp/evobuddy-e5-ctrl-build.EGpihc`,
-`/tmp/evobuddy-e5-ctrl-ctx-path`, and the temporary mutation scripts/logs
-outside `results/`. The spawned harness child pids (`83747`, `83748`, `83749`)
-were also verified gone.
+After the final logs were captured, the CI-simulation container
+`eb-e5-ci-sim` (including its zombie, foreign-UID, different-GID and
+non-dumpable test processes) was removed with `docker rm -f eb-e5-ci-sim` and
+verified absent from `docker ps -a`; earlier containers
+`evobuddy-e5-controller`, `eb-e5-linux-tests` and `eb-e5-linux-nonroot` are
+also absent. Host scratch files were removed: `/tmp/eb-win-tools`,
+`/tmp/run_eb_mutations.py`, `/tmp/update_readme.py`,
+`/tmp/p2_2_foreign_lease.py`, `/tmp/final-*.log`, `/tmp/sim-flow-*.log`,
+`/tmp/sim-*-fixed.log`, `/tmp/eb-p2-2-foreign-lease-*`,
+`/tmp/macos-workspace-tests.log`, `/tmp/evobuddy-windows-check.log`,
+`/tmp/ci-51024667472.log`, `/tmp/adv3-root-path` and `/tmp/compliance.log`.
+Prior run fixed paths (`/tmp/evobuddy-e5-e2e`,
+`/tmp/evobuddy-e5-ctrl-build.EGpihc`, `/tmp/evobuddy-e5-ctrl-ctx-path`) and
+spawned harness child pids (`83747`, `83748`, `83749`) remain absent. Evidence
+logs under `experiments/e5-transfer/results/` are retained.
