@@ -1,15 +1,15 @@
 {
-  "schema_version": 1,
+  "schema_version": 3,
   "task_id": "task-e5-evidence-0001",
   "migration_id": "migration-e5-evidence-0001",
   "execution_id": "exec-e5-evidence-0001",
   "workspace_root": "/private/tmp/evobuddy-e5-e2e/workspace",
-  "captured_at_unix_ms": 1797924001697,
+  "captured_at_unix_ms": 1797929018374,
   "in_flight_turns": 0,
   "flush": {
     "state_saved": true,
     "state_path": "/tmp/evobuddy-e5-e2e/state/tasks.json",
-    "state_sha256": "sha256:93b8daa1ac3bfd1a17c5c071c22521119c47ce7a9cbbb0c8c961ac20d92321c0",
+    "state_sha256": "sha256:5f219226a351877e2e621c25eb5b3e45c47ac0355ccc48a20b4075236d926960",
     "kernel_cursor": 1,
     "kernel_events_flushed": true,
     "pending_host_requests": 0,
@@ -18,17 +18,33 @@
   "acp_processes": [],
   "managed_processes": [
     {
-      "root_pid": 27476,
-      "group_id": 27476,
+      "root_pid": 83747,
+      "group_id": 83747,
       "observed_pids": [
-        27476
+        83747,
+        83748,
+        83749
       ],
+      "root_stopped": true,
+      "in_group_pids": [
+        83748,
+        83749
+      ],
+      "escaped_pids": [],
       "alive_pids": [],
       "verified_stopped": true,
-      "detail": "managed process 'transfer-harness-child-tree' pid 27476 (group Some(27476)) stopped and verified gone"
+      "detail": "managed process 'transfer-harness-child-tree' pid 83747 (group Some(83747)) stopped and verified gone: process tree 83747 (group 83747) stopped; root_stopped=true verified 3 observed pid(s) (2 in-group, 0 escaped) and group empty"
     }
   ],
   "all_processes_stopped": true,
+  "freeze_window": {
+    "held": true,
+    "new_turns_blocked": true,
+    "child_spawns_blocked": true,
+    "state_writes_blocked": true,
+    "workspace_tree_digest": "sha256:ec4eb93043e8020bd98bad09898a61e2381ea8114585a0f318319d71574ea6d6",
+    "detail": "host held freeze active: new turns, scheduled dispatches, managed child spawns and state writes are blocked; one-shot state flush completed"
+  },
   "external_writers": {
     "platform": "macos",
     "supported": true,

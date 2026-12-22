@@ -5241,10 +5241,13 @@ time.sleep(60)\n";
         let _ = child.wait();
         let report = tree.stop_and_verify(Duration::from_secs(3));
         assert!(report.verified_stopped, "{}", report.detail);
+        assert!(report.root_stopped, "{}", report.detail);
         assert_eq!(report.root_pid, root_pid);
         assert_eq!(report.group_id, Some(root_pid));
         assert!(report.alive_pids.is_empty());
         assert!(report.observed_pids.contains(&root_pid));
+        assert!(report.in_group_pids.iter().all(|pid| *pid != root_pid));
+        assert!(report.escaped_pids.iter().all(|pid| *pid != root_pid));
         assert!(report.detail.contains("stopped"));
         assert!(!ps_running(root_pid));
         let _ = tree.stop_and_verify(Duration::from_millis(100));
@@ -5266,14 +5269,52 @@ time.sleep(60)\n";
         std::thread::sleep(Duration::from_millis(150));
         let reports = agent.quiesce().expect("quiesce live agent");
         assert!(!reports.is_empty(), "live session must produce stop evidence");
+        let in_group_pid = pids
+            .iter()
+            .find(|(name, _)| name == "in_group")
+            .map(|(_, pid)| *pid)
+            .expect("in-group pid marker");
+        let escaped_pid = pids
+            .iter()
+            .find(|(name, _)| name == "escaped")
+            .map(|(_, pid)| *pid)
+            .expect("escaped pid marker");
+        let mut saw_in_group = false;
+        let mut saw_escaped = false;
         for report in &reports {
             assert!(report.verified_stopped, "{}", report.detail);
+            assert!(report.root_stopped, "{}", report.detail);
             assert!(report.alive_pids.is_empty());
             assert!(report.root_pid != 0);
             assert!(report.group_id.is_some());
             assert!(!report.observed_pids.is_empty());
             assert!(report.detail.contains("stopped"));
+            assert!(report.observed_pids.contains(&report.root_pid));
+            assert!(report.in_group_pids.iter().all(|pid| *pid != report.root_pid));
+            assert!(report.escaped_pids.iter().all(|pid| *pid != report.root_pid));
+            assert!(report
+                .in_group_pids
+                .iter()
+                .all(|pid| report.observed_pids.contains(pid)));
+            assert!(report
+                .escaped_pids
+                .iter()
+                .all(|pid| report.observed_pids.contains(pid)));
+            if report.in_group_pids.contains(&in_group_pid) {
+                saw_in_group = true;
+            }
+            if report.escaped_pids.contains(&escaped_pid) {
+                saw_escaped = true;
+            }
         }
+        assert!(
+            saw_in_group,
+            "stop evidence must classify the in-group descendant: {reports:?}"
+        );
+        assert!(
+            saw_escaped,
+            "stop evidence must classify the escaped descendant: {reports:?}"
+        );
         for (name, pid) in &pids {
             assert!(
                 wait_pid_gone(*pid, Duration::from_secs(5)),

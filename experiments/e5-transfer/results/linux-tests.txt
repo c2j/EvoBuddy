@@ -1,67 +1,67 @@
     Updating crates.io index
  Downloading crates ...
-  Downloaded cfg-if v1.0.5
-  Downloaded cpufeatures v0.2.17
   Downloaded block-buffer v0.10.4
-  Downloaded crypto-common v0.1.7
-  Downloaded digest v0.10.7
+  Downloaded cfg-if v1.0.5
   Downloaded generic-array v0.14.7
   Downloaded itoa v1.0.18
-  Downloaded getrandom v0.4.3
-  Downloaded serde_derive v1.0.229
-  Downloaded version_check v0.9.5
-  Downloaded zmij v1.0.23
-  Downloaded sha2 v0.10.9
-  Downloaded unicode-ident v1.0.27
-  Downloaded quote v1.0.47
+  Downloaded memchr v2.8.3
   Downloaded proc-macro2 v1.0.107
-  Downloaded tinyvec v1.13.3
+  Downloaded cpufeatures v0.2.17
+  Downloaded crypto-common v0.1.7
+  Downloaded digest v0.10.7
+  Downloaded getrandom v0.4.3
+  Downloaded libc v0.2.190
+  Downloaded quote v1.0.47
+  Downloaded version_check v0.9.5
+  Downloaded unicode-ident v1.0.27
+  Downloaded zmij v1.0.23
   Downloaded serde_core v1.0.229
+  Downloaded sha2 v0.10.9
+  Downloaded tinyvec v1.13.3
+  Downloaded serde_derive v1.0.229
   Downloaded serde v1.0.229
+  Downloaded serde_json v1.0.154
   Downloaded typenum v1.20.1
   Downloaded unicode-normalization v0.1.26
-  Downloaded memchr v2.8.3
-  Downloaded serde_json v1.0.154
   Downloaded syn v3.0.9
-  Downloaded libc v0.2.190
    Compiling version_check v0.9.5
    Compiling proc-macro2 v1.0.107
-   Compiling quote v1.0.47
+   Compiling libc v0.2.190
    Compiling typenum v1.20.1
    Compiling unicode-ident v1.0.27
-   Compiling libc v0.2.190
+   Compiling quote v1.0.47
    Compiling serde_core v1.0.229
    Compiling zmij v1.0.23
-   Compiling getrandom v0.4.3
    Compiling cfg-if v1.0.5
-   Compiling serde_json v1.0.154
    Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling getrandom v0.4.3
    Compiling generic-array v0.14.7
    Compiling memchr v2.8.3
    Compiling itoa v1.0.18
    Compiling tinyvec v1.13.3
    Compiling unicode-normalization v0.1.26
    Compiling syn v3.0.9
-   Compiling block-buffer v0.10.4
    Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
    Compiling digest v0.10.7
    Compiling cpufeatures v0.2.17
    Compiling sha2 v0.10.9
    Compiling serde_derive v1.0.229
-   Compiling eb-handoff v0.7.42 (/src/crates/eb-handoff)
-   Compiling eb-transfer v0.7.42 (/src/crates/eb-transfer)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.53s
+   Compiling eb-handoff v0.7.42 (/work/crates/eb-handoff)
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.11s
      Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-handoff/0e8d1eee1dde1ca2/out/eb_handoff-0e8d1eee1dde1ca2)
 
 running 51 tests
 test archive::tests::extractor_rejects_symlink_destinations_and_unsafe_paths ... ok
 test archive::tests::writer_rejects_existing_destination_and_invalid_inputs ... ok
-test archive::tests::writer_rejects_workspace_changed_after_capture_and_cleans_temp ... ok
 test barrier::tests::capture_id_format_uniqueness_and_validation ... ok
 test barrier::tests::explicit_empty_events_are_bound_to_the_same_barrier ... ok
 test barrier::tests::orchestrator_supplied_capture_id_is_used_verbatim ... ok
 test barrier::tests::session_enforces_fixed_capture_order_and_duplicates ... ok
 test barrier::tests::stale_provider_blocks_capture_and_retries_with_same_capture_id ... ok
+test archive::tests::writer_rejects_workspace_changed_after_capture_and_cleans_temp ... ok
 test archive::tests::writer_tracks_object_identity_and_observed_missing_history ... ok
 test barrier::tests::workspace_capture_rejects_invalid_root_limits_and_metadata_caps ... ok
 test package::tests::category_table_matches_v1_contract ... ok
@@ -69,79 +69,92 @@ test package::tests::contract_json_matches_code_constants ... ok
 test barrier::tests::workspace_capture_validates_deleted_paths_and_symlinks ... ok
 test package::tests::events_segment_validation_rules_and_review_notices ... ok
 test package::tests::optional_categories_validate_and_secret_values_are_rejected ... ok
-test barrier::tests::workspace_capture_preflight_rejects_unsupported_forms ... ok
+test package::tests::enforces_required_optional_rejected_and_duplicate_categories ... ok
 test package::tests::provider_state_meta_validation_rules ... ok
 test package::tests::payload_semantic_validation_rejects_invalid_and_reports_review ... ok
-test package::tests::enforces_required_optional_rejected_and_duplicate_categories ... ok
-test package::tests::rejects_unsupported_schema_unknown_fields_and_bad_manifest_json ... ok
+test archive::tests::verify_rejects_bad_magic_version_truncation_trailing_and_corruption ... ok
 test package::tests::rejects_barrier_binding_order_hash_and_cursor_tampering ... ok
-test package::tests::valid_manifest_and_metadata_validate ... ok
+test package::tests::rejects_unsupported_schema_unknown_fields_and_bad_manifest_json ... ok
 test tests::canonical_digest_is_independent_of_entry_order ... ok
-test tests::collector_enforces_file_and_total_limits ... ok
+test package::tests::valid_manifest_and_metadata_validate ... ok
+test barrier::tests::workspace_capture_preflight_rejects_unsupported_forms ... ok
 test tests::counts_deleted_paths_against_the_entry_limit ... ok
 test package::tests::rejects_category_digest_path_and_limit_violations ... ok
-test tests::collects_nested_files_and_rejects_symlinks ... ok
+test tests::collector_enforces_file_and_total_limits ... ok
+test archive::tests::explicit_empty_events_roundtrip_and_review_notices_survive_import ... ok
 test tests::digest_is_stable_across_normalization_forms ... ok
+test tests::collects_nested_files_and_rejects_symlinks ... ok
 test tests::detects_same_size_content_replacement ... ok
-test tests::preserves_backslash_bytes_in_posix_file_names ... ok
 test tests::detects_hardlink_replacement_and_refuses_hardlinks ... ok
+test archive::tests::unpack_rejects_symlink_parent_component_even_when_staging_absent ... ok
 test tests::rejects_absolute_traversal_windows_and_alias_paths ... ok
 test tests::rejects_deleted_paths_that_contradict_surviving_files ... ok
-test tests::rejects_duplicate_deleted_and_present_paths ... ok
-test tests::refuses_oversized_sparse_file_without_reading_it ... ok
-test tests::rejects_duplicate_paths_and_digests_repeated_paths_stably ... ok
 test tests::rejects_invalid_digest_and_oversized_package ... ok
-test tests::refuses_oversized_total_before_reading ... ok
+test tests::rejects_duplicate_deleted_and_present_paths ... ok
 test tests::rejects_unicode_normalization_aliases_and_file_parent_conflicts ... ok
+test tests::rejects_duplicate_paths_and_digests_repeated_paths_stably ... ok
 test tests::rejects_windows_alias_and_reserved_components ... ok
-test tests::source_open_refuses_symlinks ... ok
+test tests::preserves_backslash_bytes_in_posix_file_names ... ok
+test tests::refuses_oversized_sparse_file_without_reading_it ... ok
 test tests::verifies_content_by_full_sha256_and_size ... ok
+test tests::refuses_oversized_total_before_reading ... ok
+test tests::source_open_refuses_symlinks ... ok
 test tests::rejects_unknown_fields_and_validates_on_parse ... ok
-test tests::streams_files_larger_than_one_chunk ... ok
-test archive::tests::verify_rejects_bad_magic_version_truncation_trailing_and_corruption ... ok
-test archive::tests::unpack_rejects_symlink_parent_component_even_when_staging_absent ... ok
-test archive::tests::explicit_empty_events_roundtrip_and_review_notices_survive_import ... ok
 test archive::tests::unpack_staging_policy_rejects_symlink_nonempty_and_non_directory ... ok
+test archive::tests::misalignment_probe_same_capture_id_and_hashes_with_stale_provider_rejected ... ok
 test archive::tests::writer_verify_unpack_roundtrip_and_determinism ... ok
 test archive::tests::verify_and_unpack_reject_hostile_manifest_before_materialization ... ok
-test archive::tests::misalignment_probe_same_capture_id_and_hashes_with_stale_provider_rejected ... ok
+test tests::streams_files_larger_than_one_chunk ... ok
 
-test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 
-     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-transfer/11f435f52c3780b2/out/eb_transfer-11f435f52c3780b2)
+     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-transfer/e31b98cf9c6d4ec6/out/eb_transfer-e31b98cf9c6d4ec6)
 
-running 0 tests
+running 7 tests
+test client::confirmation_tests::confirmation_requires_resumed_phase_confirmed_start_and_timestamps ... ok
+test evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked ... ok
+test orchestrator::loader_tests::evidence_and_journal_loaders_refuse_final_and_parent_symlinks ... ok
+test secure_fs::tests::nofollow_reads_refuse_final_and_parent_symlinks ... ok
+test secure_fs::tests::pinned_descriptor_detects_in_place_modification_and_path_swap ... ok
+test evidence::linux_probe_tests::writable_fd_is_active_and_read_only_fd_is_clean ... ok
+test evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked ... ok
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/c946194c4e01aac5/out/flow-c946194c4e01aac5)
+     Running tests/flow.rs (/tmp/eb-target/debug/build/eb-transfer/184f9de1f81ab588/out/flow-184f9de1f81ab588)
 
-running 12 tests
+running 18 tests
 test orchestrator_blocks_untrusted_source_evidence_identity_mismatch ... ok
-test client_wire_protocol_and_validation ... ok
 test orchestrator_needs_review_fails_closed_without_source_release ... ok
-test client_reconciles_lost_source_release_and_commit_replies ... ok
 test orchestrator_concurrent_second_process_lock_is_busy ... ok
+test client_reconciles_lost_source_release_and_commit_replies ... ok
+test client_wire_protocol_and_validation ... ok
 test orchestrator_one_click_end_to_end ... ok
+test client_get_migration_retries_single_dropped_connection ... ok
+test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test orchestrator_confirmed_journal_requires_resumed_target_evidence ... ok
+test orchestrator_precommit_recheck_detects_external_writable_handle ... ok
 test orchestrator_resumes_after_fence_stage_failure_without_requiescing ... ok
 test orchestrator_settings_and_journal_identity_are_strict ... ok
-test orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent ... ok
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... ok
+test orchestrator_target_registration_preflight_failure_leaves_authority_unmoved ... ok
 test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... ok
 test orchestrator_resumes_after_quiesce_and_pack_failures ... ok
 test orchestrator_resumes_after_source_release_and_commit_failures ... ok
+test orchestrator_precommit_rechecks_held_freeze_workspace_and_state ... ok
 
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
 
-     Running tests/primitives.rs (/tmp/eb-target/debug/build/eb-transfer/845eb2d300ed2630/out/primitives-845eb2d300ed2630)
+     Running tests/primitives.rs (/tmp/eb-target/debug/build/eb-transfer/c4dad3230526ef55/out/primitives-c4dad3230526ef55)
 
 running 9 tests
 test gate_accepts_canonical_flow_and_fails_on_manual_step_probe ... ok
 test wire_ids_and_digests ... ok
 test external_writer_probe_checks_platform_tool ... ok
-test transcript_events_are_real_and_refuse_fabrication ... ok
 test quiescence_evidence_validation_and_disk_probes ... ok
-test read_only_handle_and_fence_store_invariants ... ok
+test transcript_events_are_real_and_refuse_fabrication ... ok
 test pack_task_preserves_explicit_capture_id_and_provider_meta ... ok
+test read_only_handle_and_fence_store_invariants ... ok
 test pack_task_builds_verified_e1_and_e2_packages ... ok
 test pack_task_refuses_empty_events_stale_provider_and_bad_paths ... ok
 

@@ -1,0 +1,40 @@
+=== P2-2 mutation: report checked=true despite unreadable proc entries ===
+mutation_id=p2-2-linux-fail-closed
+command=docker exec eb-e5-linux-tests sh -c cargo test -p eb-transfer --lib linux_probe_tests -- --test-threads=1
+exit_code=101
+elapsed_seconds=0.75
+file=crates/eb-transfer/src/evidence.rs before_sha256=4eaeb958ac03095a2a621479f1cab4ed4e920097ed5e767504b108386df13c4a
+  mutation in crates/eb-transfer/src/evidence.rs: old='    if !unchecked.is_empty() {\n        return ExternalWriterProbeEvidence {\n            platform,\n            supported: true,\n            checked: false,\n            active_writers: active,\n            detail: format!(\n                "could not inspect some process handles (fail-closed): {}",\n                unchecked.join("; ")\n            ),\n        };\n    }\n' new='    let _ = &unchecked;\n'
+verdict=RED_EXPECTED_PASS
+
+
+running 3 tests
+test evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked ... FAILED
+test evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked ... FAILED
+test evidence::linux_probe_tests::writable_fd_is_active_and_read_only_fd_is_clean ... ok
+
+failures:
+
+---- evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked stdout ----
+
+thread 'evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked' (5754) panicked at crates/eb-transfer/src/evidence.rs:668:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned /proc/*/fd write bits for all visible processes at /tmp/eb-probe-metadata-5753-aa47d0582eac509c/workspace" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked stdout ----
+
+thread 'evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked' (5755) panicked at crates/eb-transfer/src/evidence.rs:653:9:
+ExternalWriterProbeEvidence { platform: "linux", supported: true, checked: true, active_writers: [], detail: "scanned /proc/*/fd write bits for all visible processes at /tmp/eb-probe-unreadable-5753-b46a57462ac7a4db/workspace" }
+
+
+failures:
+    evidence::linux_probe_tests::unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked
+    evidence::linux_probe_tests::unreadable_fd_directory_fails_closed_as_unchecked
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+
+   Compiling eb-transfer v0.7.42 (/work/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.66s
+     Running unittests src/lib.rs (/tmp/eb-target/debug/build/eb-transfer/e31b98cf9c6d4ec6/out/eb_transfer-e31b98cf9c6d4ec6)
+error: test failed, to rerun pass `-p eb-transfer --lib`

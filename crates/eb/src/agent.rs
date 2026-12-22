@@ -1669,12 +1669,14 @@ impl Runner {
                 "{in_flight} turn(s) still in flight; stop the running turn before transferring"
             ));
         }
+        crate::state::begin_transfer_freeze()?;
         self.transfer_active.set(true);
         Ok(())
     }
 
     pub fn end_transfer(&self) {
         self.transfer_active.set(false);
+        crate::state::end_transfer_freeze();
     }
 
     pub fn is_transfer_active(&self) -> bool {
@@ -1685,14 +1687,14 @@ impl Runner {
     /// evidence. Refuses to claim a flush while events or host requests are
     /// still buffered, or while a turn is in flight.
     pub fn transfer_flush_evidence(&self) -> Result<eb_transfer::FlushEvidence, String> {
-        if !self.transfer_active.get() {
+        if !self.transfer_active.get() || !crate::state::transfer_freeze_active() {
             return Err("transfer guard is not held".into());
         }
         let in_flight = self.active.borrow().len();
         if in_flight != 0 {
             return Err(format!("{in_flight} turn(s) still in flight during flush"));
         }
-        let saved = crate::state::save_checked(&self.store)?;
+        let saved = crate::state::save_transfer_flush(&self.store)?;
         let buffered = self.bridge.buffered_event_count();
         if buffered != 0 {
             return Err(format!(

@@ -1,11 +1,12 @@
 //! Source quiescence evidence: in-flight turns, host state flush, kernel event
 //! cursor, verified process-tree stops, and a fail-closed external-writer probe.
 
-use crate::{is_valid_sha256, is_valid_wire_id, now_unix_ms, sha256_bytes, sha256_file, Result, TransferError};
+use crate::secure_fs::{sha256_regular_nofollow, verify_directory_nofollow};
+use crate::{is_valid_sha256, is_valid_wire_id, now_unix_ms, sha256_bytes, Result, TransferError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +22,23 @@ pub struct QuiescenceEvidence {
     pub acp_processes: Vec<ProcessStopEvidence>,
     pub managed_processes: Vec<ProcessStopEvidence>,
     pub all_processes_stopped: bool,
+    pub freeze_window: FreezeWindowEvidence,
     pub external_writers: ExternalWriterProbeEvidence,
+}
+
+/// Evidence that the source stayed under a held freeze for the transfer
+/// window: new turns, child spawns and host state writes were blocked from
+/// quiescence until packaging/fencing (and through commit), and the workspace
+/// tree digest did not change after the flush.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreezeWindowEvidence {
+    pub held: bool,
+    pub new_turns_blocked: bool,
+    pub child_spawns_blocked: bool,
+    pub state_writes_blocked: bool,
+    pub workspace_tree_digest: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +59,9 @@ pub struct ProcessStopEvidence {
     pub root_pid: u32,
     pub group_id: Option<u32>,
     pub observed_pids: Vec<u32>,
+    pub root_stopped: bool,
+    pub in_group_pids: Vec<u32>,
+    pub escaped_pids: Vec<u32>,
     pub alive_pids: Vec<u32>,
     pub verified_stopped: bool,
     pub detail: String,
@@ -66,7 +86,7 @@ pub struct ExternalWriterProbeEvidence {
 }
 
 impl QuiescenceEvidence {
-    /// Full shape gate plus the v1 invariants: no in-flight turns, flushed
+    /// Full shape gate plus the v2 invariants: no in-flight turns, flushed
     /// persisted state, every process tree verified stopped, and a successful
     /// fail-closed external writer probe with zero active writers.
     pub fn validate(&self) -> Result<()> {
@@ -137,6 +157,7 @@ impl QuiescenceEvidence {
                 "process tree stop is not verified for all source processes".into(),
             ));
         }
+        self.freeze_window.validate()?;
         self.external_writers.validate()
     }
 
@@ -145,12 +166,12 @@ impl QuiescenceEvidence {
     pub fn validate_against_disk(&self) -> Result<()> {
         self.validate()?;
         let path = Path::new(&self.flush.state_path);
-        if path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(TransferError::Evidence(
-                "flushed state path must not be a symlink".into(),
-            ));
-        }
-        let (_, actual) = sha256_file(path)?;
+        let (_, actual) = sha256_regular_nofollow(path, "flushed state").map_err(|error| {
+            TransferError::Evidence(format!(
+                "flushed state path {} cannot be verified: {error}",
+                path.display()
+            ))
+        })?;
         if actual != self.flush.state_sha256 {
             return Err(TransferError::Evidence(format!(
                 "flushed state digest mismatch: evidence {} does not match disk {}",
@@ -158,16 +179,17 @@ impl QuiescenceEvidence {
             )));
         }
         let root = Path::new(&self.workspace_root);
-        let metadata = std::fs::symlink_metadata(root).map_err(|error| {
+        verify_directory_nofollow(root, "workspace root").map_err(|error| {
             TransferError::Evidence(format!(
-                "workspace root {} is not accessible: {error}",
+                "workspace root {} is not a real directory: {error}",
                 root.display()
             ))
         })?;
-        if !metadata.is_dir() {
+        let actual_tree = workspace_tree_digest(root)?;
+        if actual_tree != self.freeze_window.workspace_tree_digest {
             return Err(TransferError::Evidence(format!(
-                "workspace root {} is not a directory",
-                root.display()
+                "workspace tree changed after the held-freeze flush: expected {}, disk {}",
+                self.freeze_window.workspace_tree_digest, actual_tree
             )));
         }
         Ok(())
@@ -184,10 +206,57 @@ impl QuiescenceEvidence {
 
 impl ProcessStopEvidence {
     pub fn validate(&self, label: &str) -> Result<()> {
-        if self.root_pid == 0 {
+        if self.root_pid <= 1 {
             return Err(TransferError::Evidence(format!(
-                "{label} process evidence has root_pid 0"
+                "{label} process evidence has invalid root_pid {}",
+                self.root_pid
             )));
+        }
+        if self.group_id == Some(0) || self.group_id == Some(1) {
+            return Err(TransferError::Evidence(format!(
+                "{label} process evidence has invalid group_id {:?}",
+                self.group_id
+            )));
+        }
+        if !self.observed_pids.contains(&self.root_pid) {
+            return Err(TransferError::Evidence(format!(
+                "{label} process evidence must observe its root pid {}",
+                self.root_pid
+            )));
+        }
+        if !self.root_stopped {
+            return Err(TransferError::Evidence(format!(
+                "{label} process tree {} root stop is not verified: {}",
+                self.root_pid, self.detail
+            )));
+        }
+        let observed: std::collections::HashSet<u32> =
+            self.observed_pids.iter().copied().collect();
+        let mut classified = std::collections::HashSet::new();
+        for (category, pids) in [
+            ("in_group", &self.in_group_pids),
+            ("escaped", &self.escaped_pids),
+        ] {
+            for pid in pids {
+                if *pid <= 1 || *pid == self.root_pid {
+                    return Err(TransferError::Evidence(format!(
+                        "{label} process tree {} has invalid {category} pid {pid}",
+                        self.root_pid
+                    )));
+                }
+                if !observed.contains(pid) {
+                    return Err(TransferError::Evidence(format!(
+                        "{label} process tree {} has unobserved {category} pid {pid}",
+                        self.root_pid
+                    )));
+                }
+                if !classified.insert(*pid) {
+                    return Err(TransferError::Evidence(format!(
+                        "{label} process tree {} lists pid {pid} more than once across categories",
+                        self.root_pid
+                    )));
+                }
+            }
         }
         if !self.alive_pids.is_empty() {
             return Err(TransferError::Evidence(format!(
@@ -208,6 +277,147 @@ impl ProcessStopEvidence {
         }
         Ok(())
     }
+}
+
+impl FreezeWindowEvidence {
+    pub fn validate(&self) -> Result<()> {
+        if !self.held
+            || !self.new_turns_blocked
+            || !self.child_spawns_blocked
+            || !self.state_writes_blocked
+        {
+            return Err(TransferError::Evidence(
+                "held source freeze is not in effect for the transfer window".into(),
+            ));
+        }
+        if !is_valid_sha256(&self.workspace_tree_digest) {
+            return Err(TransferError::Evidence(
+                "held source freeze lacks a valid workspace tree digest".into(),
+            ));
+        }
+        if self.detail.trim().is_empty() {
+            return Err(TransferError::Evidence(
+                "held source freeze detail must be non-empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic streaming digest of a workspace tree. Paths are NFC-normalised
+/// and sorted; file bytes and symlink targets are streamed without loading whole
+/// files into memory, and symlinks are recorded rather than followed.
+pub fn workspace_tree_digest(root: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(root).map_err(|error| {
+        TransferError::Evidence(format!(
+            "cannot inspect workspace root {}: {error}",
+            root.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(TransferError::Evidence(format!(
+            "workspace root {} must be a real directory",
+            root.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"eb-workspace-tree-v1\0");
+    fn path_bytes(path: &Path) -> Vec<u8> {
+        use unicode_normalization::UnicodeNormalization;
+        if let Some(text) = path.to_str() {
+            return text.nfc().collect::<String>().into_bytes();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            path.to_string_lossy().as_bytes().to_vec()
+        }
+    }
+    fn push_len(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    fn walk(dir: &Path, rel: &Path, hasher: &mut Sha256) -> Result<()> {
+        use sha2::Digest;
+        let mut entries = Vec::new();
+        let reader = std::fs::read_dir(dir).map_err(|error| {
+            TransferError::Evidence(format!("cannot read workspace directory {}: {error}", dir.display()))
+        })?;
+        for entry in reader {
+            let entry = entry.map_err(|error| {
+                TransferError::Evidence(format!("cannot read workspace entry in {}: {error}", dir.display()))
+            })?;
+            entries.push(entry.file_name());
+        }
+        entries.sort_by(|a, b| {
+            path_bytes(Path::new(a.as_os_str())).cmp(&path_bytes(Path::new(b.as_os_str())))
+        });
+        for name in entries {
+            let child_rel = rel.join(&name);
+            let child = dir.join(&name);
+            let meta = std::fs::symlink_metadata(&child).map_err(|error| {
+                TransferError::Evidence(format!("cannot inspect workspace entry {}: {error}", child.display()))
+            })?;
+            hasher.update([b'E']);
+            push_len(hasher, &path_bytes(&child_rel));
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                hasher.update([b'L']);
+                let target = std::fs::read_link(&child).map_err(|error| {
+                    TransferError::Evidence(format!("cannot read symlink {}: {error}", child.display()))
+                })?;
+                push_len(hasher, &path_bytes(&target));
+            } else if file_type.is_dir() {
+                hasher.update([b'D']);
+                walk(&child, &child_rel, hasher)?;
+            } else if file_type.is_file() {
+                hasher.update([b'F']);
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = options.open(&child).map_err(|error| {
+                    TransferError::Evidence(format!("cannot open workspace file {}: {error}", child.display()))
+                })?;
+                hasher.update((meta.len()).to_be_bytes());
+                let mut buffer = [0u8; 64 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let read = file.read(&mut buffer).map_err(|error| {
+                        TransferError::Evidence(format!("cannot read workspace file {}: {error}", child.display()))
+                    })?;
+                    if read == 0 {
+                        break;
+                    }
+                    total += read as u64;
+                    hasher.update(&buffer[..read]);
+                }
+                if total != meta.len() {
+                    return Err(TransferError::Evidence(format!(
+                        "workspace file {} changed while hashing",
+                        child.display()
+                    )));
+                }
+            } else {
+                return Err(TransferError::Evidence(format!(
+                    "workspace entry {} has an unsupported file type",
+                    child.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    walk(root, Path::new(""), &mut hasher)?;
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 impl ExternalWriterProbeEvidence {
@@ -284,20 +494,37 @@ pub fn probe_external_writers(root: &Path) -> ExternalWriterProbeEvidence {
 
 #[cfg(target_os = "linux")]
 fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidence {
-    use std::os::unix::fs::MetadataExt;
-    let euid = unsafe { libc::geteuid() };
+    linux_probe_at(platform, canonical, Path::new("/proc"))
+}
+
+/// Scan a Linux-style procfs tree. Every handle that cannot be inspected is
+/// treated as unknown and fails closed (`checked = false`), regardless of the
+/// owner UID of the process: an unreadable other-UID handle could hold a
+/// writable reference to the workspace and must never be reported as checked.
+#[cfg(target_os = "linux")]
+fn linux_probe_at(platform: String, canonical: &Path, proc_root: &Path) -> ExternalWriterProbeEvidence {
     let mut active = Vec::new();
     let mut unchecked: Vec<String> = Vec::new();
-    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
-        return ExternalWriterProbeEvidence {
-            platform,
-            supported: true,
-            checked: false,
-            active_writers: active,
-            detail: "cannot read /proc".into(),
-        };
+    let proc_dir = match std::fs::read_dir(proc_root) {
+        Ok(proc_dir) => proc_dir,
+        Err(error) => {
+            return ExternalWriterProbeEvidence {
+                platform,
+                supported: true,
+                checked: false,
+                active_writers: active,
+                detail: format!("cannot read {}: {error}", proc_root.display()),
+            };
+        }
     };
-    for entry in proc_dir.flatten() {
+    for entry in proc_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                unchecked.push(format!("proc entry unreadable: {error}"));
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
             continue;
@@ -306,25 +533,39 @@ fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidenc
             continue;
         }
         let proc_path = entry.path();
-        let owner_uid = std::fs::metadata(&proc_path).map(|meta| meta.uid()).ok();
         let fds_path = proc_path.join("fd");
         let fds = match std::fs::read_dir(&fds_path) {
             Ok(fds) => fds,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                if owner_uid == Some(euid) || owner_uid.is_none() {
-                    unchecked.push(format!("pid {pid} fd dir: {error}"));
-                }
+                unchecked.push(format!("pid {pid} fd dir: {error}"));
                 continue;
             }
         };
-        let command = std::fs::read_to_string(proc_path.join("comm"))
-            .map(|text| text.trim().to_string())
-            .unwrap_or_else(|_| format!("pid-{pid}"));
-        for fd_entry in fds.flatten() {
+        let command = match std::fs::read_to_string(proc_path.join("comm")) {
+            Ok(text) => text.trim().to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unchecked.push(format!("pid {pid} comm: {error}"));
+                format!("pid-{pid}")
+            }
+        };
+        for fd_entry in fds {
+            let fd_entry = match fd_entry {
+                Ok(fd_entry) => fd_entry,
+                Err(error) => {
+                    unchecked.push(format!("pid {pid} fd entry: {error}"));
+                    continue;
+                }
+            };
             let fd_name = fd_entry.file_name();
-            let Ok(target) = std::fs::read_link(fd_entry.path()) else {
-                continue;
+            let target = match std::fs::read_link(fd_entry.path()) {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    unchecked.push(format!("pid {pid} fd {fd_name:?}: {error}"));
+                    continue;
+                }
             };
             let target_text = target.to_string_lossy();
             let trimmed = target_text.trim_end_matches(" (deleted)");
@@ -333,11 +574,16 @@ fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidenc
                 continue;
             }
             let fdinfo = proc_path.join("fdinfo").join(&fd_name);
-            let Ok(info) = std::fs::read_to_string(&fdinfo) else {
-                if owner_uid == Some(euid) || owner_uid.is_none() {
-                    unchecked.push(format!("pid {pid} fdinfo {fd_name:?}: unreadable"));
+            let info = match std::fs::read_to_string(&fdinfo) {
+                Ok(info) => info,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    unchecked.push(format!("pid {pid} fdinfo {fd_name:?}: disappeared"));
+                    continue;
                 }
-                continue;
+                Err(error) => {
+                    unchecked.push(format!("pid {pid} fdinfo {fd_name:?}: {error}"));
+                    continue;
+                }
             };
             let Some(flags_text) = info
                 .lines()
@@ -369,7 +615,7 @@ fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidenc
             checked: false,
             active_writers: active,
             detail: format!(
-                "could not inspect some same-user process handles (fail-closed): {}",
+                "could not inspect some process handles (fail-closed): {}",
                 unchecked.join("; ")
             ),
         };
@@ -380,9 +626,107 @@ fn linux_probe(platform: String, canonical: &Path) -> ExternalWriterProbeEvidenc
         checked: true,
         active_writers: active,
         detail: format!(
-            "scanned /proc/*/fd write bits for processes sharing the workspace uid at {}",
+            "scanned /proc/*/fd write bits for all visible processes at {}",
             canonical.display()
         ),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_probe_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "eb-probe-{label}-{}-{}",
+            std::process::id(),
+            crate::random_hex(8).unwrap()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn unreadable_fd_directory_fails_closed_as_unchecked() {
+        let root = temp_root("unreadable");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        // A non-directory `fd` entry makes fd enumeration fail regardless of uid.
+        std::fs::write(proc_root.join("4242/fd"), b"not a directory").unwrap();
+        std::fs::write(proc_root.join("4242/comm"), b"other-user
+").unwrap();
+        let evidence = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(!evidence.checked, "{evidence:?}");
+        assert!(evidence.detail.contains("fail-closed"), "{}", evidence.detail);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_comm_fd_link_and_fdinfo_fail_closed_as_unchecked() {
+        let root = temp_root("metadata");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        // Unreadable comm on an otherwise empty process.
+        std::fs::create_dir_all(proc_root.join("10/fd")).unwrap();
+        std::fs::create_dir(proc_root.join("10/comm")).unwrap();
+        let comm = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(!comm.checked, "{comm:?}");
+        assert!(comm.detail.contains("comm"), "{}", comm.detail);
+        assert!(comm.detail.contains("fail-closed"), "{}", comm.detail);
+
+        // A non-symlink fd entry makes read_link fail when the process has fds.
+        std::fs::create_dir_all(proc_root.join("11/fd")).unwrap();
+        std::fs::write(proc_root.join("11/comm"), b"writer\n").unwrap();
+        std::fs::write(proc_root.join("11/fd/3"), b"not a link").unwrap();
+        let link = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(!link.checked, "{link:?}");
+        assert!(link.detail.contains("fail-closed"), "{}", link.detail);
+
+        // An unreadable fdinfo entry for a workspace handle is unchecked.
+        let file = workspace.join("data.txt");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir_all(proc_root.join("12/fd")).unwrap();
+        std::fs::create_dir_all(proc_root.join("12/fdinfo")).unwrap();
+        std::fs::write(proc_root.join("12/comm"), b"writer\n").unwrap();
+        symlink(&file, proc_root.join("12/fd/3")).unwrap();
+        std::fs::create_dir(proc_root.join("12/fdinfo/3")).unwrap();
+        let info = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(!info.checked, "{info:?}");
+        assert!(info.detail.contains("fdinfo"), "{}", info.detail);
+        assert!(info.detail.contains("fail-closed"), "{}", info.detail);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn writable_fd_is_active_and_read_only_fd_is_clean() {
+        let root = temp_root("active");
+        let proc_root = root.join("proc");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(proc_root.join("100/fd")).unwrap();
+        std::fs::create_dir_all(proc_root.join("100/fdinfo")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("data.txt");
+        std::fs::write(&file, b"x").unwrap();
+        symlink(&file, proc_root.join("100/fd/3")).unwrap();
+        std::fs::write(proc_root.join("100/fdinfo/3"), b"flags:	0100001
+").unwrap();
+        std::fs::write(proc_root.join("100/comm"), b"writer
+").unwrap();
+        let active = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(active.checked, "{active:?}");
+        assert_eq!(active.active_writers.len(), 1, "{active:?}");
+        std::fs::write(proc_root.join("100/fdinfo/3"), b"flags:	0100000
+").unwrap();
+        let clean = linux_probe_at("linux".into(), &workspace, &proc_root);
+        assert!(clean.checked, "{clean:?}");
+        assert!(clean.active_writers.is_empty(), "{clean:?}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -523,6 +867,14 @@ pub(crate) fn empty_evidence(
         acp_processes: Vec::new(),
         managed_processes: Vec::new(),
         all_processes_stopped: false,
+        freeze_window: FreezeWindowEvidence {
+            held: false,
+            new_turns_blocked: false,
+            child_spawns_blocked: false,
+            state_writes_blocked: false,
+            workspace_tree_digest: String::new(),
+            detail: String::new(),
+        },
         external_writers: ExternalWriterProbeEvidence {
             platform: std::env::consts::OS.into(),
             supported: false,

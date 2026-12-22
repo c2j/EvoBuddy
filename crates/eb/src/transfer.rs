@@ -17,9 +17,10 @@ use eb_handoff::{
     ProviderStateMeta, ResourceLimits, TaskPolicy, TaskState,
 };
 use eb_transfer::{
-    probe_external_writers, sha256_bytes, BlockSnapshot, FlushEvidence, ProcessStopEvidence,
-    QuiesceSource, QuiescenceEvidence, TransferError, TransferOrchestrator, TransferReport,
-    TransferSettings, TranscriptTurn, TurnRole, EVIDENCE_SCHEMA_VERSION,
+    probe_external_writers, sha256_bytes, workspace_tree_digest, BlockSnapshot, FlushEvidence,
+    FreezeWindowEvidence, ProcessStopEvidence, QuiesceSource, QuiescenceEvidence, TransferError,
+    TransferOrchestrator, TransferReport, TransferSettings, TranscriptTurn, TurnRole,
+    EVIDENCE_SCHEMA_VERSION,
 };
 
 const STATUS_SCHEMA_VERSION: u32 = 1;
@@ -43,17 +44,52 @@ struct SnapshotSource {
     policy: TaskPolicy,
 }
 
+const HOST_FREEZE_DETAIL: &str =
+    "host held freeze active: new turns, scheduled dispatches, managed child spawns and state writes are blocked; one-shot state flush completed";
+
+fn verify_captured_workspace(expected: &Path, workspace_root: &Path) -> eb_transfer::Result<()> {
+    let canonical = std::fs::canonicalize(workspace_root).map_err(|error| {
+        TransferError::Evidence(format!(
+            "cannot resolve workspace root {}: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    if canonical != expected {
+        return Err(TransferError::Evidence(
+            "workspace root does not match the captured task workspace".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl QuiesceSource for SnapshotSource {
-    fn quiesce(&mut self, workspace_root: &Path) -> eb_transfer::Result<QuiescenceEvidence> {
-        let canonical = std::fs::canonicalize(workspace_root).map_err(|error| {
-            TransferError::Evidence(format!(
-                "cannot resolve workspace root {}: {error}",
-                workspace_root.display()
-            ))
-        })?;
-        if canonical != self.workspace_root {
+    fn begin_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+    ) -> eb_transfer::Result<FreezeWindowEvidence> {
+        verify_captured_workspace(&self.workspace_root, workspace_root)?;
+        if !crate::state::transfer_freeze_active() {
             return Err(TransferError::Evidence(
-                "quiesce workspace root does not match the captured task workspace".into(),
+                "host transfer freeze guard is not active".into(),
+            ));
+        }
+        let freeze = FreezeWindowEvidence {
+            held: true,
+            new_turns_blocked: true,
+            child_spawns_blocked: true,
+            state_writes_blocked: true,
+            workspace_tree_digest: workspace_tree_digest(workspace_root)?,
+            detail: HOST_FREEZE_DETAIL.into(),
+        };
+        freeze.validate()?;
+        Ok(freeze)
+    }
+
+    fn quiesce(&mut self, workspace_root: &Path) -> eb_transfer::Result<QuiescenceEvidence> {
+        verify_captured_workspace(&self.workspace_root, workspace_root)?;
+        if !crate::state::transfer_freeze_active() {
+            return Err(TransferError::Evidence(
+                "host transfer freeze guard is not active during quiesce".into(),
             ));
         }
         let acp_processes = crate::router::quiesce_all().map_err(|error| {
@@ -86,6 +122,14 @@ impl QuiesceSource for SnapshotSource {
                 "at least one source process tree is not verified stopped".into(),
             ));
         }
+        let freeze_window = FreezeWindowEvidence {
+            held: true,
+            new_turns_blocked: true,
+            child_spawns_blocked: true,
+            state_writes_blocked: true,
+            workspace_tree_digest: workspace_tree_digest(workspace_root)?,
+            detail: HOST_FREEZE_DETAIL.into(),
+        };
         let evidence = QuiescenceEvidence {
             schema_version: EVIDENCE_SCHEMA_VERSION,
             task_id: self.task_id.clone(),
@@ -98,11 +142,43 @@ impl QuiesceSource for SnapshotSource {
             acp_processes,
             managed_processes,
             all_processes_stopped: true,
+            freeze_window,
             external_writers,
         };
         evidence.validate()?;
         Ok(evidence)
     }
+
+    fn verify_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+        evidence: &QuiescenceEvidence,
+    ) -> eb_transfer::Result<()> {
+        verify_captured_workspace(&self.workspace_root, workspace_root)?;
+        if !crate::state::transfer_freeze_active() {
+            return Err(TransferError::Evidence(
+                "host transfer freeze guard was released before commit".into(),
+            ));
+        }
+        evidence.freeze_window.validate()?;
+        let tree = workspace_tree_digest(workspace_root)?;
+        if tree != evidence.freeze_window.workspace_tree_digest {
+            return Err(TransferError::Evidence(
+                "workspace changed while the held transfer freeze was active".into(),
+            ));
+        }
+        let probe = probe_external_writers(workspace_root);
+        if !probe.supported || !probe.checked || !probe.active_writers.is_empty() {
+            return Err(TransferError::Evidence(format!(
+                "external-writer probe is not clean at the pre-commit gate: {}",
+                probe.detail
+            )));
+        }
+        evidence.validate_against_disk()?;
+        Ok(())
+    }
+
+    fn end_held_freeze(&mut self, _workspace_root: &Path) {}
 
     fn transcript(&self) -> eb_transfer::Result<Vec<TranscriptTurn>> {
         Ok(self.turns.clone())
@@ -123,7 +199,7 @@ impl QuiesceSource for SnapshotSource {
             event_cursor: u64,
         }
         let checkpoint = Checkpoint {
-            schema_version: EVIDENCE_SCHEMA_VERSION,
+            schema_version: 1,
             task_id: &self.task_id,
             execution_id: &self.execution_id,
             session_id: self.session_id.as_deref(),
@@ -530,6 +606,7 @@ fn settings_from_env(
     session_id: &Option<String>,
 ) -> Result<TransferSettings, String> {
     let controller_url = env_required("EVOBUDDY_TRANSFER_CONTROLLER_URL")?;
+    let target_pairing_token = env_required("EVOBUDDY_TRANSFER_TARGET_PAIRING_TOKEN")?;
     let auth_token = match std::env::var("EVOBUDDY_TRANSFER_TOKEN") {
         Ok(value) => {
             if value.trim().is_empty() {
@@ -601,6 +678,7 @@ fn settings_from_env(
         work_dir,
         controller_url,
         auth_token,
+        target_pairing_token: Some(target_pairing_token),
         controller_timeout_ms,
     };
     settings

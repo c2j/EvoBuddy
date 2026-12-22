@@ -325,10 +325,40 @@ fn quiescence_evidence_validation_and_disk_probes() {
         root_pid: 0,
         group_id: None,
         observed_pids: vec![],
+        root_stopped: false,
+        in_group_pids: vec![],
+        escaped_pids: vec![],
         alive_pids: vec![],
         verified_stopped: true,
         detail: "x".into(),
     });
+    assert!(bad.validate().is_err());
+
+    // v2 process-tree categories: root stop, observed membership and disjoint
+    // in-group/escaped classification are all fail-closed.
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].root_stopped = false;
+    assert!(bad.validate().is_err());
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].in_group_pids = vec![4242];
+    assert!(bad.validate().is_err());
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].escaped_pids = vec![4243];
+    assert!(bad.validate().is_err());
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].in_group_pids = vec![4243, 4243];
+    assert!(bad.validate().is_err());
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].escaped_pids.push(9999);
+    assert!(bad.validate().is_err());
+    let mut bad = evidence.clone();
+    bad.acp_processes[0].observed_pids.retain(|pid| *pid != 4242);
+    assert!(bad.validate().is_err());
+
+    // Schema v1 (pre process-tree categories) is rejected rather than
+    // silently accepted without root/in-group/escaped evidence.
+    let mut bad = evidence.clone();
+    bad.schema_version = 1;
     assert!(bad.validate().is_err());
     let mut bad = evidence.clone();
     bad.external_writers = ExternalWriterProbeEvidence {

@@ -1,0 +1,46 @@
+=== P2-4 mutation: skip root/in_group/escaped classification of descendants ===
+mutation_id=p2-4-classification
+command=cargo test -p eb-plugin-acp-agent quiesce_stops_a_live_agent_tree_and_returns_verified_reports -- --test-threads=1
+exit_code=101
+elapsed_seconds=1.89
+file=crates/plugins/eb-plugin-acp-agent/src/process_tree.rs before_sha256=9617b86c8219dec12f8e5441717d8918aff6ae5c3455710e8df8fd95b0e5e494
+  mutation in crates/plugins/eb-plugin-acp-agent/src/process_tree.rs: old='        fn classify(&self, pid: i32) {\n            if pid <= 1 || pid == self.root_pid {\n                return;\n            }\n' new='        fn classify(&self, pid: i32) {\n            if pid <= 1 || pid == self.root_pid || pid > 0 {\n                return;\n            }\n'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports ... FAILED
+
+failures:
+
+---- integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports stdout ----
+
+thread 'integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports' (4172695) panicked at crates/plugins/eb-plugin-acp-agent/src/lib.rs:5310:9:
+stop evidence must classify the in-group descendant: [ProcessStopReport { root_pid: 82508, group_id: Some(82508), observed_pids: [82508, 82509, 82510], root_stopped: true, in_group_pids: [], escaped_pids: [], alive_pids: [], verified_stopped: true, detail: "process tree 82508 (group 82508) stopped; root_stopped=true verified 3 observed pid(s) (0 in-group, 0 escaped) and group empty" }]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    integration_tests::quiesce_stops_a_live_agent_tree_and_returns_verified_reports
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.92s
+
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+  --> vendor/rutis/src/key.rs:23:14
+   |
+23 |             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |              ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+23 -             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+23 +             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+   |
+
+warning: `rutis` (lib) generated 1 warning (run `cargo fix --lib -p rutis` to apply 1 suggestion)
+   Compiling eb-plugin-acp-agent v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/plugins/eb-plugin-acp-agent)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running unittests src/lib.rs (target/debug/build/eb-plugin-acp-agent/203c2585a69c8f81/out/eb_plugin_acp_agent-203c2585a69c8f81)
+error: test failed, to rerun pass `-p eb-plugin-acp-agent --lib`

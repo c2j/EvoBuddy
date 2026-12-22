@@ -270,7 +270,10 @@ impl AgentRouter {
         let mut evidence: Vec<eb_transfer::ProcessStopEvidence> = Vec::new();
         for agent in agents {
             for report in agent.quiesce()? {
-                if !report.verified_stopped || !report.alive_pids.is_empty() {
+                if !report.verified_stopped
+                    || !report.root_stopped
+                    || !report.alive_pids.is_empty()
+                {
                     return Err(format!(
                         "ACP process {} (group {:?}) not verified stopped: {}",
                         report.root_pid, report.group_id, report.detail
@@ -283,6 +286,9 @@ impl AgentRouter {
                     root_pid: report.root_pid,
                     group_id: report.group_id,
                     observed_pids: report.observed_pids,
+                    root_stopped: report.root_stopped,
+                    in_group_pids: report.in_group_pids,
+                    escaped_pids: report.escaped_pids,
                     alive_pids: report.alive_pids,
                     verified_stopped: report.verified_stopped,
                     detail: format!(

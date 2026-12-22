@@ -31,6 +31,8 @@ struct Entry {
     group: Mutex<Option<u64>>,
     /// Which thread actually forked this child. See the module doc.
     spawned_on: std::thread::ThreadId,
+    /// Descendant tracker for children that lead their own process group.
+    tree: Mutex<Option<eb_plugin_acp_agent::ProcessTree>>,
 }
 
 pub struct HostSupervisor {
@@ -58,6 +60,7 @@ struct Spawned {
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     spawned_on: std::thread::ThreadId,
+    tree: Option<eb_plugin_acp_agent::ProcessTree>,
 }
 
 /// The one supervisor the host created, for shutdown paths that cannot
@@ -114,6 +117,11 @@ impl HostSupervisor {
         spec: SidecarSpec,
         keep_stdio: bool,
     ) -> Result<(ManagedPid, Option<ChildStdin>, Option<ChildStdout>), String> {
+        if crate::state::transfer_freeze_active() {
+            return Err(
+                "host source is frozen for transfer; managed child spawn refused".to_string(),
+            );
+        }
         let (reply, replies) = mpsc::channel();
         spawner()
             .send(SpawnJob {
@@ -128,8 +136,14 @@ impl HostSupervisor {
         let spawned = replies
             .recv()
             .map_err(|_| "the process spawner thread died mid-spawn")??;
-        let pid = {
-            let mut inner = self.inner.lock().unwrap();
+        let mut pending = Some(spawned);
+        let mut stdio: Option<(Option<ChildStdin>, Option<ChildStdout>)> = None;
+        let mut inner = self.inner.lock().unwrap();
+        let pid = crate::state::with_unfrozen(|| {
+            let spawned = pending
+                .take()
+                .expect("spawned child is present while inserting");
+            stdio = Some((spawned.stdin, spawned.stdout));
             let id = ManagedPid(inner.next);
             inner.next += 1;
             inner.children.insert(
@@ -141,11 +155,28 @@ impl HostSupervisor {
                     kill_on_exit: spawned.kill_on_exit,
                     group: Mutex::new(spawned.group),
                     spawned_on: spawned.spawned_on,
+                    tree: Mutex::new(spawned.tree),
                 },
             );
             id
-        };
-        Ok((pid, spawned.stdin, spawned.stdout))
+        });
+        drop(inner);
+        match pid {
+            Ok(pid) => {
+                let (stdin, stdout) = stdio.expect("stdio captured during insertion");
+                Ok((pid, stdin, stdout))
+            }
+            Err(error) => {
+                if let Some(mut spawned) = pending.take() {
+                    if let Some(tree) = spawned.tree.take() {
+                        tree.terminate();
+                    }
+                    let _ = spawned.child.kill();
+                    let _ = spawned.child.wait();
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -164,7 +195,7 @@ impl ProcessSupervisor for HostSupervisor {
     }
 
     fn stop_managed(&self, pid: ManagedPid) -> Result<(), String> {
-        let (group, kill_on_exit) = {
+        let (group, kill_on_exit, tree) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.children.get(&pid) else {
                 return Err(format!("no managed process {pid:?}"));
@@ -173,8 +204,15 @@ impl ProcessSupervisor for HostSupervisor {
             // unrelated object once the value is recycled, and a group that was
             // already used must not outlive its process.
             let mut group = entry.group.lock().unwrap();
-            (group.take(), entry.kill_on_exit)
+            let tree = entry.tree.lock().unwrap().clone();
+            (group.take(), entry.kill_on_exit, tree)
         };
+        if let Some(tree) = &tree {
+            // Refresh and signal the tracked descendants while the root is
+            // still alive, so escaped children cannot slip out between the
+            // killpg and the tracker's next scan.
+            tree.terminate();
+        }
         if kill_on_exit {
             cascade_kill(group);
         }
@@ -210,6 +248,11 @@ impl ProcessSupervisor for HostSupervisor {
                 if let Ok(mut group) = entry.group.lock() {
                     *group = None;
                 }
+                if let Ok(mut tree) = entry.tree.lock() {
+                    if let Some(tree) = tree.take() {
+                        tree.detach();
+                    }
+                }
             }
             rows.push(ManagedProcessInfo {
                 pid: *pid,
@@ -243,6 +286,11 @@ impl ProcessSupervisor for HostSupervisor {
             if let Ok(mut group) = entry.group.lock() {
                 *group = None;
             }
+            if let Ok(mut tree) = entry.tree.lock() {
+                if let Some(tree) = tree.take() {
+                    tree.detach();
+                }
+            }
             inner.children.remove(&pid);
         }
         Some(!exited)
@@ -253,7 +301,13 @@ impl HostSupervisor {
     /// Stop every managed child and return verified stop evidence. Fails
     /// closed if any root pid or process group survives the stop deadline.
     pub fn quiesce_all(&self) -> Result<Vec<eb_transfer::ProcessStopEvidence>, String> {
-        let snapshot: Vec<(ManagedPid, u32, Option<u64>, String)> = {
+        let snapshot: Vec<(
+            ManagedPid,
+            u32,
+            Option<u64>,
+            String,
+            Option<eb_plugin_acp_agent::ProcessTree>,
+        )> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .children
@@ -265,7 +319,8 @@ impl HostSupervisor {
                         .map(|child| child.id())
                         .unwrap_or(0);
                     let group = *entry.group.lock().unwrap();
-                    (*id, root, group, entry.name.clone())
+                    let tree = entry.tree.lock().unwrap().clone();
+                    (*id, root, group, entry.name.clone(), tree)
                 })
                 .collect()
         };
@@ -276,42 +331,57 @@ impl HostSupervisor {
                     .to_string(),
             );
         }
+        #[cfg(unix)]
+        if let Some((_, root_pid, group, name, tree)) = snapshot
+            .iter()
+            .find(|(_, _, group, _, tree)| group.is_none() || tree.is_none())
+        {
+            return Err(format!(
+                "managed process '{name}' pid {root_pid} group {group:?} has no tracked process tree; cannot verify descendant stop"
+            ));
+        }
         let mut reports = Vec::new();
-        for (id, root_pid, group, name) in snapshot {
+        for (id, root_pid, group, name, tree) in snapshot {
             #[cfg(unix)]
             self.stop_managed(id)?;
             #[cfg(unix)]
             {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    let pid_alive = root_pid != 0 && pid_exists(root_pid as i32);
-                    let group_alive = group
-                        .map(|pgid| process_group_alive(pgid))
-                        .unwrap_or(false);
-                    if !pid_alive && !group_alive {
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(format!(
-                            "managed process '{name}' pid {root_pid} group {group:?} did not stop: pid_alive={pid_alive} group_alive={group_alive}"
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                let tree = tree.expect("validated tracked process tree");
+                let report = tree.stop_and_verify(std::time::Duration::from_secs(3));
+                if !report.verified_stopped
+                    || !report.root_stopped
+                    || !report.alive_pids.is_empty()
+                {
+                    return Err(format!(
+                        "managed process '{name}' pid {root_pid} group {group:?} did not stop cleanly: {}",
+                        report.detail
+                    ));
+                }
+                if report.root_pid != root_pid
+                    || report.group_id != group.map(|pgid| pgid as u32)
+                {
+                    return Err(format!(
+                        "managed process '{name}' stop report identity mismatch: pid {root_pid} group {group:?} vs {} {:?}",
+                        report.root_pid, report.group_id
+                    ));
                 }
                 reports.push(eb_transfer::ProcessStopEvidence {
-                    root_pid,
-                    group_id: group.map(|pgid| pgid as u32),
-                    observed_pids: if root_pid != 0 { vec![root_pid] } else { Vec::new() },
-                    alive_pids: Vec::new(),
-                    verified_stopped: true,
+                    root_pid: report.root_pid,
+                    group_id: report.group_id,
+                    observed_pids: report.observed_pids,
+                    root_stopped: report.root_stopped,
+                    in_group_pids: report.in_group_pids,
+                    escaped_pids: report.escaped_pids,
+                    alive_pids: report.alive_pids,
+                    verified_stopped: report.verified_stopped,
                     detail: format!(
-                        "managed process '{name}' pid {root_pid} (group {:?}) stopped and verified gone",
-                        group
+                        "managed process '{name}' pid {root_pid} (group {:?}) stopped and verified gone: {}",
+                        group, report.detail
                     ),
                 });
             }
             #[cfg(not(unix))]
-            let _ = (id, root_pid, group, name);
+            let _ = (id, root_pid, group, name, tree);
         }
         reports.sort_by_key(|report| report.root_pid);
         Ok(reports)
@@ -417,10 +487,17 @@ fn spawner_loop(rx: &mpsc::Receiver<SpawnJob>) {
             keep_stdio,
             reply,
         } = job;
-        let outcome = spawn_here(&plugin_id, &spec, keep_stdio);
+        let outcome = match crate::state::with_unfrozen(|| spawn_here(&plugin_id, &spec, keep_stdio))
+        {
+            Ok(outcome) => outcome,
+            Err(refusal) => Err(refusal),
+        };
         if let Err(refused) = reply.send(outcome) {
             // The caller stopped listening; leave nothing running behind it.
             if let Ok(mut spawned) = refused.0 {
+                if let Some(tree) = spawned.tree.take() {
+                    tree.terminate();
+                }
                 let _ = spawned.child.kill();
                 let _ = spawned.child.wait();
             }
@@ -452,6 +529,13 @@ fn spawn_here(plugin_id: &str, spec: &SidecarSpec, keep_stdio: bool) -> Result<S
         .spawn()
         .map_err(|error| format!("cannot spawn '{}': {error}", spec.program.display()))?;
     let group = register_group(&child, spec.kill_on_host_exit);
+    #[cfg(unix)]
+    let tree = group.map(|_| eb_plugin_acp_agent::ProcessTree::attach(child.id()));
+    #[cfg(not(unix))]
+    let tree = {
+        let _ = group;
+        None
+    };
     if let Some(stderr) = child.stderr.take() {
         spawn_stderr_drain(plugin_id, &spec.name, stderr);
     }
@@ -465,6 +549,7 @@ fn spawn_here(plugin_id: &str, spec: &SidecarSpec, keep_stdio: bool) -> Result<S
         group,
         stdin,
         stdout,
+        tree,
     })
 }
 
@@ -737,6 +822,7 @@ mod tests {
     /// assert the invariant the fix rests on.
     #[test]
     fn a_child_outlives_the_thread_that_asked_for_it() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         let asking = supervisor.clone();
         let pid = std::thread::spawn(move || {
@@ -773,6 +859,7 @@ mod tests {
     /// thread and whatever the supervisor instance.
     #[test]
     fn every_child_shares_one_forking_thread() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         let mut ids = Vec::new();
         for _ in 0..3 {
@@ -798,6 +885,7 @@ mod tests {
 
     #[test]
     fn spawn_channel_runs_in_the_requested_cwd() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         use std::io::Read;
         let supervisor = HostSupervisor::new();
         let dir = std::env::temp_dir().join(format!("eb-supervisor-cwd-{}", std::process::id()));
@@ -817,6 +905,7 @@ mod tests {
 
     #[test]
     fn stop_managed_reaps_child_and_process_group() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         // The shell forks a `sleep` grandchild into the same process group,
         // records its pid, then waits. Only a group kill reaps both.
@@ -869,6 +958,7 @@ mod tests {
     /// without anyone having to stop it or rescan.
     #[test]
     fn poll_managed_reaps_a_self_exited_child_and_forgets_it() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         let live = supervisor
             .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), "sleep 30".into()]))
@@ -907,6 +997,7 @@ mod tests {
 
     #[test]
     fn stderr_flood_does_not_deadlock_the_child() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         // `yes` writes to stderr faster than any pipe drains; without the
         // drain thread the child blocks on write almost immediately.
@@ -960,6 +1051,7 @@ mod tests {
     /// a group is handed over once, by whoever cascade-kills it.
     #[test]
     fn the_first_stop_consumes_the_group() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         let pid = supervisor
             .spawn_managed("test", spec("/bin/sleep", vec!["30".into()]))
@@ -990,6 +1082,7 @@ mod tests {
     /// later `killpg` could signal an unrelated recycled process group.
     #[test]
     fn observing_an_exit_clears_its_group() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         let pid = supervisor
             .spawn_managed("test", spec("/bin/sh", vec!["-c".into(), "exit 0".into()]))
@@ -1012,6 +1105,7 @@ mod tests {
     /// prevent, and the reason the drain reads bytes instead of `lines()`.
     #[test]
     fn undecodable_stderr_bytes_keep_draining() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let mut source: Vec<u8> = Vec::new();
         source.extend_from_slice(&[0xff, 0xfe, 0x80, b'\n']);
         source.extend_from_slice(b"after the garbage\n");
@@ -1052,6 +1146,7 @@ mod tests {
 
     #[test]
     fn shutdown_reaps_everything() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         for _ in 0..3 {
             supervisor
@@ -1065,6 +1160,7 @@ mod tests {
 
     #[test]
     fn quiesce_all_stops_child_and_grandchild_group_and_verifies_gone() {
+        let _freeze_serial = crate::state::test_freeze_serial();
         let supervisor = HostSupervisor::new();
         assert!(supervisor.quiesce_all().unwrap().is_empty());
         let pid = supervisor
@@ -1089,11 +1185,180 @@ mod tests {
         let report = &reports[0];
         assert_eq!(report.root_pid, root_pid);
         assert_eq!(report.group_id, Some(root_pid));
+        assert!(report.root_stopped);
+        assert!(report.observed_pids.contains(&root_pid));
+        assert!(report.in_group_pids.iter().all(|pid| *pid != root_pid));
+        assert!(report.escaped_pids.iter().all(|pid| *pid != root_pid));
         assert_eq!(report.alive_pids, Vec::<u32>::new());
         assert!(report.verified_stopped);
         assert!(report.detail.contains("stopped and verified gone"));
         assert!(supervisor.list_managed("test").is_empty());
         assert!(!pid_exists(root_pid as i32));
         assert!(!process_group_alive(root_pid as u64));
+    }
+
+    fn python3_available() -> bool {
+        Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// A managed child whose descendant calls `setsid` leaves the process
+    /// group. Stop evidence must classify and stop it as `escaped`, not report
+    /// only the root and rely on killpg.
+    #[test]
+    fn quiesce_all_enumerates_and_stops_escaped_descendants() {
+        let _freeze_serial = crate::state::test_freeze_serial();
+        if !python3_available() {
+            eprintln!("skipping supervisor escaped-descendant test: python3 not available");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "eb-supervisor-tree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("tree-pids.txt");
+        let script = r#"import os, subprocess, sys, time
+marker = sys.argv[1]
+in_group = subprocess.Popen(
+    ["sleep", "300"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+)
+escaped = subprocess.Popen(
+    ["sleep", "300"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+    preexec_fn=os.setsid,
+)
+with open(marker, "w", encoding="utf-8") as handle:
+    print("root=%d" % os.getpid(), file=handle)
+    print("in_group=%d" % in_group.pid, file=handle)
+    print("escaped=%d" % escaped.pid, file=handle, flush=True)
+time.sleep(300)
+"#;
+        let supervisor = HostSupervisor::new();
+        let pid = supervisor
+            .spawn_managed(
+                "test",
+                spec(
+                    "python3",
+                    vec!["-c".into(), script.into(), marker.to_string_lossy().into_owned()],
+                ),
+            )
+            .unwrap();
+        let root_pid = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .children
+            .get(&pid)
+            .and_then(|entry| entry.child.lock().ok().map(|child| child.id()))
+            .expect("registered");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pids = std::collections::HashMap::new();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                pids.clear();
+                for line in text.lines() {
+                    if let Some((name, value)) = line.split_once('=') {
+                        if let Ok(value) = value.trim().parse::<u32>() {
+                            pids.insert(name.to_string(), value);
+                        }
+                    }
+                }
+                if pids.len() == 3 {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "tree marker never appeared: {pids:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pids.get("root"), Some(&root_pid));
+        let in_group = pids["in_group"];
+        let escaped = pids["escaped"];
+        assert!(grandchild_running(in_group as i32));
+        assert!(grandchild_running(escaped as i32));
+        // Let the tracker classify both children while the tree is alive.
+        std::thread::sleep(Duration::from_millis(250));
+        let reports = supervisor.quiesce_all().unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.root_pid, root_pid);
+        assert_eq!(report.group_id, Some(root_pid));
+        assert!(report.root_stopped, "{}", report.detail);
+        assert!(report.verified_stopped, "{}", report.detail);
+        assert!(report.alive_pids.is_empty(), "{:?}", report.alive_pids);
+        assert!(report.observed_pids.contains(&root_pid));
+        assert!(
+            report.in_group_pids.contains(&in_group),
+            "in-group child {in_group} missing from {:?}",
+            report.in_group_pids
+        );
+        assert!(
+            report.escaped_pids.contains(&escaped),
+            "escaped child {escaped} missing from {:?}",
+            report.escaped_pids
+        );
+        assert!(report.observed_pids.contains(&in_group));
+        assert!(report.observed_pids.contains(&escaped));
+        assert!(report.in_group_pids.iter().all(|pid| !report.escaped_pids.contains(pid)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while grandchild_running(in_group as i32) || grandchild_running(escaped as i32) {
+            assert!(
+                Instant::now() < deadline,
+                "descendant survived quiesce: in_group={in_group} escaped={escaped}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(supervisor.list_managed("test").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_freeze_refuses_new_managed_child_spawn_and_releases() {
+        let _freeze_serial = crate::state::test_freeze_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "evobuddy-supervisor-freeze-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::state::begin_transfer_freeze_paths(
+            dir.join("task.json"),
+            dir.join("workspaces.json"),
+        )
+        .unwrap();
+        let supervisor = HostSupervisor::new();
+        let refused = supervisor.spawn_managed(
+            "frozen",
+            spec("/bin/sleep", vec!["30".into()]),
+        );
+        assert!(refused.is_err(), "spawn must be refused while freeze is active");
+        assert!(supervisor.list_managed("frozen").is_empty());
+        crate::state::end_transfer_freeze();
+        let pid = supervisor
+            .spawn_managed("thawed", spec("/bin/sleep", vec!["30".into()]))
+            .unwrap();
+        assert_eq!(supervisor.list_managed("thawed").len(), 1);
+        supervisor.stop_managed(pid).unwrap();
+        assert!(supervisor.list_managed("thawed").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

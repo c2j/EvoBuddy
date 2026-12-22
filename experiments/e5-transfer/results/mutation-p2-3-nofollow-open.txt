@@ -1,0 +1,33 @@
+=== P2-3 mutation: follow final symlinks in PinnedRegular open/stat ===
+mutation_id=p2-3-nofollow-open
+command=cargo test -p eb-transfer --lib nofollow_reads_refuse_final_and_parent_symlinks -- --test-threads=1
+exit_code=101
+elapsed_seconds=0.84
+file=crates/eb-transfer/src/secure_fs.rs before_sha256=53b01d50dbe669edb018feea5e82e5d812c401f82b59eeb9af5945d182267d4f
+  mutation in crates/eb-transfer/src/secure_fs.rs: old='let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;' new='let flags = libc::O_RDONLY | libc::O_CLOEXEC;'
+  mutation in crates/eb-transfer/src/secure_fs.rs: old='libc::AT_SYMLINK_NOFOLLOW,' new='0,'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test secure_fs::tests::nofollow_reads_refuse_final_and_parent_symlinks ... FAILED
+
+failures:
+
+---- secure_fs::tests::nofollow_reads_refuse_final_and_parent_symlinks stdout ----
+
+thread 'secure_fs::tests::nofollow_reads_refuse_final_and_parent_symlinks' (4171891) panicked at crates/eb-transfer/src/secure_fs.rs:619:70:
+called `Result::unwrap_err()` on an `Ok` value: [123, 34, 111, 107, 34, 58, 116, 114, 117, 101, 125]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    secure_fs::tests::nofollow_reads_refuse_final_and_parent_symlinks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+     Running unittests src/lib.rs (target/debug/build/eb-transfer/c66d6f87d2dc340e/out/eb_transfer-c66d6f87d2dc340e)
+error: test failed, to rerun pass `-p eb-transfer --lib`

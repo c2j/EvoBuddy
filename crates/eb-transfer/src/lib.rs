@@ -12,6 +12,7 @@ pub mod evidence;
 pub mod fence;
 pub mod gate;
 pub mod orchestrator;
+mod secure_fs;
 
 pub use bundle::{
     pack_task, E2ArtifactEntry, E2ArtifactsCategory, E2Barrier, E2CategoryDigest, E2EventsCategory,
@@ -20,12 +21,14 @@ pub use bundle::{
     PackRequest, PackedTransfer,
 };
 pub use client::{
-    ControllerClient, ControllerConfig, ReadyCredential, TransferConfirmation, TransferIdentity,
+    ControllerClient, ControllerConfig, ReadyCredential, RunnerRegistration, StartAckOutcome,
+    StartClaimOutcome, TransferConfirmation, TransferIdentity,
 };
 pub use events::{task_events_segment, BlockSnapshot, TranscriptTurn, TurnRole};
 pub use evidence::{
-    probe_external_writers, ExternalWriter, ExternalWriterProbeEvidence, FlushEvidence,
-    ProcessStopEvidence, QuiescenceEvidence, EVIDENCE_SCHEMA_VERSION,
+    probe_external_writers, workspace_tree_digest, ExternalWriter, ExternalWriterProbeEvidence,
+    FlushEvidence, FreezeWindowEvidence, ProcessStopEvidence, QuiescenceEvidence,
+    EVIDENCE_SCHEMA_VERSION,
 };
 pub use fence::{
     FenceMarker, FenceStore, ReadOnlyHandleEvidence, ReadOnlySourceHandle, FENCE_SCHEMA_VERSION,

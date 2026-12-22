@@ -1,0 +1,33 @@
+=== P2-3 mutation: follow final symlinks in secure loaders (orchestrator tamper probe) ===
+mutation_id=p2-3-loader-symlink-flow
+command=cargo test -p eb-transfer --test flow orchestrator_tamper_probes_fail_closed_before_controller_mutation -- --test-threads=1
+exit_code=101
+elapsed_seconds=1.71
+file=crates/eb-transfer/src/secure_fs.rs before_sha256=53b01d50dbe669edb018feea5e82e5d812c401f82b59eeb9af5945d182267d4f
+  mutation in crates/eb-transfer/src/secure_fs.rs: old='let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;' new='let flags = libc::O_RDONLY | libc::O_CLOEXEC;'
+  mutation in crates/eb-transfer/src/secure_fs.rs: old='libc::AT_SYMLINK_NOFOLLOW,' new='0,'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test orchestrator_tamper_probes_fail_closed_before_controller_mutation ... FAILED
+
+failures:
+
+---- orchestrator_tamper_probes_fail_closed_before_controller_mutation stdout ----
+
+thread 'orchestrator_tamper_probes_fail_closed_before_controller_mutation' (4172364) panicked at crates/eb-transfer/tests/flow.rs:807:9:
+assertion failed: matches!(probe(&good), Err(TransferError::Evidence(_)))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    orchestrator_tamper_probes_fail_closed_before_controller_mutation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.48s
+
+
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.77s
+     Running tests/flow.rs (target/debug/build/eb-transfer/9c764030e05e532b/out/flow-9c764030e05e532b)
+error: test failed, to rerun pass `-p eb-transfer --test flow`

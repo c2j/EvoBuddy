@@ -18,6 +18,7 @@ const MAX_CHUNK_COUNT: u64 = 1024;
 pub struct ControllerConfig {
     pub base_url: String,
     pub auth_token: Option<String>,
+    pub target_pairing_token: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -26,6 +27,7 @@ impl ControllerConfig {
         Self {
             base_url: base_url.into(),
             auth_token,
+            target_pairing_token: None,
             timeout_ms: 30_000,
         }
     }
@@ -34,6 +36,39 @@ impl ControllerConfig {
         self.timeout_ms = timeout_ms;
         self
     }
+
+    pub fn with_target_pairing_token(mut self, token: impl Into<String>) -> Self {
+        self.target_pairing_token = Some(token.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerRegistration {
+    pub tenant_id: String,
+    pub runner_id: String,
+    pub incarnation: Value,
+    pub runner_credential: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartClaimOutcome {
+    pub intent_id: String,
+    pub migration_id: String,
+    pub attempt_id: String,
+    pub platform_instance_id: String,
+    pub execution_epoch: u64,
+    pub start_state: String,
+    pub replayed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAckOutcome {
+    pub intent_id: String,
+    pub start_state: String,
+    pub phase: String,
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +161,8 @@ pub struct TransferConfirmation {
     pub credential_id: String,
     pub start_intent_id: String,
     pub start_state: String,
+    pub start_claimed_at_unix_ms: u64,
+    pub start_confirmed_at_unix_ms: u64,
     pub start_runner_id: String,
     pub start_attempt_id: String,
     pub platform_instance_id: String,
@@ -181,11 +218,21 @@ pub struct ControllerClient {
 impl ControllerClient {
     pub fn new(config: ControllerConfig) -> Result<Self> {
         let endpoint = parse_base_url(&config.base_url)?;
-        if let Some(token) = &config.auth_token {
-            if token.contains('\r') || token.contains('\n') {
-                return Err(TransferError::InvalidInput(
-                    "auth token must not contain CR/LF".into(),
-                ));
+        for (name, token) in [
+            ("auth token", config.auth_token.as_deref()),
+            ("target pairing token", config.target_pairing_token.as_deref()),
+        ] {
+            if let Some(token) = token {
+                if token.trim().is_empty() {
+                    return Err(TransferError::InvalidInput(format!(
+                        "{name} must not be empty when set"
+                    )));
+                }
+                if token.contains('\r') || token.contains('\n') {
+                    return Err(TransferError::InvalidInput(format!(
+                        "{name} must not contain CR/LF"
+                    )));
+                }
             }
         }
         if config.timeout_ms == 0 {
@@ -224,6 +271,16 @@ impl ControllerClient {
         path: &str,
         body: Option<&Value>,
     ) -> std::result::Result<Value, RawError> {
+        self.request_json_with_auth(method, path, body, self.config.auth_token.as_deref())
+    }
+
+    fn request_json_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        auth_token: Option<&str>,
+    ) -> std::result::Result<Value, RawError> {
         let bytes = body
             .map(|value| serde_json::to_vec(value).map_err(|error| RawError {
                 status: 0,
@@ -231,7 +288,7 @@ impl ControllerClient {
                 message: error.to_string(),
             }))
             .transpose()?;
-        let response = self.send(method, path, bytes.as_deref(), None)?;
+        let response = self.send_with_auth(method, path, bytes.as_deref(), None, auth_token)?;
         parse_json_body(&response)
     }
 
@@ -242,6 +299,23 @@ impl ControllerClient {
         body: Option<&[u8]>,
         extra_headers: Option<(&str, &str)>,
     ) -> std::result::Result<Vec<u8>, RawError> {
+        self.send_with_auth(
+            method,
+            path,
+            body,
+            extra_headers,
+            self.config.auth_token.as_deref(),
+        )
+    }
+
+    fn send_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        extra_headers: Option<(&str, &str)>,
+        auth_token: Option<&str>,
+    ) -> std::result::Result<Vec<u8>, RawError> {
         let timeout = Duration::from_millis(self.config.timeout_ms);
         let mut stream = connect_any(&self.endpoint, timeout)?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -251,7 +325,7 @@ impl ControllerClient {
             "{method} {}{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
             self.endpoint.base_path, path, self.endpoint.host, self.endpoint.port
         );
-        if let Some(token) = &self.config.auth_token {
+        if let Some(token) = auth_token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
         if body.is_some() {
@@ -286,8 +360,20 @@ impl ControllerClient {
         path: &str,
         body: &Value,
     ) -> std::result::Result<Value, RawError> {
-        match self.request_json(method, path, Some(body)) {
-            Err(error) if error.is_network() => self.request_json(method, path, Some(body)),
+        self.send_json_retry_with_auth(method, path, body, self.config.auth_token.as_deref())
+    }
+
+    fn send_json_retry_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        auth_token: Option<&str>,
+    ) -> std::result::Result<Value, RawError> {
+        match self.request_json_with_auth(method, path, Some(body), auth_token) {
+            Err(error) if error.is_network() => {
+                self.request_json_with_auth(method, path, Some(body), auth_token)
+            }
             other => other,
         }
     }
@@ -299,10 +385,170 @@ impl ControllerClient {
 
     pub fn get_migration(&self, migration_id: &str) -> Result<Value> {
         require_wire_id("migration_id", migration_id)?;
-        let response = self
-            .request_json("GET", &format!("/v1/migrations/{migration_id}"), None)
-            .map_err(|error| error.into_transfer("get migration"))?;
+        let path = format!("/v1/migrations/{migration_id}");
+        let response = match self.request_json("GET", &path, None) {
+            Err(error) if error.is_network() => self.request_json("GET", &path, None),
+            other => other,
+        }
+        .map_err(|error| error.into_transfer("get migration"))?;
         extract_migration(response)
+    }
+
+    /// Register the target runner with the pairing token. This is a read-only
+    /// authority preflight (it issues a runner credential but does not move
+    /// execution authority) and must succeed before commit.
+    pub fn register_runner(
+        &self,
+        runner_id: &str,
+        pairing_token: &str,
+    ) -> Result<RunnerRegistration> {
+        require_wire_id("runner_id", runner_id)?;
+        if pairing_token.trim().is_empty()
+            || pairing_token.contains('\r')
+            || pairing_token.contains('\n')
+        {
+            return Err(TransferError::InvalidInput(
+                "target pairing token must be non-empty without CR/LF".into(),
+            ));
+        }
+        let response = self
+            .request_json_with_auth(
+                "POST",
+                "/internal/runners/register",
+                Some(&json!({ "runner_id": runner_id })),
+                Some(pairing_token),
+            )
+            .map_err(|error| error.into_transfer("register target runner"))?;
+        let registration: RunnerRegistration = serde_json::from_value(response).map_err(|error| {
+            TransferError::Protocol(format!("invalid runner registration response: {error}"))
+        })?;
+        if !is_valid_wire_id(&registration.tenant_id)
+            || registration.runner_id != runner_id
+            || registration.runner_credential.trim().is_empty()
+            || registration.runner_credential.contains('\r')
+            || registration.runner_credential.contains('\n')
+        {
+            return Err(TransferError::Protocol(
+                "runner registration response does not match the target runner".into(),
+            ));
+        }
+        Ok(registration)
+    }
+
+    /// Claim the committed start intent on behalf of the bound target runner.
+    pub fn claim_start(
+        &self,
+        identity: &TransferIdentity,
+        execution_epoch: u64,
+        runner_credential: &str,
+    ) -> Result<StartClaimOutcome> {
+        identity.validate()?;
+        if execution_epoch == 0 {
+            return Err(TransferError::InvalidInput(
+                "target execution_epoch must be >= 1".into(),
+            ));
+        }
+        let path = format!(
+            "/internal/runners/{}/start/claim",
+            identity.target_runner_id
+        );
+        let body = json!({
+            "migration_id": identity.migration_id,
+            "execution_epoch": execution_epoch,
+            "attempt_id": identity.target_attempt_id,
+            "platform_instance_id": identity.platform_instance_id,
+        });
+        let response = self
+            .send_json_retry_with_auth("POST", &path, &body, Some(runner_credential))
+            .map_err(|error| error.into_transfer("claim target start intent"))?;
+        let outcome: StartClaimOutcome = serde_json::from_value(response).map_err(|error| {
+            TransferError::Protocol(format!("invalid start claim response: {error}"))
+        })?;
+        if !is_valid_wire_id(&outcome.intent_id)
+            || outcome.migration_id != identity.migration_id
+            || outcome.attempt_id != identity.target_attempt_id
+            || outcome.platform_instance_id != identity.platform_instance_id
+            || outcome.execution_epoch != execution_epoch
+            || !matches!(outcome.start_state.as_str(), "claimed_unknown" | "confirmed")
+        {
+            return Err(TransferError::Protocol(
+                "start claim response does not match the bound target attempt".into(),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// Confirm that the target platform instance and agent resumed execution.
+    pub fn ack_start(
+        &self,
+        identity: &TransferIdentity,
+        execution_epoch: u64,
+        intent_id: &str,
+        runner_credential: &str,
+    ) -> Result<StartAckOutcome> {
+        identity.validate()?;
+        require_wire_id("intent_id", intent_id)?;
+        let path = format!(
+            "/internal/runners/{}/start/ack",
+            identity.target_runner_id
+        );
+        let body = json!({
+            "migration_id": identity.migration_id,
+            "intent_id": intent_id,
+            "execution_epoch": execution_epoch,
+            "attempt_id": identity.target_attempt_id,
+            "platform_instance_id": identity.platform_instance_id,
+            "confirmed_resumed": true,
+        });
+        let response = self
+            .send_json_retry_with_auth("POST", &path, &body, Some(runner_credential))
+            .map_err(|error| error.into_transfer("ack target start intent"))?;
+        let outcome: StartAckOutcome = serde_json::from_value(response).map_err(|error| {
+            TransferError::Protocol(format!("invalid start ack response: {error}"))
+        })?;
+        if outcome.intent_id != intent_id
+            || outcome.start_state != "confirmed"
+            || !matches!(outcome.phase.as_str(), "committed" | "resumed")
+        {
+            return Err(TransferError::Protocol(
+                "start ack response does not confirm the bound start intent".into(),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// Register, claim and acknowledge the target runner start so the
+    /// Controller reaches `Resumed` with a confirmed start intent.
+    pub fn activate_target(
+        &self,
+        identity: &TransferIdentity,
+        execution_epoch: u64,
+    ) -> Result<StartAckOutcome> {
+        identity.validate()?;
+        let pairing = self
+            .config
+            .target_pairing_token
+            .as_deref()
+            .ok_or_else(|| {
+                TransferError::InvalidInput(
+                    "target pairing credential is required for Resumed acceptance".into(),
+                )
+            })?;
+        let registration = self.register_runner(&identity.target_runner_id, pairing)?;
+        let claim = self.claim_start(identity, execution_epoch, &registration.runner_credential)?;
+        let ack = self.ack_start(
+            identity,
+            execution_epoch,
+            &claim.intent_id,
+            &registration.runner_credential,
+        )?;
+        if ack.phase != "resumed" {
+            return Err(TransferError::Protocol(format!(
+                "start ack left migration in phase {:?}, expected resumed",
+                ack.phase
+            )));
+        }
+        Ok(ack)
     }
 
     /// Create the migration, or reconcile with an already-created migration
@@ -663,9 +909,10 @@ impl ControllerClient {
         }
     }
 
-    /// Fetch the authoritative migration view and require a confirmed receipt:
-    /// `Committed`/`Resumed` phase, durable CommitRecord and a StartIntent in
-    /// `issued`/`claimed`/`confirmed`, all bound to the expected transaction.
+    /// Fetch the authoritative migration view and require a confirmed target
+    /// start: `Resumed` phase, durable CommitRecord and a StartIntent in
+    /// `confirmed` with claimed/confirmed timestamps, all bound to the expected
+    /// transaction.
     pub fn confirm(
         &self,
         identity: &TransferIdentity,
@@ -695,12 +942,18 @@ impl ControllerClient {
         let phase = view_phase(&view).unwrap_or("").to_string();
         let outcome = match phase.as_str() {
             "committed" | "resumed" => {
-                let confirmation = build_confirmation(
-                    &view,
-                    Some(identity),
-                    Some(&package_digest),
-                    Some(stop_proof_digest),
-                )?;
+                if phase == "committed" {
+                    let epoch = view
+                        .pointer("/commit/new_epoch")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            TransferError::Protocol(
+                                "committed migration view lacks commit.new_epoch".into(),
+                            )
+                        })?;
+                    self.activate_target(identity, epoch)?;
+                }
+                let confirmation = self.confirm(identity, &package_digest, stop_proof_digest)?;
                 let credential = ReadyCredential {
                     credential_version: 1,
                     credential_id: view
@@ -784,7 +1037,14 @@ impl ControllerClient {
         if view_phase(&outcome.migration) == Some("ready") {
             self.source_release(identity, &package_digest, stop_proof_digest)?;
         }
-        let _ = self.commit(identity, &credential)?;
+        let committed = self.commit(identity, &credential)?;
+        let target_epoch = committed
+            .pointer("/commit/new_epoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                TransferError::Protocol("committed migration view lacks commit.new_epoch".into())
+            })?;
+        let _ = self.activate_target(identity, target_epoch)?;
         let confirmation = self.confirm(identity, &package_digest, stop_proof_digest)?;
         Ok((credential, outcome, confirmation))
     }
@@ -1112,9 +1372,9 @@ fn build_confirmation(
     let phase = view_phase(view)
         .ok_or_else(|| TransferError::Protocol("migration view lacks phase".into()))?
         .to_string();
-    if !matches!(phase.as_str(), "committed" | "resumed") {
+    if phase != "resumed" {
         return fail(format!(
-            "migration is in phase {phase:?}, expected committed/resumed receipt confirmation"
+            "migration is in phase {phase:?}, expected resumed target confirmation"
         ));
     }
     let field = |pointer: &str| -> Result<&str> {
@@ -1239,9 +1499,27 @@ fn build_confirmation(
     };
     let intent_id = start_intent_field("intent_id")?.to_string();
     let start_state = start_intent_field("start_state")?.to_string();
-    if !matches!(start_state.as_str(), "issued" | "claimed" | "confirmed") {
-        return fail(format!("start_intent has unexpected state {start_state:?}"));
+    if start_state != "confirmed" {
+        return fail(format!(
+            "start_intent state {start_state:?} is not confirmed; target has not reached Resumed"
+        ));
     }
+    let start_claimed_at = start_intent
+        .get("claimed_at_unix_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            TransferError::Protocol("start_intent lacks positive claimed_at_unix_ms".into())
+        })?;
+    let start_confirmed_at = start_intent
+        .get("confirmed_at_unix_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| *value >= start_claimed_at)
+        .ok_or_else(|| {
+            TransferError::Protocol(
+                "start_intent lacks confirmed_at_unix_ms at or after claimed_at".into(),
+            )
+        })?;
     if intent_id != start_intent_id {
         return fail(format!(
             "start_intent.intent_id {intent_id} != commit.start_intent_id {start_intent_id}"
@@ -1343,6 +1621,8 @@ fn build_confirmation(
         credential_id,
         start_intent_id: intent_id,
         start_state,
+        start_claimed_at_unix_ms: start_claimed_at,
+        start_confirmed_at_unix_ms: start_confirmed_at,
         start_runner_id,
         start_attempt_id,
         platform_instance_id,
@@ -1358,4 +1638,225 @@ fn build_confirmation(
 #[allow(dead_code)]
 fn _now_reference() -> u64 {
     now_unix_ms()
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn identity() -> TransferIdentity {
+        TransferIdentity {
+            task_id: "task-1".into(),
+            execution_id: "execution-1".into(),
+            migration_id: "migration-1".into(),
+            source_runner_id: "runner-source-1".into(),
+            source_attempt_id: "attempt-source-1".into(),
+            source_epoch: 3,
+            target_runner_id: "runner-target-1".into(),
+            target_attempt_id: "attempt-target-1".into(),
+            platform_instance_id: "instance-1".into(),
+            image_digest: crate::sha256_bytes(b"image"),
+            policy_version: 1,
+        }
+    }
+
+    fn valid_view(identity: &TransferIdentity, package: &str, stop: &str) -> Value {
+        json!({
+            "migration_id": identity.migration_id,
+            "task_id": identity.task_id,
+            "execution_id": identity.execution_id,
+            "phase": "resumed",
+            "manifest_digest": package,
+            "state_version": 9,
+            "owner_epoch": 4,
+            "owner": {
+                "kind": "target",
+                "runner_id": identity.target_runner_id,
+                "attempt_id": identity.target_attempt_id,
+                "execution_epoch": 4
+            },
+            "target_runner_id": identity.target_runner_id,
+            "target_attempt_id": identity.target_attempt_id,
+            "platform_instance_id": identity.platform_instance_id,
+            "commit": {
+                "old_epoch": identity.source_epoch,
+                "new_epoch": 4,
+                "committed_at_unix_ms": 100,
+                "credential_id": "cred-1",
+                "start_intent_id": "intent-1",
+                "manifest_digest": package,
+                "new_owner": {
+                    "kind": "target",
+                    "runner_id": identity.target_runner_id,
+                    "attempt_id": identity.target_attempt_id,
+                    "execution_epoch": 4
+                }
+            },
+            "start_intent": {
+                "intent_id": "intent-1",
+                "runner_id": identity.target_runner_id,
+                "attempt_id": identity.target_attempt_id,
+                "platform_instance_id": identity.platform_instance_id,
+                "execution_epoch": 4,
+                "start_state": "confirmed",
+                "claimed_at_unix_ms": 200,
+                "confirmed_at_unix_ms": 300
+            },
+            "source_release": {
+                "source_runner_id": identity.source_runner_id,
+                "source_epoch": identity.source_epoch,
+                "stop_proof_digest": stop,
+                "manifest_digest": package
+            }
+        })
+    }
+
+    #[test]
+    fn confirmation_requires_resumed_phase_confirmed_start_and_timestamps() {
+        let identity = identity();
+        let package = crate::sha256_bytes(b"package");
+        let stop = crate::sha256_bytes(b"stop-proof");
+        let view = valid_view(&identity, &package, &stop);
+        let confirmation = build_confirmation(
+            &view,
+            Some(&identity),
+            Some(&package),
+            Some(&stop),
+        )
+        .unwrap();
+        assert_eq!(confirmation.phase, "resumed");
+        assert_eq!(confirmation.start_state, "confirmed");
+        assert_eq!(confirmation.start_claimed_at_unix_ms, 200);
+        assert_eq!(confirmation.start_confirmed_at_unix_ms, 300);
+        assert_eq!(confirmation.execution_epoch, 4);
+        assert_eq!(confirmation.start_runner_id, identity.target_runner_id);
+
+        let assert_bad = |label: &str, mutated: Value| {
+            let error = build_confirmation(
+                &mutated,
+                Some(&identity),
+                Some(&package),
+                Some(&stop),
+            )
+            .expect_err(label);
+            assert!(
+                matches!(error, TransferError::Protocol(_)),
+                "{label}: unexpected error {error:?}"
+            );
+        };
+
+        for phase in ["committed", "source_released", "ready", "quiescing", "resumed"] {
+            let mut bad = view.clone();
+            bad["phase"] = json!(phase);
+            if phase == "resumed" {
+                assert!(build_confirmation(&bad, Some(&identity), Some(&package), Some(&stop)).is_ok());
+            } else {
+                assert_bad(&format!("phase {phase}"), bad);
+            }
+        }
+        for state in ["issued", "claimed_unknown", "canceled", "confirmed_extra"] {
+            let mut bad = view.clone();
+            bad["start_intent"]["start_state"] = json!(state);
+            assert_bad(&format!("start_state {state}"), bad);
+        }
+        for claimed in [json!(0), json!(null), json!(-1_i64), json!("200")] {
+            let mut bad = view.clone();
+            bad["start_intent"]["claimed_at_unix_ms"] = claimed;
+            assert_bad("invalid claimed_at_unix_ms", bad);
+        }
+        for confirmed in [json!(0), json!(null), json!(199), json!("300")] {
+            let mut bad = view.clone();
+            bad["start_intent"]["confirmed_at_unix_ms"] = confirmed;
+            assert_bad("invalid confirmed_at_unix_ms", bad);
+        }
+        {
+            let mut equal = view.clone();
+            equal["start_intent"]["confirmed_at_unix_ms"] = json!(200);
+            assert!(build_confirmation(&equal, Some(&identity), Some(&package), Some(&stop)).is_ok());
+        }
+        for pointer in [
+            "/start_intent",
+            "/commit",
+            "/source_release",
+            "/owner",
+            "/commit/new_owner",
+        ] {
+            let mut bad = view.clone();
+            *bad.pointer_mut(pointer).unwrap() = Value::Null;
+            assert_bad(&format!("missing {pointer}"), bad);
+        }
+
+        let mut bad = view.clone();
+        bad["start_intent"]["intent_id"] = json!("intent-other");
+        assert_bad("start intent id mismatch", bad);
+        let mut bad = view.clone();
+        bad["start_intent"]["runner_id"] = json!("runner-other");
+        assert_bad("start runner mismatch", bad);
+        let mut bad = view.clone();
+        bad["start_intent"]["attempt_id"] = json!("attempt-other");
+        assert_bad("start attempt mismatch", bad);
+        let mut bad = view.clone();
+        bad["start_intent"]["platform_instance_id"] = json!("instance-other");
+        assert_bad("start platform mismatch", bad);
+        let mut bad = view.clone();
+        bad["start_intent"]["execution_epoch"] = json!(5);
+        assert_bad("start epoch mismatch", bad);
+
+        let mut bad = view.clone();
+        bad["commit"]["new_epoch"] = json!(5);
+        assert_bad("commit new epoch mismatch", bad);
+        let mut bad = view.clone();
+        bad["commit"]["old_epoch"] = json!(2);
+        assert_bad("commit old epoch mismatch", bad);
+        let mut bad = view.clone();
+        bad["commit"]["start_intent_id"] = json!("intent-other");
+        assert_bad("commit start intent id mismatch", bad);
+        let mut bad = view.clone();
+        bad["commit"]["manifest_digest"] = json!(crate::sha256_bytes(b"other"));
+        assert_bad("commit manifest mismatch", bad);
+        let mut bad = view.clone();
+        bad["commit"]["new_owner"]["attempt_id"] = json!("attempt-other");
+        assert_bad("commit new owner mismatch", bad);
+        let mut bad = view.clone();
+        bad["commit"]["new_owner"]["execution_epoch"] = json!(3);
+        assert_bad("commit new owner epoch mismatch", bad);
+
+        let mut bad = view.clone();
+        bad["source_release"]["stop_proof_digest"] = json!(crate::sha256_bytes(b"other"));
+        assert_bad("stop proof mismatch", bad);
+        let mut bad = view.clone();
+        bad["source_release"]["source_epoch"] = json!(2);
+        assert_bad("source epoch mismatch", bad);
+        let mut bad = view.clone();
+        bad["source_release"]["manifest_digest"] = json!(crate::sha256_bytes(b"other"));
+        assert_bad("release manifest mismatch", bad);
+        let mut bad = view.clone();
+        bad["source_release"]["source_runner_id"] = json!("runner-other");
+        assert_bad("source runner mismatch", bad);
+
+        let mut bad = view.clone();
+        bad["owner"]["runner_id"] = json!("runner-other");
+        assert_bad("owner runner mismatch", bad);
+        let mut bad = view.clone();
+        bad["owner_epoch"] = json!(5);
+        assert_bad("owner epoch mismatch", bad);
+
+        let error = build_confirmation(
+            &view,
+            Some(&identity),
+            Some(&crate::sha256_bytes(b"other")),
+            Some(&stop),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("manifest_digest"), "{error}");
+        let error = build_confirmation(
+            &view,
+            Some(&identity),
+            Some(&package),
+            Some(&crate::sha256_bytes(b"other")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stop_proof_digest"), "{error}");
+    }
 }

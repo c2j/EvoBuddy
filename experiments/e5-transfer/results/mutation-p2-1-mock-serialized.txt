@@ -1,0 +1,32 @@
+=== P2-1 mutation: serialize MockController connection handling ===
+mutation_id=p2-1-mock-serialized
+command=cargo test -p eb-transfer --test flow mock_controller_serves_concurrent_clients_despite_stalled_connections -- --test-threads=1
+exit_code=101
+elapsed_seconds=2.93
+file=crates/eb-transfer/tests/common/mod.rs before_sha256=4b407c1ab3c2fc67431a01f2040c4d6033a6010add7edfe32dbe2f110ccd7800
+  mutation in crates/eb-transfer/tests/common/mod.rs: old='                        let connection = thread::spawn(move || {\n                            handle_connection(\n' new='                        let connection = thread::spawn(move || {\n                            static SERIALIZE_CONNECTIONS: std::sync::Mutex<()> =\n                                std::sync::Mutex::new(());\n                            let _guard = SERIALIZE_CONNECTIONS\n                                .lock()\n                                .unwrap_or_else(|poisoned| poisoned.into_inner());\n                            handle_connection(\n'
+verdict=RED_EXPECTED_PASS
+
+
+running 1 test
+test mock_controller_serves_concurrent_clients_despite_stalled_connections ... FAILED
+
+failures:
+
+---- mock_controller_serves_concurrent_clients_despite_stalled_connections stdout ----
+
+thread 'mock_controller_serves_concurrent_clients_despite_stalled_connections' (4171638) panicked at crates/eb-transfer/tests/flow.rs:1395:32:
+called `Result::unwrap()` on an `Err` value: "worker 0 capabilities 0: capabilities: http status 0 code read_error: Resource temporarily unavailable (os error 35)"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    mock_controller_serves_concurrent_clients_despite_stalled_connections
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.67s
+
+
+   Compiling eb-transfer v0.7.42 (/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer/crates/eb-transfer)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.76s
+     Running tests/flow.rs (target/debug/build/eb-transfer/9c764030e05e532b/out/flow-9c764030e05e532b)
+error: test failed, to rerun pass `-p eb-transfer --test flow`

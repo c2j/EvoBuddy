@@ -504,24 +504,13 @@ impl FenceStore {
 
     pub fn load(&self, migration_id: &str) -> Result<FenceMarker> {
         let path = self.marker_path(migration_id)?;
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            TransferError::Fence(format!(
-                "fence marker {} unavailable: {error}",
-                path.display()
-            ))
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(TransferError::Fence(format!(
-                "fence marker {} must be a regular file",
-                path.display()
-            )));
-        }
-        let bytes = std::fs::read(&path).map_err(|error| {
-            TransferError::Fence(format!(
-                "cannot read fence marker {}: {error}",
-                path.display()
-            ))
-        })?;
+        let bytes = crate::secure_fs::read_regular_nofollow(&path, 1024 * 1024, "fence marker")
+            .map_err(|error| {
+                TransferError::Fence(format!(
+                    "fence marker {} cannot be loaded safely: {error}",
+                    path.display()
+                ))
+            })?;
         let marker: FenceMarker = serde_json::from_slice(&bytes).map_err(|error| {
             TransferError::Fence(format!(
                 "cannot parse fence marker {}: {error}",

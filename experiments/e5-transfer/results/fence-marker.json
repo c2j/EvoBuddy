@@ -3,24 +3,24 @@
   "migration_id": "migration-e5-evidence-0001",
   "task_id": "task-e5-evidence-0001",
   "execution_id": "exec-e5-evidence-0001",
-  "capture_id": "cap_9d53d5aeb54845a2250d60d3fedb3af0",
+  "capture_id": "cap_0f1d26121aff902ca60f9d3ffa1a2afd",
   "workspace_root": "/private/tmp/evobuddy-e5-e2e/workspace",
   "source_runner_id": "evobuddy-source-desktop",
   "source_attempt_id": "evobuddy-attempt-1",
   "source_epoch": 1,
   "fenced_epoch": 1,
   "state": "handoff_fenced",
-  "stop_proof_digest": "sha256:36aa94455c0ce5cf3a70898aab67ff6df79e26285df0e5d6258257305ba4ebbb",
-  "package_manifest_digest": "sha256:6040c8364c66e5567a73f156dfd8d25e52718fe911ffdbb93f9bd9b62f74b395",
+  "stop_proof_digest": "sha256:5ed4af9966728494a203ec2ac68a5f8d9a1a2dcbae1ee03775df30a2edf0b1e7",
+  "package_manifest_digest": "sha256:d6ab7143d8f5010b1b7ac5d954162dca34030e99866e319efde71ea38652d156",
   "read_only_handle": {
     "path": "/private/tmp/evobuddy-e5-e2e/workspace",
     "access_mode": "O_RDONLY",
     "fd_flags": 0,
     "dev": 16777232,
-    "ino": 454418461,
+    "ino": 454570937,
     "verified_read_only": true,
-    "opened_at_unix_ms": 1797924001754
+    "opened_at_unix_ms": 1797929018434
   },
-  "created_at_unix_ms": 1797924001754,
-  "marker_digest": "sha256:a7a202ff89d7d2d3cfabd3cf632c35cacd70a2536a3aa6a7dbfa62af4007a8fe"
+  "created_at_unix_ms": 1797929018434,
+  "marker_digest": "sha256:5783655ef0b0cf8296ee249fa8007cc7695574d380d6d94431a765dd0005272d"
 }

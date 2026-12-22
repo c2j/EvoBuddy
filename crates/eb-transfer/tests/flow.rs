@@ -11,10 +11,13 @@ use eb_transfer::{
     TranscriptTurn,
 };
 use serde_json::{json, Value};
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn pack_payload(fixture: &Fixture, root: &Path) -> (Vec<u8>, String, String) {
     let turns = fixture.turns();
@@ -53,9 +56,9 @@ fn make_orchestrator(settings: TransferSettings) -> TransferOrchestrator {
     TransferOrchestrator::new(settings).expect("orchestrator")
 }
 
-fn run_once(
+fn run_once<S: eb_transfer::QuiesceSource>(
     orchestrator: &TransferOrchestrator,
-    source: &mut MockSource,
+    source: &mut S,
 ) -> Result<TransferReport, TransferError> {
     let mut events = Vec::new();
     let result = orchestrator.run(source, &mut |event| events.push(event));
@@ -82,7 +85,8 @@ fn client_wire_protocol_and_validation() {
     let temp = TempDir::new("client");
     let fixture = Fixture::new(&temp.path);
     let mock = MockController::start();
-    let config = ControllerConfig::new(&mock.base_url, Some(mock.auth_token.clone()));
+    let config = ControllerConfig::new(&mock.base_url, Some(mock.auth_token.clone()))
+        .with_target_pairing_token(mock.pairing_token.clone());
 
     let bad_urls = [
         ("https://127.0.0.1:1", false),
@@ -186,8 +190,95 @@ fn client_wire_protocol_and_validation() {
     wrong_credential.migration_id = "other-migration".into();
     assert!(client.commit(&identity, &wrong_credential).is_err());
 
+    // Committed is not the acceptance endpoint: confirmation requires target Resumed.
+    let error = client.confirm(&identity, &digest, &stop_proof).unwrap_err();
+    assert!(
+        matches!(error, TransferError::Protocol(_)) && error.to_string().contains("resumed"),
+        "{error:?}"
+    );
+    assert_eq!(client.register_runner("runner-target-1", "wrong-pairing").unwrap_err().code(), "controller_protocol_error");
+    assert_eq!(client.register_runner("../evil", &mock.pairing_token).unwrap_err().code(), "invalid_input");
+    let registration = client
+        .register_runner(&identity.target_runner_id, &mock.pairing_token)
+        .unwrap();
+    assert_eq!(registration.runner_id, "runner-target-1");
+    assert!(!registration.runner_credential.is_empty());
+    let wrong_claim = client
+        .claim_start(&identity, 5, &registration.runner_credential)
+        .unwrap_err();
+    assert!(matches!(wrong_claim, TransferError::Protocol(_)), "{wrong_claim:?}");
+    // Internal runner routes enforce the path runner's credential and the
+    // claim-before-ack state machine.
+    let forged = client
+        .claim_start(&identity, 4, "forged-credential")
+        .unwrap_err();
+    assert!(matches!(forged, TransferError::Protocol(_)), "{forged:?}");
+    assert!(forged.to_string().contains("runner_scope_denied"), "{forged}");
+    let mut wrong_attempt = identity.clone();
+    wrong_attempt.target_attempt_id = "attempt-other".into();
+    let error = client
+        .claim_start(&wrong_attempt, 4, &registration.runner_credential)
+        .unwrap_err();
+    assert!(matches!(error, TransferError::Protocol(_)), "{error:?}");
+    let mut wrong_platform = identity.clone();
+    wrong_platform.platform_instance_id = "instance-other".into();
+    let error = client
+        .claim_start(&wrong_platform, 4, &registration.runner_credential)
+        .unwrap_err();
+    assert!(matches!(error, TransferError::Protocol(_)), "{error:?}");
+    let intent_id = committed["start_intent"]["intent_id"].as_str().unwrap();
+    let ack_before_claim = client
+        .ack_start(&identity, 4, intent_id, &registration.runner_credential)
+        .unwrap_err();
+    assert!(matches!(ack_before_claim, TransferError::Protocol(_)), "{ack_before_claim:?}");
+    assert!(ack_before_claim.to_string().contains("start_not_claimed"), "{ack_before_claim}");
+    assert_eq!(
+        mock.view("migration-1")["start_intent"]["start_state"],
+        json!("issued")
+    );
+    {
+        let state = mock.state.lock().unwrap();
+        assert_eq!(state.audits, vec!["runner_registered"]);
+        assert!(state.events.is_empty());
+    }
+    let claim = client
+        .claim_start(&identity, 4, &registration.runner_credential)
+        .unwrap();
+    assert_eq!(claim.intent_id, committed["start_intent"]["intent_id"].as_str().unwrap());
+    assert_eq!(claim.start_state, "claimed_unknown");
+    assert!(!claim.replayed);
+    let replay_claim = client
+        .claim_start(&identity, 4, &registration.runner_credential)
+        .unwrap();
+    assert!(replay_claim.replayed);
+    assert_eq!(replay_claim.start_state, "claimed_unknown");
+    let ack_forged = client
+        .ack_start(&identity, 4, &claim.intent_id, "forged-credential")
+        .unwrap_err();
+    assert!(matches!(ack_forged, TransferError::Protocol(_)), "{ack_forged:?}");
+    assert_eq!(
+        mock.view("migration-1")["start_intent"]["start_state"],
+        json!("claimed_unknown")
+    );
+    let ack = client
+        .ack_start(&identity, 4, &claim.intent_id, &registration.runner_credential)
+        .unwrap();
+    assert_eq!(ack.start_state, "confirmed");
+    assert_eq!(ack.phase, "resumed");
+    assert!(!ack.replayed);
+    let replay_ack = client
+        .ack_start(&identity, 4, &claim.intent_id, &registration.runner_credential)
+        .unwrap();
+    assert!(replay_ack.replayed);
+    assert_eq!(replay_ack.phase, "resumed");
+    {
+        let state = mock.state.lock().unwrap();
+        assert_eq!(state.audits, vec!["runner_registered", "claim_start", "ack_start"]);
+        assert_eq!(state.events, vec!["execution_resumed"]);
+    }
+
     let confirmation = client.confirm(&identity, &digest, &stop_proof).unwrap();
-    assert_eq!(confirmation.phase, "committed");
+    assert_eq!(confirmation.phase, "resumed");
     assert_eq!(confirmation.migration_id, "migration-1");
     assert_eq!(confirmation.task_id, "task-1");
     assert_eq!(confirmation.execution_id, "execution-1");
@@ -200,12 +291,14 @@ fn client_wire_protocol_and_validation() {
     assert_eq!(confirmation.commit_old_epoch, 3);
     assert_eq!(confirmation.commit_new_epoch, 4);
     assert_eq!(confirmation.credential_id, credential.credential_id);
-    assert_eq!(confirmation.start_state, "issued");
+    assert_eq!(confirmation.start_state, "confirmed");
+    assert!(confirmation.start_claimed_at_unix_ms > 0);
+    assert!(confirmation.start_confirmed_at_unix_ms >= confirmation.start_claimed_at_unix_ms);
     assert_eq!(confirmation.start_runner_id, "runner-target-1");
     assert_eq!(confirmation.source_runner_id, "runner-source-1");
     assert_eq!(confirmation.source_epoch, 3);
     assert_eq!(confirmation.stop_proof_digest, stop_proof);
-    assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
     assert!(!mock.state.lock().unwrap().packages.is_empty());
     let package: &E2HandoffPackage = &mock.state.lock().unwrap().packages[0];
     package.validate().unwrap();
@@ -229,10 +322,11 @@ fn client_reconciles_lost_source_release_and_commit_replies() {
         let (_credential, _outcome, confirmation) = client
             .transfer_package(&identity, &bytes, &stop_proof)
             .unwrap_or_else(|error| panic!("{lose} lost reply did not reconcile: {error}"));
-        assert_eq!(confirmation.phase, "committed");
+        assert_eq!(confirmation.phase, "resumed");
+        assert_eq!(confirmation.start_state, "confirmed");
         assert_eq!(confirmation.manifest_digest, digest);
         assert_eq!(confirmation.stop_proof_digest, stop_proof);
-        assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+        assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
         if lose == "release" {
             assert!(!mock.drop_source_release_reply_once.load(Ordering::SeqCst));
         } else {
@@ -273,7 +367,10 @@ fn orchestrator_one_click_end_to_end() {
     assert!(eb_handoff::is_valid_capture_id(&report.capture_id));
     assert_eq!(report.package_digest, report.e2_package_sha256);
     assert_eq!(report.stop_proof_digest, report.quiescence.stop_proof_digest().unwrap());
-    assert_eq!(report.confirmation.phase, "committed");
+    assert_eq!(report.confirmation.phase, "resumed");
+    assert_eq!(report.confirmation.start_state, "confirmed");
+    assert!(report.confirmation.start_claimed_at_unix_ms > 0);
+    assert!(report.confirmation.start_confirmed_at_unix_ms >= report.confirmation.start_claimed_at_unix_ms);
     assert_eq!(report.confirmation.manifest_digest, report.package_digest);
     assert_eq!(report.confirmation.stop_proof_digest, report.stop_proof_digest);
     assert_eq!(report.ready_credential.migration_id, "migration-1");
@@ -364,9 +461,9 @@ fn orchestrator_one_click_end_to_end() {
         assert_eq!(std::fs::metadata(fence_store.dir()).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
-    // Controller receipt: committed owner, consumed credential, issued start intent.
+    // Controller receipt: committed authority consumed by target Resumed start.
     let view = mock.view("migration-1");
-    assert_eq!(view["phase"], "committed");
+    assert_eq!(view["phase"], "resumed");
     assert_eq!(view["owner"]["kind"], "target");
     assert_eq!(view["owner"]["runner_id"], "runner-target-1");
     assert_eq!(view["owner_epoch"], 4);
@@ -375,7 +472,12 @@ fn orchestrator_one_click_end_to_end() {
     assert_eq!(view["commit"]["credential_id"], report.ready_credential.credential_id);
     assert_eq!(view["commit"]["old_epoch"], 3);
     assert_eq!(view["commit"]["new_epoch"], 4);
-    assert_eq!(view["start_intent"]["start_state"], "issued");
+    assert_eq!(view["start_intent"]["start_state"], "confirmed");
+    assert!(view["start_intent"]["claimed_at_unix_ms"].as_u64().unwrap() > 0);
+    assert!(
+        view["start_intent"]["confirmed_at_unix_ms"].as_u64().unwrap()
+            >= view["start_intent"]["claimed_at_unix_ms"].as_u64().unwrap()
+    );
     assert_eq!(view["start_intent"]["intent_id"], view["commit"]["start_intent_id"]);
     assert_eq!(view["start_intent"]["runner_id"], "runner-target-1");
     assert_eq!(view["start_intent"]["execution_epoch"], 4);
@@ -426,7 +528,7 @@ fn orchestrator_duplicate_click_is_busy_then_completed_rerun_is_idempotent() {
     assert_eq!(second_report.fence_marker_digest, first_report.fence_marker_digest);
     assert_eq!(second_report.package_digest, first_report.package_digest);
     assert_eq!(mock.package_count(), package_count);
-    assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
     let journal = TransferJournal::load(&TransferJournal::journal_path(&work_dir, "migration-1"))
         .unwrap()
         .unwrap();
@@ -512,7 +614,7 @@ fn orchestrator_resumes_after_source_release_and_commit_failures() {
         assert_eq!(resume_source.call_counts(), (0, 0, 0, 0, 0));
         assert_eq!(report.completed, true);
         assert_eq!(mock.package_count(), package_count, "no re-upload on resume");
-        assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+        assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
         let journal = TransferJournal::load(&journal_path).unwrap().unwrap();
         assert_eq!(journal.stage, eb_transfer::orchestrator::JournalStage::Confirmed);
         assert_eq!(journal.last_error, None);
@@ -582,7 +684,7 @@ fn orchestrator_resumes_after_quiesce_and_pack_failures() {
     let report = run_once(&orchestrator, &mut good).unwrap();
     assert_eq!(report.completed, true);
     assert_eq!(good.call_counts(), (1, 1, 1, 1, 1));
-    assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
 
     // Pack failure after quiesce reuses evidence and only retries transcript/pack.
     let temp = TempDir::new("resume-pack");
@@ -603,7 +705,7 @@ fn orchestrator_resumes_after_quiesce_and_pack_failures() {
     let report = run_once(&orchestrator, &mut good_source).unwrap();
     assert_eq!(report.completed, true);
     assert_eq!(good_source.call_counts(), (0, 1, 1, 1, 1));
-    assert!(mock.phase("migration-1").as_deref() == Some("committed"));
+    assert!(mock.phase("migration-1").as_deref() == Some("resumed"));
 }
 
 #[test]
@@ -671,7 +773,10 @@ fn orchestrator_tamper_probes_fail_closed_before_controller_mutation() {
     let moved = temp.path.join("workspace-moved");
     std::fs::rename(&fixture.workspace_root, &moved).unwrap();
     std::fs::create_dir(&fixture.workspace_root).unwrap();
-    assert!(matches!(probe(&good), Err(TransferError::Fence(_))));
+    assert!(
+        matches!(probe(&good), Err(TransferError::Evidence(_) | TransferError::Fence(_))),
+        "replaced source root must fail closed"
+    );
     std::fs::remove_dir(&fixture.workspace_root).unwrap();
     std::fs::rename(&moved, &fixture.workspace_root).unwrap();
 
@@ -689,6 +794,62 @@ fn orchestrator_tamper_probes_fail_closed_before_controller_mutation() {
     assert!(matches!(probe(&good), Err(TransferError::InvalidInput(_))));
     std::fs::write(&journal_path, &journal_bytes).unwrap();
 
+    // 8. Persistent loaders refuse symlinked paths (final component and
+    // parent directory) instead of following check-then-read windows.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let evidence_copy = temp.path.join("evidence-copy.json");
+        std::fs::write(&evidence_copy, &evidence_bytes).unwrap();
+        std::fs::remove_file(&evidence_path).unwrap();
+        symlink(&evidence_copy, &evidence_path).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::Evidence(_))));
+        std::fs::remove_file(&evidence_path).unwrap();
+        std::fs::write(&evidence_path, &evidence_bytes).unwrap();
+
+        let archive_copy = temp.path.join("archive-copy.ebhoff");
+        std::fs::write(&archive_copy, &archive_bytes).unwrap();
+        std::fs::remove_file(&archive_path).unwrap();
+        symlink(&archive_copy, &archive_path).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::Package(_))));
+        std::fs::remove_file(&archive_path).unwrap();
+        std::fs::write(&archive_path, &archive_bytes).unwrap();
+
+        let e2_copy = temp.path.join("e2-copy.json");
+        std::fs::write(&e2_copy, &e2_bytes).unwrap();
+        std::fs::remove_file(&e2_path).unwrap();
+        symlink(&e2_copy, &e2_path).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::Package(_))));
+        std::fs::remove_file(&e2_path).unwrap();
+        std::fs::write(&e2_path, &e2_bytes).unwrap();
+
+        let journal_copy = temp.path.join("journal-copy.json");
+        std::fs::write(&journal_copy, &journal_bytes).unwrap();
+        std::fs::remove_file(&journal_path).unwrap();
+        symlink(&journal_copy, &journal_path).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::InvalidInput(_))));
+        std::fs::remove_file(&journal_path).unwrap();
+        std::fs::write(&journal_path, &journal_bytes).unwrap();
+
+        let state_bytes = std::fs::read(&fixture.state_path).unwrap();
+        let state_copy = temp.path.join("state-copy.json");
+        std::fs::write(&state_copy, &state_bytes).unwrap();
+        std::fs::remove_file(&fixture.state_path).unwrap();
+        symlink(&state_copy, &fixture.state_path).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::Evidence(_))));
+        std::fs::remove_file(&fixture.state_path).unwrap();
+        std::fs::write(&fixture.state_path, &state_bytes).unwrap();
+
+        let fence_dir = Path::new(&fence_path).parent().unwrap().to_path_buf();
+        let fence_real = temp.path.join("fence-real");
+        std::fs::rename(&fence_dir, &fence_real).unwrap();
+        symlink(&fence_real, &fence_dir).unwrap();
+        assert!(matches!(probe(&good), Err(TransferError::Fence(_))));
+        std::fs::remove_file(&fence_dir).unwrap();
+        std::fs::rename(&fence_real, &fence_dir).unwrap();
+    }
+
     // None of the rejected probes reached or mutated the controller.
     assert_eq!(mock.request_count(), requests_before);
     assert!(mock.state.lock().unwrap().migrations.is_empty());
@@ -697,7 +858,7 @@ fn orchestrator_tamper_probes_fail_closed_before_controller_mutation() {
     let mut resume_source = MockSource::new(fixture.clone()).with_fail_quiesce("resume");
     let report = run_once(&good, &mut resume_source).unwrap();
     assert_eq!(report.completed, true);
-    assert_eq!(mock.phase("migration-1").as_deref(), Some("committed"));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
 }
 
 #[test]
@@ -801,10 +962,26 @@ fn orchestrator_blocks_untrusted_source_evidence_identity_mismatch() {
         inner: MockSource,
     }
     impl eb_transfer::QuiesceSource for MislabelSource {
+        fn begin_held_freeze(
+            &mut self,
+            workspace_root: &Path,
+        ) -> eb_transfer::Result<eb_transfer::FreezeWindowEvidence> {
+            self.inner.begin_held_freeze(workspace_root)
+        }
         fn quiesce(&mut self, workspace_root: &Path) -> eb_transfer::Result<QuiescenceEvidence> {
             let mut evidence = self.inner.quiesce(workspace_root)?;
             evidence.task_id = "other-task".into();
             Ok(evidence)
+        }
+        fn verify_held_freeze(
+            &mut self,
+            workspace_root: &Path,
+            evidence: &QuiescenceEvidence,
+        ) -> eb_transfer::Result<()> {
+            self.inner.verify_held_freeze(workspace_root, evidence)
+        }
+        fn end_held_freeze(&mut self, workspace_root: &Path) {
+            self.inner.end_held_freeze(workspace_root)
         }
         fn transcript(&self) -> eb_transfer::Result<Vec<TranscriptTurn>> {
             self.inner.transcript()
@@ -833,4 +1010,400 @@ fn orchestrator_blocks_untrusted_source_evidence_identity_mismatch() {
     assert_eq!(journal.stage, eb_transfer::orchestrator::JournalStage::Started);
     assert!(!work_dir.join("migration-1.quiescence.json").exists());
     assert!(mock.state.lock().unwrap().migrations.is_empty());
+}
+
+
+struct VerifyMutationSource {
+    inner: MockSource,
+    hook_on_verify: usize,
+    hook: Option<Box<dyn FnOnce()>>,
+    verify_calls: usize,
+}
+
+impl eb_transfer::QuiesceSource for VerifyMutationSource {
+    fn begin_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+    ) -> eb_transfer::Result<eb_transfer::FreezeWindowEvidence> {
+        self.inner.begin_held_freeze(workspace_root)
+    }
+
+    fn quiesce(&mut self, workspace_root: &Path) -> eb_transfer::Result<QuiescenceEvidence> {
+        self.inner.quiesce(workspace_root)
+    }
+
+    fn verify_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+        evidence: &QuiescenceEvidence,
+    ) -> eb_transfer::Result<()> {
+        self.verify_calls += 1;
+        if self.verify_calls == self.hook_on_verify {
+            if let Some(hook) = self.hook.take() {
+                hook();
+            }
+        }
+        self.inner.verify_held_freeze(workspace_root, evidence)
+    }
+
+    fn end_held_freeze(&mut self, workspace_root: &Path) {
+        self.inner.end_held_freeze(workspace_root)
+    }
+
+    fn transcript(&self) -> eb_transfer::Result<Vec<TranscriptTurn>> {
+        self.inner.transcript()
+    }
+
+    fn provider_state(
+        &self,
+        event_cursor: u64,
+    ) -> eb_transfer::Result<(ProviderStateMeta, Vec<u8>)> {
+        self.inner.provider_state(event_cursor)
+    }
+
+    fn task_state(&self) -> eb_transfer::Result<eb_handoff::TaskState> {
+        self.inner.task_state()
+    }
+
+    fn policy(&self) -> eb_transfer::Result<eb_handoff::TaskPolicy> {
+        self.inner.policy()
+    }
+}
+
+#[test]
+fn orchestrator_target_registration_preflight_failure_leaves_authority_unmoved() {
+    let temp = TempDir::new("preflight");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    let work_dir = temp.path.join("work");
+    let mut wrong = settings(&fixture, &work_dir, &mock.base_url);
+    wrong.target_pairing_token = Some("wrong-pairing-token".into());
+    let orchestrator = make_orchestrator(wrong);
+    let mut source = MockSource::new(fixture.clone());
+    let error = orchestrator.run(&mut source, &mut |_| {}).unwrap_err();
+    assert!(matches!(error, TransferError::Protocol(_)), "{error:?}");
+    assert!(error.to_string().contains("register target runner"), "{error}");
+
+    let view = mock.view("migration-1");
+    assert_eq!(view["phase"], "ready");
+    assert_eq!(view["owner_epoch"], 3);
+    assert!(view["source_release"].is_null());
+    assert!(view["commit"].is_null());
+    assert!(view["start_intent"].is_null());
+    {
+        let state = mock.state.lock().unwrap();
+        assert!(state.audits.is_empty(), "{:?}", state.audits);
+        assert!(state.events.is_empty(), "{:?}", state.events);
+    }
+    assert_eq!(source.verify_calls(), 0);
+    assert_eq!(source.freeze_events(), vec!["begin", "end"]);
+    let journal_path = TransferJournal::journal_path(&work_dir, "migration-1");
+    let journal = TransferJournal::load(&journal_path).unwrap().unwrap();
+    assert_eq!(
+        journal.stage,
+        eb_transfer::orchestrator::JournalStage::Credentialed
+    );
+    assert!(journal.last_error.as_deref().unwrap_or("").contains("register target runner"));
+    assert!(!TransferJournal::report_path(&work_dir, "migration-1").exists());
+
+    let good = make_orchestrator(settings(&fixture, &work_dir, &mock.base_url));
+    let mut retry = MockSource::new(fixture.clone()).with_fail_quiesce("must reuse freeze");
+    let report = run_once(&good, &mut retry).unwrap();
+    assert!(report.completed);
+    assert_eq!(report.confirmation.phase, "resumed");
+    assert_eq!(report.confirmation.start_state, "confirmed");
+    assert_eq!(retry.call_counts(), (0, 0, 0, 0, 0));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
+}
+
+#[test]
+fn orchestrator_precommit_rechecks_held_freeze_workspace_and_state() {
+    for (label, hook_on_verify, target) in [
+        ("workspace-before-release", 1, "workspace"),
+        ("workspace-after-release", 2, "workspace"),
+        ("state-after-release", 2, "state"),
+    ] {
+        let temp = TempDir::new(&format!("freeze-{label}"));
+        let fixture = Fixture::new(&temp.path);
+        let mock = MockController::start();
+        let work_dir = temp.path.join("work");
+        let config = settings(&fixture, &work_dir, &mock.base_url);
+        let orchestrator = make_orchestrator(config);
+        let mutation_path = if target == "workspace" {
+            fixture.workspace_root.join("late-write.txt")
+        } else {
+            fixture.state_path.clone()
+        };
+        let hook_path = mutation_path.clone();
+        let mut source = VerifyMutationSource {
+            inner: MockSource::new(fixture.clone()),
+            hook_on_verify,
+            hook: Some(Box::new(move || {
+                std::fs::write(&hook_path, b"mutated while held freeze was active").unwrap();
+            })),
+            verify_calls: 0,
+        };
+        let error = orchestrator.run(&mut source, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(error, TransferError::Evidence(_)),
+            "{label}: expected Evidence, got {error:?}"
+        );
+        let view = mock.view("migration-1");
+        assert_eq!(view["owner_epoch"], 3, "{label}");
+        assert!(view["commit"].is_null(), "{label}");
+        assert!(view["start_intent"].is_null(), "{label}");
+        if hook_on_verify == 1 {
+            assert_eq!(view["phase"], "ready", "{label}");
+            assert!(view["source_release"].is_null(), "{label}");
+        } else {
+            assert_eq!(view["phase"], "source_released", "{label}");
+            assert!(!view["source_release"].is_null(), "{label}");
+        }
+        let events = source.inner.freeze_events();
+        assert_eq!(events.first(), Some(&"begin"), "{label}: {events:?}");
+        assert_eq!(events.last(), Some(&"end"), "{label}: {events:?}");
+        assert_eq!(
+            events.iter().filter(|event| **event == "verify").count(),
+            hook_on_verify,
+            "{label}: {events:?}"
+        );
+        let journal_path = TransferJournal::journal_path(&work_dir, "migration-1");
+        let journal = TransferJournal::load(&journal_path).unwrap().unwrap();
+        assert!(journal.last_error.is_some(), "{label}");
+        assert_ne!(
+            journal.stage,
+            eb_transfer::orchestrator::JournalStage::Confirmed,
+            "{label}"
+        );
+        assert!(!TransferJournal::report_path(&work_dir, "migration-1").exists(), "{label}");
+
+        if target == "workspace" {
+            std::fs::remove_file(&mutation_path).unwrap();
+        } else {
+            std::fs::write(&fixture.state_path, &fixture.state_bytes).unwrap();
+        }
+        let mut retry = MockSource::new(fixture.clone()).with_fail_quiesce("must reuse freeze");
+        let report = run_once(&orchestrator, &mut retry).unwrap();
+        assert!(report.completed, "{label}");
+        assert_eq!(report.confirmation.phase, "resumed", "{label}");
+        assert_eq!(report.confirmation.start_state, "confirmed", "{label}");
+        assert_eq!(retry.call_counts(), (0, 0, 0, 0, 0), "{label}");
+        assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"), "{label}");
+    }
+}
+
+#[test]
+fn orchestrator_precommit_recheck_detects_external_writable_handle() {
+    let temp = TempDir::new("freeze-writer");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    let work_dir = temp.path.join("work");
+    let config = settings(&fixture, &work_dir, &mock.base_url);
+    let orchestrator = make_orchestrator(config);
+    let handle_slot: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+    let slot = handle_slot.clone();
+    let target = fixture.workspace_root.join("README.md");
+    let mut source = VerifyMutationSource {
+        inner: MockSource::new(fixture.clone()),
+        hook_on_verify: 2,
+        hook: Some(Box::new(move || {
+            let handle = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .unwrap();
+            *slot.lock().unwrap() = Some(handle);
+        })),
+        verify_calls: 0,
+    };
+    let error = orchestrator.run(&mut source, &mut |_| {}).unwrap_err();
+    assert!(matches!(error, TransferError::Evidence(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("external writer"),
+        "probe must detect the held writable handle: {error}"
+    );
+    assert_eq!(mock.view("migration-1")["phase"], "source_released");
+    assert!(mock.view("migration-1")["commit"].is_null());
+    assert_eq!(mock.view("migration-1")["owner_epoch"], 3);
+    assert_eq!(
+        source.inner.freeze_events(),
+        vec!["begin", "verify", "verify", "end"]
+    );
+    let _ = handle_slot.lock().unwrap().take();
+
+    let mut retry = MockSource::new(fixture.clone()).with_fail_quiesce("must reuse freeze");
+    let report = run_once(&orchestrator, &mut retry).unwrap();
+    assert!(report.completed);
+    assert_eq!(report.confirmation.phase, "resumed");
+    assert_eq!(report.confirmation.start_state, "confirmed");
+    assert_eq!(retry.call_counts(), (0, 0, 0, 0, 0));
+    assert_eq!(mock.phase("migration-1").as_deref(), Some("resumed"));
+}
+
+#[test]
+fn orchestrator_confirmed_journal_requires_resumed_target_evidence() {
+    let temp = TempDir::new("journal-confirm");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    let work_dir = temp.path.join("work");
+    let config = settings(&fixture, &work_dir, &mock.base_url);
+    let orchestrator = make_orchestrator(config);
+    let mut source = MockSource::new(fixture.clone());
+    let report = run_once(&orchestrator, &mut source).unwrap();
+    assert!(report.completed);
+    let path = TransferJournal::journal_path(&work_dir, "migration-1");
+    let original = std::fs::read(&path).unwrap();
+    let loaded = TransferJournal::load(&path).unwrap().unwrap();
+    assert_eq!(
+        loaded.stage,
+        eb_transfer::orchestrator::JournalStage::Confirmed
+    );
+    let reject = |label: &str, mutate: &dyn Fn(&mut Value)| {
+        let mut value: Value = serde_json::from_slice(&original).unwrap();
+        mutate(&mut value);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let result = TransferJournal::load(&path);
+        assert!(
+            matches!(result, Err(TransferError::InvalidInput(_))),
+            "{label}: expected rejection, got {result:?}"
+        );
+    };
+    reject("phase", &|value| value["confirmation"]["phase"] = json!("committed"));
+    reject("start_state", &|value| {
+        value["confirmation"]["start_state"] = json!("issued")
+    });
+    reject("claimed_zero", &|value| {
+        value["confirmation"]["start_claimed_at_unix_ms"] = json!(0)
+    });
+    reject("confirmed_before_claimed", &|value| {
+        value["confirmation"]["start_claimed_at_unix_ms"] = json!(100);
+        value["confirmation"]["start_confirmed_at_unix_ms"] = json!(99);
+    });
+    reject("migration_id", &|value| {
+        value["confirmation"]["migration_id"] = json!("migration-other")
+    });
+    reject("manifest_digest", &|value| {
+        value["confirmation"]["manifest_digest"] =
+            json!("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    });
+    reject("missing_confirmation", &|value| {
+        value["confirmation"] = Value::Null
+    });
+    std::fs::write(&path, &original).unwrap();
+    let restored = TransferJournal::load(&path).unwrap().unwrap();
+    assert_eq!(restored.stage, eb_transfer::orchestrator::JournalStage::Confirmed);
+}
+
+#[test]
+fn client_get_migration_retries_single_dropped_connection() {
+    let temp = TempDir::new("get-retry");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    let config = settings(&fixture, &temp.path.join("work"), &mock.base_url);
+    let identity = config.identity().unwrap();
+    let client = ControllerClient::new(config.controller_config()).unwrap();
+    client.ensure_migration(&identity).unwrap();
+
+    mock.drop_get_replies.store(1, Ordering::SeqCst);
+    let before = mock.request_count();
+    let view = client.get_migration("migration-1").unwrap();
+    assert_eq!(view["phase"], "preparing");
+    assert_eq!(mock.drop_get_replies.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.request_count() - before, 2);
+
+    mock.drop_get_replies.store(2, Ordering::SeqCst);
+    let before = mock.request_count();
+    let error = client.get_migration("migration-1").unwrap_err();
+    assert!(matches!(error, TransferError::Protocol(_)), "{error:?}");
+    assert!(error.to_string().contains("get migration"), "{error}");
+    assert_eq!(mock.drop_get_replies.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.request_count() - before, 2);
+
+    let temp = TempDir::new("get-retry-e2e");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    mock.drop_get_replies.store(1, Ordering::SeqCst);
+    let work_dir = temp.path.join("work");
+    let orchestrator = make_orchestrator(settings(&fixture, &work_dir, &mock.base_url));
+    let mut source = MockSource::new(fixture.clone());
+    let report = run_once(&orchestrator, &mut source).unwrap();
+    assert!(report.completed);
+    assert_eq!(report.confirmation.phase, "resumed");
+    assert_eq!(mock.drop_get_replies.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mock_controller_serves_concurrent_clients_despite_stalled_connections() {
+    let temp = TempDir::new("mock-concurrency");
+    let fixture = Fixture::new(&temp.path);
+    let mock = MockController::start();
+    let config = settings(&fixture, &temp.path.join("work"), &mock.base_url);
+    let identity = config.identity().unwrap();
+    let client = ControllerClient::new(config.controller_config()).unwrap();
+    client.ensure_migration(&identity).unwrap();
+
+    let address = mock.base_url.strip_prefix("http://").unwrap().to_string();
+    let mut stalled_header = TcpStream::connect(&address).unwrap();
+    stalled_header
+        .write_all(b"GET /v1/capabilities HTTP/1.1\r\nHost: mock\r\n")
+        .unwrap();
+    stalled_header.flush().unwrap();
+    let mut stalled_body = TcpStream::connect(&address).unwrap();
+    stalled_body
+        .write_all(
+            b"POST /v1/migrations HTTP/1.1\r\nHost: mock\r\nAuthorization: Bearer test-token\r\nContent-Length: 1000\r\n\r\n{\"partial\":",
+        )
+        .unwrap();
+    stalled_body.flush().unwrap();
+    thread::sleep(Duration::from_millis(150));
+
+    let workers = 6;
+    let barrier = Arc::new(Barrier::new(workers));
+    let start = Instant::now();
+    let base_url = mock.base_url.clone();
+    let auth_token = mock.auth_token.clone();
+    let pairing_token = mock.pairing_token.clone();
+    let handles: Vec<_> = (0..workers)
+        .map(|worker| {
+            let base_url = base_url.clone();
+            let auth_token = auth_token.clone();
+            let pairing_token = pairing_token.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || -> Result<(), String> {
+                let client = ControllerClient::new(
+                    ControllerConfig::new(base_url, Some(auth_token))
+                        .with_target_pairing_token(pairing_token)
+                        .with_timeout_ms(1500),
+                )
+                .map_err(|error| error.to_string())?;
+                barrier.wait();
+                for round in 0..3 {
+                    client
+                        .capabilities()
+                        .map_err(|error| format!("worker {worker} capabilities {round}: {error}"))?;
+                    let view = client
+                        .get_migration("migration-1")
+                        .map_err(|error| format!("worker {worker} get {round}: {error}"))?;
+                    if view["phase"] != "preparing" {
+                        return Err(format!("worker {worker} unexpected view {view}"));
+                    }
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "concurrent requests stalled behind partial connections: {:?}",
+        start.elapsed()
+    );
+
+    let _ = stalled_header.shutdown(std::net::Shutdown::Both);
+    let _ = stalled_body.shutdown(std::net::Shutdown::Both);
+    drop(stalled_header);
+    drop(stalled_body);
+    assert!(client.capabilities().is_ok());
+    drop(mock);
 }

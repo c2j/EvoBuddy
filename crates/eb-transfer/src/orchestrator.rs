@@ -13,7 +13,7 @@ use crate::client::{
     TransferIdentity,
 };
 use crate::events::{task_events_segment, TranscriptTurn};
-use crate::evidence::QuiescenceEvidence;
+use crate::evidence::{FreezeWindowEvidence, QuiescenceEvidence};
 use crate::fence::{
     FenceMarker, FenceStore, ReadOnlySourceHandle, FENCE_SCHEMA_VERSION, FENCE_STATE,
 };
@@ -33,9 +33,23 @@ use std::sync::{Mutex, OnceLock};
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 
 pub trait QuiesceSource {
-    /// Stop the source and gather evidence with zero in-flight turns, a
-    /// completed flush, verified stopped process trees and no external writers.
+    /// Enter the held source freeze before quiescence starts. The window stays
+    /// active until [`Self::end_held_freeze`], blocking new turns, child spawns
+    /// and host state writes while the workspace is packaged and fenced.
+    fn begin_held_freeze(&mut self, workspace_root: &Path) -> Result<FreezeWindowEvidence>;
+    /// Stop the source while the held freeze is active and gather evidence with
+    /// zero in-flight turns, a completed flush, verified stopped process trees,
+    /// no external writers and the held-freeze window evidence.
     fn quiesce(&mut self, workspace_root: &Path) -> Result<QuiescenceEvidence>;
+    /// Recheck the held freeze, workspace tree digest, external writers and
+    /// persisted state inside the pre-commit critical section.
+    fn verify_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+        evidence: &QuiescenceEvidence,
+    ) -> Result<()>;
+    /// Release the held freeze on every outcome (success or failure).
+    fn end_held_freeze(&mut self, workspace_root: &Path);
     /// Visible transcript turns from which real handoff events are derived.
     fn transcript(&self) -> Result<Vec<TranscriptTurn>>;
     /// Provider state checkpoint aligned to the covered event cursor.
@@ -71,6 +85,7 @@ pub struct TransferSettings {
     pub work_dir: String,
     pub controller_url: String,
     pub auth_token: Option<String>,
+    pub target_pairing_token: Option<String>,
     pub controller_timeout_ms: u64,
 }
 
@@ -99,6 +114,16 @@ impl TransferSettings {
         if self.controller_timeout_ms == 0 {
             return Err(TransferError::InvalidInput(
                 "controller_timeout_ms must be > 0".into(),
+            ));
+        }
+        let Some(pairing) = self.target_pairing_token.as_deref() else {
+            return Err(TransferError::InvalidInput(
+                "target_pairing_token is required so the target runner can confirm Resumed".into(),
+            ));
+        };
+        if pairing.trim().is_empty() || pairing.contains('\r') || pairing.contains('\n') {
+            return Err(TransferError::InvalidInput(
+                "target_pairing_token must be non-empty without CR/LF".into(),
             ));
         }
         let workspace = Path::new(&self.workspace_root);
@@ -143,6 +168,7 @@ impl TransferSettings {
         ControllerConfig {
             base_url: self.controller_url.clone(),
             auth_token: self.auth_token.clone(),
+            target_pairing_token: self.target_pairing_token.clone(),
             timeout_ms: self.controller_timeout_ms,
         }
     }
@@ -233,26 +259,32 @@ impl TransferJournal {
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(TransferError::InvalidInput(format!(
-                        "journal {} must be a regular file",
-                        path.display()
-                    )));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(TransferError::Io(format!(
-                    "cannot inspect journal {}: {error}",
+        let bytes = match crate::secure_fs::read_regular_nofollow(
+            path,
+            16 * 1024 * 1024,
+            "transfer journal",
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error)
+                if matches!(
+                    error,
+                    crate::secure_fs::SecureReadError::Symlink(_)
+                        | crate::secure_fs::SecureReadError::NotRegular(_)
+                ) =>
+            {
+                return Err(TransferError::InvalidInput(format!(
+                    "journal {} must be a regular file: {error}",
                     path.display()
                 )));
             }
-        }
-        let bytes = std::fs::read(path).map_err(|error| {
-            TransferError::Io(format!("cannot read journal {}: {error}", path.display()))
-        })?;
+            Err(error) => {
+                return Err(TransferError::Io(format!(
+                    "cannot read journal {}: {error}",
+                    path.display()
+                )));
+            }
+        };
         let journal: Self = serde_json::from_slice(&bytes).map_err(|error| {
             TransferError::InvalidInput(format!("cannot parse journal {}: {error}", path.display()))
         })?;
@@ -357,9 +389,14 @@ impl TransferJournal {
                 || confirmation.task_id != self.task_id
                 || confirmation.execution_id != self.execution_id
                 || self.e2_package_sha256.as_deref() != Some(confirmation.manifest_digest.as_str())
+                || confirmation.phase != "resumed"
+                || confirmation.start_state != "confirmed"
+                || confirmation.start_claimed_at_unix_ms == 0
+                || confirmation.start_confirmed_at_unix_ms < confirmation.start_claimed_at_unix_ms
             {
                 return Err(TransferError::InvalidInput(
-                    "journal confirmation bindings disagree with journal".into(),
+                    "journal confirmation bindings or target-resumed evidence disagree with journal"
+                        .into(),
                 ));
             }
         }
@@ -563,6 +600,7 @@ impl TransferOrchestrator {
             steps: vec![FlowStep::Trigger],
         };
         let result = self.run_inner(source, &mut journal, &journal_path, &mut plan, on_event);
+        source.end_held_freeze(Path::new(&self.settings.workspace_root));
         match result {
             Ok(mut report) => {
                 assert_no_manual_steps(&report.flow_plan)
@@ -596,6 +634,8 @@ impl TransferOrchestrator {
                 workspace.display()
             ))
         })?;
+        let freeze_window = source.begin_held_freeze(workspace)?;
+        freeze_window.validate()?;
 
         // ---- Stage 1: Quiesce --------------------------------------
         push_stage(plan, on_event, TransferStage::Quiesce, "quiesce source")?;
@@ -616,6 +656,13 @@ impl TransferOrchestrator {
                 ));
             }
             verify_workspace_match(&evidence, &canonical_workspace)?;
+            evidence.freeze_window.validate()?;
+            if evidence.freeze_window.workspace_tree_digest != freeze_window.workspace_tree_digest {
+                return Err(TransferError::Evidence(
+                    "persisted quiescence evidence workspace digest disagrees with the held freeze"
+                        .into(),
+                ));
+            }
             let digest = evidence.stop_proof_digest()?;
             if journal.stop_proof_digest.as_deref() != Some(digest.as_str()) {
                 return Err(TransferError::Evidence(
@@ -640,6 +687,12 @@ impl TransferOrchestrator {
                 )));
             }
             verify_workspace_match(&evidence, &canonical_workspace)?;
+            if evidence.freeze_window != freeze_window {
+                return Err(TransferError::Evidence(
+                    "quiescence evidence held-freeze window disagrees with the active freeze"
+                        .into(),
+                ));
+            }
             evidence.validate_against_disk()?;
             let digest = evidence.stop_proof_digest()?;
             let path = settings
@@ -739,13 +792,20 @@ impl TransferOrchestrator {
             }
         };
         let package_digest = packed.e2_package_sha256.clone();
-        let package_bytes = std::fs::read(&packed.e2_package_path).map_err(|error| {
+        let package_bytes = crate::secure_fs::read_regular_nofollow(
+            Path::new(&packed.e2_package_path),
+            16 * 1024 * 1024,
+            "E2 package",
+        )
+        .map_err(|error| {
             TransferError::Package(format!(
-                "cannot read E2 package {}: {error}",
+                "cannot read E2 package {} safely: {error}",
                 packed.e2_package_path
             ))
         })?;
-        if sha256_bytes(&package_bytes) != package_digest {
+        if package_bytes.len() as u64 != packed.e2_package_size
+            || sha256_bytes(&package_bytes) != package_digest
+        {
             return Err(TransferError::Package(
                 "E2 package bytes no longer match journal digest".into(),
             ));
@@ -949,15 +1009,71 @@ impl TransferOrchestrator {
             plan,
             on_event,
             TransferStage::ControllerConfirm,
-            "source release, commit and confirmation",
+            "source release, commit, target Resumed confirmation",
         )?;
-        handle.verify()?;
-        handle.verify_path_same_object(Path::new(&marker.workspace_root))?;
         let current = self.client.get_migration(&settings.migration_id)?;
         let current_phase = view_phase(&current).unwrap_or("").to_string();
+        let target_pairing = settings
+            .target_pairing_token
+            .as_deref()
+            .ok_or_else(|| {
+                TransferError::InvalidInput(
+                    "target_pairing_token is required for Resumed acceptance".into(),
+                )
+            })?;
+        let mut activation_registration = None;
+        let mut target_epoch = None;
         if matches!(current_phase.as_str(), "committed" | "resumed") {
-            // Already committed; fall through to authoritative confirmation.
+            // Authority already moved in an earlier attempt: re-run local
+            // validation before activating/confirming, never after.
+            verify_local_precommit(
+                source,
+                workspace,
+                settings,
+                &evidence,
+                &handle,
+                &marker,
+                &fence_store,
+                journal,
+                &self.limits,
+                &package_digest,
+            )?;
+            if current_phase == "committed" {
+                activation_registration = Some(
+                    self.client
+                        .register_runner(&identity.target_runner_id, target_pairing)?,
+                );
+                target_epoch = current
+                    .pointer("/commit/new_epoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(Some(settings.source_epoch.checked_add(1).ok_or_else(|| {
+                        TransferError::InvalidInput("source epoch overflow".into())
+                    })?));
+            }
         } else {
+            if current_phase != "ready" && current_phase != "source_released" {
+                return Err(TransferError::Protocol(format!(
+                    "migration {} is in phase {current_phase:?} before source release",
+                    settings.migration_id
+                )));
+            }
+            // Pairing/credential preflight happens before any Controller
+            // mutation: authority is never moved if target registration fails.
+            let registration = self
+                .client
+                .register_runner(&identity.target_runner_id, target_pairing)?;
+            verify_local_precommit(
+                source,
+                workspace,
+                settings,
+                &evidence,
+                &handle,
+                &marker,
+                &fence_store,
+                journal,
+                &self.limits,
+                &package_digest,
+            )?;
             if current_phase == "ready" {
                 self.client.source_release(
                     &identity,
@@ -968,33 +1084,67 @@ impl TransferOrchestrator {
                 journal.last_error = None;
                 journal.updated_at_unix_ms = now_unix_ms();
                 save_journal(journal_path, journal)?;
-            } else if current_phase != "source_released" {
-                return Err(TransferError::Protocol(format!(
-                    "migration {} is in phase {current_phase:?} before source release",
-                    settings.migration_id
-                )));
             }
-            handle.verify()?;
-            handle.verify_path_same_object(Path::new(&marker.workspace_root))?;
-            let _ = self.client.commit(&identity, &ready_credential)?;
+            // Pre-commit critical section: recheck held freeze, workspace tree,
+            // marker, handle, evidence and package in one block immediately
+            // before authority moves. Nothing local is validated after commit.
+            verify_local_precommit(
+                source,
+                workspace,
+                settings,
+                &evidence,
+                &handle,
+                &marker,
+                &fence_store,
+                journal,
+                &self.limits,
+                &package_digest,
+            )?;
+            let committed = self.client.commit(&identity, &ready_credential)?;
+            target_epoch = Some(
+                committed
+                    .pointer("/commit/new_epoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        TransferError::Protocol(
+                            "committed migration view lacks commit.new_epoch".into(),
+                        )
+                    })?,
+            );
+            activation_registration = Some(registration);
             journal.stage = journal.stage.max(JournalStage::SourceReleased);
             journal.last_error = None;
             journal.updated_at_unix_ms = now_unix_ms();
             save_journal(journal_path, journal)?;
         }
+        if current_phase != "resumed" {
+            let registration = activation_registration.ok_or_else(|| {
+                TransferError::Protocol("target activation lacks a runner registration".into())
+            })?;
+            let epoch = target_epoch.ok_or_else(|| {
+                TransferError::Protocol("target activation lacks the committed epoch".into())
+            })?;
+            let claim = self.client.claim_start(
+                &identity,
+                epoch,
+                &registration.runner_credential,
+            )?;
+            let ack = self.client.ack_start(
+                &identity,
+                epoch,
+                &claim.intent_id,
+                &registration.runner_credential,
+            )?;
+            if ack.phase != "resumed" {
+                return Err(TransferError::Protocol(format!(
+                    "target start ack left migration in phase {:?}, expected resumed",
+                    ack.phase
+                )));
+            }
+        }
         let confirmation =
             self.client
                 .confirm(&identity, &package_digest, &stop_proof_digest)?;
-        handle.verify()?;
-        handle.verify_path_same_object(Path::new(&marker.workspace_root))?;
-        // Fence marker and evidence must still be intact at confirmation time.
-        let final_marker = fence_store.load(&settings.migration_id)?;
-        if final_marker != marker {
-            return Err(TransferError::Fence(
-                "fence marker changed while transfer was in flight".into(),
-            ));
-        }
-        evidence.validate_against_disk()?;
         journal.confirmation = Some(confirmation.clone());
         journal.ready_credential = Some(ready_credential.clone());
         journal.stage = JournalStage::Confirmed;
@@ -1047,6 +1197,38 @@ impl TransferOrchestrator {
         write_private_replace(&report_path, &report_bytes)?;
         Ok(report)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_local_precommit<S: QuiesceSource>(
+    source: &mut S,
+    workspace: &Path,
+    settings: &TransferSettings,
+    evidence: &QuiescenceEvidence,
+    handle: &ReadOnlySourceHandle,
+    marker: &FenceMarker,
+    fence_store: &FenceStore,
+    journal: &TransferJournal,
+    limits: &ValidationLimits,
+    package_digest: &str,
+) -> Result<()> {
+    handle.verify()?;
+    handle.verify_path_same_object(Path::new(&marker.workspace_root))?;
+    let current_marker = fence_store.load(&settings.migration_id)?;
+    if current_marker != *marker {
+        return Err(TransferError::Fence(
+            "fence marker changed while transfer was in flight".into(),
+        ));
+    }
+    evidence.validate_against_disk()?;
+    let repacked = verify_packed_artifacts(journal, settings, limits)?;
+    if repacked.e2_package_sha256 != package_digest {
+        return Err(TransferError::Package(
+            "persisted E2 package digest changed before commit".into(),
+        ));
+    }
+    source.verify_held_freeze(workspace, evidence)?;
+    Ok(())
 }
 
 struct VerifiedPackage {
@@ -1132,24 +1314,13 @@ fn write_private_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn load_evidence(path: &Path) -> Result<QuiescenceEvidence> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        TransferError::Evidence(format!(
-            "quiescence evidence {} unavailable: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(TransferError::Evidence(format!(
-            "quiescence evidence {} must be a regular file",
-            path.display()
-        )));
-    }
-    let bytes = std::fs::read(path).map_err(|error| {
-        TransferError::Evidence(format!(
-            "cannot read quiescence evidence {}: {error}",
-            path.display()
-        ))
-    })?;
+    let bytes = crate::secure_fs::read_regular_nofollow(path, 16 * 1024 * 1024, "quiescence evidence")
+        .map_err(|error| {
+            TransferError::Evidence(format!(
+                "quiescence evidence {} cannot be loaded safely: {error}",
+                path.display()
+            ))
+        })?;
     let evidence: QuiescenceEvidence = serde_json::from_slice(&bytes).map_err(|error| {
         TransferError::Evidence(format!(
             "cannot parse quiescence evidence {}: {error}",
@@ -1216,18 +1387,42 @@ fn verify_packed_artifacts(
     let e2_package_size = journal
         .e2_package_size
         .ok_or_else(|| TransferError::Package("journal lacks e2_package_size".into()))?;
-    let (actual_size, actual_sha) = crate::sha256_file(Path::new(&archive_path))?;
+    let mut archive = crate::secure_fs::PinnedRegular::open(
+        Path::new(&archive_path),
+        "persisted archive",
+    )
+    .map_err(|error| {
+        TransferError::Package(format!("cannot open persisted archive {archive_path} safely: {error}"))
+    })?;
+    if archive.len() != archive_size {
+        return Err(TransferError::Package(format!(
+            "persisted archive {} size {} disagrees with journal {}",
+            archive_path,
+            archive.len(),
+            archive_size
+        )));
+    }
+    let (actual_size, actual_sha) = archive.sha256_stream().map_err(|error| {
+        TransferError::Package(format!(
+            "cannot hash persisted archive {archive_path} safely: {error}"
+        ))
+    })?;
     if actual_size != archive_size || actual_sha != archive_sha256 {
         return Err(TransferError::Package(format!(
             "persisted archive {} changed: size {} vs {}, sha {} vs {}",
             archive_path, actual_size, archive_size, actual_sha, archive_sha256
         )));
     }
-    let file = File::open(&archive_path).map_err(|error| {
-        TransferError::Package(format!("cannot open archive {archive_path}: {error}"))
+    archive.rewind().map_err(|error| {
+        TransferError::Package(format!("cannot rewind persisted archive {archive_path}: {error}"))
     })?;
-    let unpacked = verify_package(file, *limits)
+    let unpacked = verify_package(archive.file_mut(), *limits)
         .map_err(|error| TransferError::Package(format!("verify persisted archive: {error}")))?;
+    archive.verify_unchanged().map_err(|error| {
+        TransferError::Package(format!(
+            "persisted archive {archive_path} changed during verification: {error}"
+        ))
+    })?;
     if unpacked.manifest_digest != manifest_digest {
         return Err(TransferError::Package(format!(
             "persisted archive manifest digest {} != journal {}",
@@ -1252,26 +1447,23 @@ fn verify_packed_artifacts(
             "persisted archive identity disagrees with transfer settings".into(),
         ));
     }
-    let metadata = std::fs::symlink_metadata(&e2_package_path).map_err(|error| {
+    let bytes = crate::secure_fs::read_regular_nofollow(
+        Path::new(&e2_package_path),
+        16 * 1024 * 1024,
+        "E2 package",
+    )
+    .map_err(|error| {
         TransferError::Package(format!(
-            "E2 package {e2_package_path} unavailable: {error}"
+            "E2 package {e2_package_path} cannot be loaded safely: {error}"
         ))
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(TransferError::Package(format!(
-            "E2 package {e2_package_path} must be a regular file"
-        )));
-    }
-    if metadata.len() != e2_package_size || metadata.len() > 16 * 1024 * 1024 {
+    if bytes.len() as u64 != e2_package_size || bytes.len() as u64 > 16 * 1024 * 1024 {
         return Err(TransferError::Package(format!(
             "E2 package size {} disagrees with journal {}",
-            metadata.len(),
+            bytes.len(),
             e2_package_size
         )));
     }
-    let bytes = std::fs::read(&e2_package_path).map_err(|error| {
-        TransferError::Package(format!("cannot read E2 package {e2_package_path}: {error}"))
-    })?;
     let digest = sha256_bytes(&bytes);
     if digest != e2_package_sha256 {
         return Err(TransferError::Package(format!(
@@ -1392,4 +1584,66 @@ fn verify_credential(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod loader_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn private_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eb-orch-loader-{label}-{}-{}",
+            std::process::id(),
+            crate::random_hex(8).unwrap()
+        ));
+        std::fs::DirBuilder::new().create(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn evidence_and_journal_loaders_refuse_final_and_parent_symlinks() {
+        let dir = private_dir("symlink");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let evidence_file = real.join("evidence.json");
+        std::fs::write(&evidence_file, b"{}").unwrap();
+        let journal_file = real.join("journal.json");
+        std::fs::write(&journal_file, b"{}").unwrap();
+
+        // Final symlinks are refused before parsing.
+        let evidence_link = dir.join("evidence-link.json");
+        symlink(&evidence_file, &evidence_link).unwrap();
+        let error = load_evidence(&evidence_link).unwrap_err();
+        assert!(matches!(error, TransferError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("symlink"), "{error}");
+
+        let journal_link = dir.join("journal-link.json");
+        symlink(&journal_file, &journal_link).unwrap();
+        let error = TransferJournal::load(&journal_link).unwrap_err();
+        assert!(matches!(error, TransferError::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("symlink"), "{error}");
+
+        // A symlinked parent directory is never treated as "journal absent".
+        let parent_link = dir.join("parent-link");
+        symlink(&real, &parent_link).unwrap();
+        let error = load_evidence(&parent_link.join("evidence.json")).unwrap_err();
+        assert!(matches!(error, TransferError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        let error = TransferJournal::load(&parent_link.join("journal.json")).unwrap_err();
+        assert!(
+            matches!(error, TransferError::InvalidInput(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("symlink"), "{error}");
+
+        // Missing files and directories still map to NotFound/absent.
+        let missing = dir.join("missing").join("journal.json");
+        assert!(TransferJournal::load(&missing).unwrap().is_none());
+        let error = load_evidence(&missing).unwrap_err();
+        assert!(matches!(error, TransferError::Evidence(_)), "{error:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

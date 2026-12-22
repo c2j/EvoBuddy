@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -75,7 +75,7 @@ impl Fixture {
 
     pub fn evidence(&self) -> QuiescenceEvidence {
         QuiescenceEvidence {
-            schema_version: 1,
+            schema_version: eb_transfer::EVIDENCE_SCHEMA_VERSION,
             task_id: self.task_id.clone(),
             migration_id: self.migration_id.clone(),
             execution_id: self.execution_id.clone(),
@@ -95,6 +95,9 @@ impl Fixture {
                 root_pid: 4242,
                 group_id: Some(4242),
                 observed_pids: vec![4242, 4243],
+                root_stopped: true,
+                in_group_pids: vec![4243],
+                escaped_pids: Vec::new(),
                 alive_pids: Vec::new(),
                 verified_stopped: true,
                 detail: "SIGKILL delivered, root and descendants reaped".into(),
@@ -103,11 +106,23 @@ impl Fixture {
                 root_pid: 5151,
                 group_id: Some(5151),
                 observed_pids: vec![5151],
+                root_stopped: true,
+                in_group_pids: Vec::new(),
+                escaped_pids: Vec::new(),
                 alive_pids: Vec::new(),
                 verified_stopped: true,
                 detail: "managed host child exited and pid gone".into(),
             }],
             all_processes_stopped: true,
+            freeze_window: eb_transfer::FreezeWindowEvidence {
+                held: true,
+                new_turns_blocked: true,
+                child_spawns_blocked: true,
+                state_writes_blocked: true,
+                workspace_tree_digest: eb_transfer::workspace_tree_digest(&self.workspace_root)
+                    .expect("workspace tree digest"),
+                detail: "mock held freeze active from quiescence through commit".into(),
+            },
             external_writers: ExternalWriterProbeEvidence {
                 platform: std::env::consts::OS.into(),
                 supported: true,
@@ -192,6 +207,7 @@ pub fn settings(fixture: &Fixture, work_dir: &Path, controller_url: &str) -> Tra
         work_dir: work_dir.to_string_lossy().into_owned(),
         controller_url: controller_url.into(),
         auth_token: Some("test-token".into()),
+        target_pairing_token: Some("pairing-token".into()),
         controller_timeout_ms: 5000,
     }
 }
@@ -246,6 +262,11 @@ pub struct MockSource {
     pub turns_override: Option<Vec<TranscriptTurn>>,
     pub secret_refs: Option<Vec<SecretRef>>,
     pub artifacts: Option<Vec<ArtifactEntry>>,
+    freeze_active: bool,
+    pre_commit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pre_commit_hook_ran: bool,
+    freeze_events: Arc<Mutex<Vec<&'static str>>>,
+    verify_calls: Arc<Mutex<usize>>,
 }
 
 impl MockSource {
@@ -258,7 +279,28 @@ impl MockSource {
             turns_override: None,
             secret_refs: None,
             artifacts: None,
+            freeze_active: false,
+            pre_commit_hook: None,
+            pre_commit_hook_ran: false,
+            freeze_events: Arc::new(Mutex::new(Vec::new())),
+            verify_calls: Arc::new(Mutex::new(0)),
         }
+    }
+
+    pub fn with_pre_commit_hook(
+        mut self,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.pre_commit_hook = Some(hook);
+        self
+    }
+
+    pub fn freeze_events(&self) -> Vec<&'static str> {
+        self.freeze_events.lock().unwrap().clone()
+    }
+
+    pub fn verify_calls(&self) -> usize {
+        *self.verify_calls.lock().unwrap()
     }
 
     pub fn with_gate(mut self, gate: Arc<Gate>) -> Self {
@@ -289,7 +331,33 @@ impl MockSource {
 }
 
 impl QuiesceSource for MockSource {
+    fn begin_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+    ) -> eb_transfer::Result<eb_transfer::FreezeWindowEvidence> {
+        if workspace_root != self.fixture.workspace_root {
+            return Err(eb_transfer::TransferError::Evidence(
+                "mock source freeze received an unexpected workspace root".into(),
+            ));
+        }
+        self.freeze_active = true;
+        self.freeze_events.lock().unwrap().push("begin");
+        Ok(eb_transfer::FreezeWindowEvidence {
+            held: true,
+            new_turns_blocked: true,
+            child_spawns_blocked: true,
+            state_writes_blocked: true,
+            workspace_tree_digest: eb_transfer::workspace_tree_digest(workspace_root)?,
+            detail: "mock held freeze active from quiescence through commit".into(),
+        })
+    }
+
     fn quiesce(&mut self, workspace_root: &Path) -> eb_transfer::Result<QuiescenceEvidence> {
+        if !self.freeze_active {
+            return Err(eb_transfer::TransferError::Evidence(
+                "mock source quiesce called without an active held freeze".into(),
+            ));
+        }
         self.calls.lock().unwrap().quiesce += 1;
         if let Some(gate) = &self.gate {
             {
@@ -317,7 +385,46 @@ impl QuiesceSource for MockSource {
                 "mock source received an unexpected workspace root".into(),
             ));
         }
-        Ok(self.fixture.evidence())
+        let mut evidence = self.fixture.evidence();
+        evidence.freeze_window.workspace_tree_digest =
+            eb_transfer::workspace_tree_digest(workspace_root)?;
+        Ok(evidence)
+    }
+
+    fn verify_held_freeze(
+        &mut self,
+        workspace_root: &Path,
+        evidence: &QuiescenceEvidence,
+    ) -> eb_transfer::Result<()> {
+        if !self.freeze_active {
+            return Err(eb_transfer::TransferError::Evidence(
+                "source held freeze is not active at pre-commit".into(),
+            ));
+        }
+        if !self.pre_commit_hook_ran {
+            if let Some(hook) = &self.pre_commit_hook {
+                self.pre_commit_hook_ran = true;
+                hook();
+            }
+        }
+        *self.verify_calls.lock().unwrap() += 1;
+        self.freeze_events.lock().unwrap().push("verify");
+        evidence.freeze_window.validate()?;
+        let probe = eb_transfer::probe_external_writers(workspace_root);
+        probe.validate()?;
+        let tree = eb_transfer::workspace_tree_digest(workspace_root)?;
+        if tree != evidence.freeze_window.workspace_tree_digest {
+            return Err(eb_transfer::TransferError::Evidence(
+                "workspace changed while held freeze was active".into(),
+            ));
+        }
+        evidence.validate_against_disk()?;
+        Ok(())
+    }
+
+    fn end_held_freeze(&mut self, _workspace_root: &Path) {
+        self.freeze_active = false;
+        self.freeze_events.lock().unwrap().push("end");
     }
 
     fn transcript(&self) -> eb_transfer::Result<Vec<TranscriptTurn>> {
@@ -416,18 +523,25 @@ pub struct MockState {
     pub requests: Vec<(String, String)>,
     pub packages: Vec<E2HandoffPackage>,
     pub force_needs_review: bool,
+    pub pairing_token: String,
+    pub runner_credentials: HashMap<String, String>,
+    pub audits: Vec<String>,
+    pub events: Vec<String>,
 }
 
 pub struct MockController {
     pub base_url: String,
     pub auth_token: String,
+    pub pairing_token: String,
     pub state: Arc<Mutex<MockState>>,
     stop: Arc<AtomicBool>,
     pub drop_commit_reply_once: Arc<AtomicBool>,
     pub drop_source_release_reply_once: Arc<AtomicBool>,
+    pub drop_get_replies: Arc<AtomicUsize>,
     pub fail_source_release_once: Arc<AtomicBool>,
     pub fail_commit_once: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl MockController {
@@ -447,10 +561,15 @@ impl MockController {
             requests: Vec::new(),
             packages: Vec::new(),
             force_needs_review: false,
+            pairing_token: "pairing-token".into(),
+            runner_credentials: HashMap::new(),
+            audits: Vec::new(),
+            events: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let drop_commit_reply_once = Arc::new(AtomicBool::new(false));
         let drop_source_release_reply_once = Arc::new(AtomicBool::new(false));
+        let drop_get_replies = Arc::new(AtomicUsize::new(0));
         let fail_source_release_once = Arc::new(AtomicBool::new(false));
         let fail_commit_once = Arc::new(AtomicBool::new(false));
         let thread_state = state.clone();
@@ -458,39 +577,69 @@ impl MockController {
         let thread_token = token.to_string();
         let thread_drop_commit = drop_commit_reply_once.clone();
         let thread_drop_release = drop_source_release_reply_once.clone();
+        let thread_drop_get = drop_get_replies.clone();
         let thread_fail_release = fail_source_release_once.clone();
         let thread_fail_commit = fail_commit_once.clone();
+        let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let thread_connections = connections.clone();
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        handle_connection(
-                            stream,
-                            &thread_token,
-                            &thread_state,
-                            &thread_drop_commit,
-                            &thread_drop_release,
-                            &thread_fail_release,
-                            &thread_fail_commit,
-                        );
+                        // On macOS an accepted socket can inherit O_NONBLOCK
+                        // from a nonblocking listener. Block explicitly per
+                        // connection and serve it on its own thread so a slow
+                        // or partial request never stalls other requests.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let connection_token = thread_token.clone();
+                        let connection_state = thread_state.clone();
+                        let connection_drop_commit = thread_drop_commit.clone();
+                        let connection_drop_release = thread_drop_release.clone();
+                        let connection_drop_get = thread_drop_get.clone();
+                        let connection_fail_release = thread_fail_release.clone();
+                        let connection_fail_commit = thread_fail_commit.clone();
+                        let connection = thread::spawn(move || {
+                            handle_connection(
+                                stream,
+                                &connection_token,
+                                &connection_state,
+                                &connection_drop_commit,
+                                &connection_drop_release,
+                                &connection_drop_get,
+                                &connection_fail_release,
+                                &connection_fail_commit,
+                            );
+                        });
+                        let mut guard = thread_connections.lock().unwrap();
+                        guard.retain(|handle| !handle.is_finished());
+                        guard.push(connection);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
                     }
-                    Err(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        // Transient accept errors (for example EMFILE) must
+                        // not kill the accept loop for subsequent requests.
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
             }
         });
         Self {
             base_url: format!("http://{address}"),
             auth_token: token.to_string(),
+            pairing_token: "pairing-token".to_string(),
             state,
             stop,
             drop_commit_reply_once,
             drop_source_release_reply_once,
+            drop_get_replies,
             fail_source_release_once,
             fail_commit_once,
             handle: Some(handle),
+            connections,
         }
     }
 
@@ -526,6 +675,10 @@ impl Drop for MockController {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        let connections = self.connections.lock().unwrap().drain(..).collect::<Vec<_>>();
+        for connection in connections {
+            let _ = connection.join();
         }
     }
 }
@@ -565,13 +718,22 @@ pub fn view(m: &Migration) -> Value {
 
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut read_more = |scratch: &mut [u8]| -> Option<usize> {
+        loop {
+            match stream.read(scratch) {
+                Ok(read) => return Some(read),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    };
     let mut buffer = Vec::new();
     let mut scratch = [0u8; 4096];
     let header_end = loop {
         if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             break position;
         }
-        let read = stream.read(&mut scratch).ok()?;
+        let read = read_more(&mut scratch)?;
         if read == 0 {
             return None;
         }
@@ -596,13 +758,19 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<Strin
         .get("content-length")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
+    if content_length > 16 * 1024 * 1024 {
+        return None;
+    }
     let mut body = buffer[(header_end + 4)..].to_vec();
     while body.len() < content_length {
-        let read = stream.read(&mut scratch).ok()?;
+        let read = read_more(&mut scratch)?;
         if read == 0 {
             return None;
         }
         body.extend_from_slice(&scratch[..read]);
+        if body.len() > content_length + 16 * 1024 * 1024 {
+            return None;
+        }
     }
     body.truncate(content_length);
     Some((method, path, headers, body))
@@ -664,6 +832,7 @@ fn handle_connection(
     state: &Arc<Mutex<MockState>>,
     drop_commit_reply_once: &Arc<AtomicBool>,
     drop_source_release_reply_once: &Arc<AtomicBool>,
+    drop_get_replies: &Arc<AtomicUsize>,
     fail_source_release_once: &Arc<AtomicBool>,
     fail_commit_once: &Arc<AtomicBool>,
 ) {
@@ -675,11 +844,62 @@ fn handle_connection(
         guard.requests.push((method.clone(), path.clone()));
     }
     let authorization = headers.get("authorization").cloned().unwrap_or_default();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.first() == Some(&"internal") {
+        if segments.as_slice() == ["internal", "runners", "register"] && method == "POST" {
+            let pairing = state.lock().unwrap().pairing_token.clone();
+            if authorization != format!("Bearer {pairing}") {
+                api_error(
+                    &mut stream,
+                    401,
+                    "unauthorized",
+                    "missing or invalid pairing token",
+                );
+                return;
+            }
+            handle_register_runner(&mut stream, state, &body);
+            return;
+        }
+        if segments.len() == 5
+            && segments[0] == "internal"
+            && segments[1] == "runners"
+            && segments[3] == "start"
+            && method == "POST"
+        {
+            let runner_id = segments[2].to_string();
+            let credential = state
+                .lock()
+                .unwrap()
+                .runner_credentials
+                .get(&runner_id)
+                .cloned();
+            let Some(credential) = credential else {
+                api_error(&mut stream, 403, "runner_scope_denied", "unknown runner");
+                return;
+            };
+            if authorization != format!("Bearer {credential}") {
+                api_error(
+                    &mut stream,
+                    403,
+                    "runner_scope_denied",
+                    "runner credential does not match path runner id",
+                );
+                return;
+            }
+            match segments[4] {
+                "claim" => handle_claim_start(&mut stream, state, &runner_id, &body),
+                "ack" => handle_ack_start(&mut stream, state, &runner_id, &body),
+                _ => api_error(&mut stream, 404, "not_found", "unknown route"),
+            }
+            return;
+        }
+        api_error(&mut stream, 404, "not_found", "unknown route");
+        return;
+    }
     if authorization != format!("Bearer {token}") {
         api_error(&mut stream, 401, "unauthorized", "missing or invalid bearer token");
         return;
     }
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if segments.as_slice() == ["v1", "capabilities"] && method == "GET" {
         send_json(
             &mut stream,
@@ -702,7 +922,12 @@ fn handle_connection(
             return;
         }
         match (method.as_str(), segments.len()) {
-            ("GET", 3) => handle_get_migration(&mut stream, state, &migration_id),
+            ("GET", 3) => handle_get_migration(
+                &mut stream,
+                state,
+                &migration_id,
+                drop_get_replies,
+            ),
             ("POST", 4) if segments[3] == "uploads" => match envelope_body(&body) {
                 Ok((_, body)) => handle_create_upload(&mut stream, state, &migration_id, &body),
                 Err(message) => api_error(&mut stream, 400, "invalid_request", &message),
@@ -882,12 +1107,246 @@ fn handle_create_migration(
     send_json(stream, 200, &json!({"migration": view}));
 }
 
-fn handle_get_migration(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>, migration_id: &str) {
+fn handle_get_migration(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockState>>,
+    migration_id: &str,
+    drop_get_replies: &Arc<AtomicUsize>,
+) {
+    if drop_get_replies
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok()
+    {
+        return;
+    }
     let guard = state.lock().unwrap();
     match guard.migrations.get(migration_id) {
         Some(migration) => send_json(stream, 200, &json!({"migration": view(migration)})),
         None => api_error(stream, 404, "migration_not_found", "no such migration"),
     }
+}
+
+fn handle_register_runner(stream: &mut TcpStream, state: &Arc<Mutex<MockState>>, body: &[u8]) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        api_error(stream, 400, "invalid_request", "bad json");
+        return;
+    };
+    let Some(runner_id) = value.get("runner_id").and_then(Value::as_str) else {
+        api_error(stream, 400, "invalid_request", "missing runner_id");
+        return;
+    };
+    if !eb_transfer::is_valid_wire_id(runner_id) {
+        api_error(stream, 400, "invalid_request", "invalid runner_id");
+        return;
+    }
+    let credential = format!("rt-{}", eb_transfer::random_hex(8).unwrap());
+    let mut guard = state.lock().unwrap();
+    guard
+        .runner_credentials
+        .insert(runner_id.to_string(), credential.clone());
+    guard.audits.push("runner_registered".into());
+    send_json(
+        stream,
+        200,
+        &json!({
+            "tenant_id": "tenant-test",
+            "runner_id": runner_id,
+            "incarnation": "inc-mock-1",
+            "runner_credential": credential
+        }),
+    );
+}
+
+fn handle_claim_start(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockState>>,
+    runner_id: &str,
+    body: &[u8],
+) {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        api_error(stream, 400, "invalid_request", "bad json");
+        return;
+    };
+    let field = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or("");
+    let migration_id = field("migration_id");
+    let attempt_id = field("attempt_id");
+    let platform_instance_id = field("platform_instance_id");
+    let execution_epoch = body
+        .get("execution_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut guard = state.lock().unwrap();
+    let Some(migration) = guard.migrations.get_mut(migration_id) else {
+        api_error(stream, 404, "migration_not_found", "no such migration");
+        return;
+    };
+    if !matches!(migration.phase.as_str(), "committed" | "resumed") {
+        api_error(stream, 409, "not_committed", "no start intent exists before commit");
+        return;
+    }
+    if execution_epoch != migration.owner_epoch {
+        api_error(stream, 409, "epoch_fenced", "old epoch start message replayed");
+        return;
+    }
+    let Some(intent) = migration.start_intent.clone() else {
+        api_error(stream, 409, "start_intent_missing", "no start intent recorded");
+        return;
+    };
+    if runner_id != intent["runner_id"]
+        || attempt_id != intent["attempt_id"].as_str().unwrap_or("")
+        || platform_instance_id != intent["platform_instance_id"].as_str().unwrap_or("")
+        || execution_epoch
+            != intent["execution_epoch"].as_u64().unwrap_or_default()
+    {
+        api_error(
+            stream,
+            409,
+            "second_writer_denied",
+            "start claim does not match the bound attempt/platform instance",
+        );
+        return;
+    }
+    let state_name = intent["start_state"].as_str().unwrap_or("");
+    if state_name == "canceled" {
+        api_error(stream, 409, "second_writer_denied", "start intent was canceled");
+        return;
+    }
+    let mut replayed = true;
+    let new_state = if state_name == "issued" {
+        replayed = false;
+        let now = eb_transfer::now_unix_ms();
+        if let Some(stored) = migration.start_intent.as_mut() {
+            stored["start_state"] = json!("claimed_unknown");
+            stored["claimed_at_unix_ms"] = json!(now);
+        }
+        migration.state_version += 1;
+        migration.updated_at_unix_ms = now;
+        guard.audits.push("claim_start".into());
+        "claimed_unknown"
+    } else {
+        state_name
+    };
+    let intent_id = intent["intent_id"].as_str().unwrap_or("").to_string();
+    send_json(
+        stream,
+        200,
+        &json!({
+            "intent_id": intent_id,
+            "migration_id": migration_id,
+            "attempt_id": attempt_id,
+            "platform_instance_id": platform_instance_id,
+            "execution_epoch": execution_epoch,
+            "start_state": new_state,
+            "replayed": replayed
+        }),
+    );
+}
+
+fn handle_ack_start(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockState>>,
+    runner_id: &str,
+    body: &[u8],
+) {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        api_error(stream, 400, "invalid_request", "bad json");
+        return;
+    };
+    let field = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or("");
+    let migration_id = field("migration_id");
+    let intent_id = field("intent_id");
+    let attempt_id = field("attempt_id");
+    let platform_instance_id = field("platform_instance_id");
+    let execution_epoch = body
+        .get("execution_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let confirmed_resumed = body
+        .get("confirmed_resumed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut guard = state.lock().unwrap();
+    let Some(migration) = guard.migrations.get_mut(migration_id) else {
+        api_error(stream, 404, "migration_not_found", "no such migration");
+        return;
+    };
+    if !matches!(migration.phase.as_str(), "committed" | "resumed") {
+        api_error(stream, 409, "not_committable", "migration is not in a startable state");
+        return;
+    }
+    if execution_epoch != migration.owner_epoch {
+        api_error(stream, 409, "epoch_fenced", "old epoch start confirmation replayed");
+        return;
+    }
+    let Some(intent) = migration.start_intent.clone() else {
+        api_error(stream, 409, "start_intent_missing", "no start intent recorded");
+        return;
+    };
+    if runner_id != intent["runner_id"]
+        || intent_id != intent["intent_id"].as_str().unwrap_or("")
+        || attempt_id != intent["attempt_id"].as_str().unwrap_or("")
+        || platform_instance_id != intent["platform_instance_id"].as_str().unwrap_or("")
+    {
+        api_error(
+            stream,
+            409,
+            "second_writer_denied",
+            "start confirmation does not match the bound attempt/platform instance",
+        );
+        return;
+    }
+    if !confirmed_resumed {
+        api_error(stream, 409, "start_not_resumed", "agent resume was not confirmed");
+        return;
+    }
+    let state_name = intent["start_state"].as_str().unwrap_or("");
+    if state_name == "issued" {
+        api_error(stream, 409, "start_not_claimed", "start must be claimed before confirmation");
+        return;
+    }
+    if state_name == "canceled" {
+        api_error(stream, 409, "second_writer_denied", "start intent was canceled");
+        return;
+    }
+    if state_name == "confirmed" {
+        let phase = migration.phase.clone();
+        send_json(
+            stream,
+            200,
+            &json!({
+                "intent_id": intent_id,
+                "start_state": "confirmed",
+                "phase": phase,
+                "replayed": true
+            }),
+        );
+        return;
+    }
+    let now = eb_transfer::now_unix_ms();
+    if let Some(stored) = migration.start_intent.as_mut() {
+        stored["start_state"] = json!("confirmed");
+        stored["confirmed_at_unix_ms"] = json!(now);
+    }
+    if migration.phase == "committed" {
+        migration.phase = "resumed".into();
+    }
+    migration.state_version += 1;
+    migration.updated_at_unix_ms = now;
+    let phase = migration.phase.clone();
+    guard.audits.push("ack_start".into());
+    guard.events.push("execution_resumed".into());
+    send_json(
+        stream,
+        200,
+        &json!({
+            "intent_id": intent_id,
+            "start_state": "confirmed",
+            "phase": phase,
+            "replayed": false
+        }),
+    );
 }
 
 fn handle_create_upload(
