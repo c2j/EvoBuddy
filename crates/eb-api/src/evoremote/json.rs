@@ -188,6 +188,7 @@ impl<'a> Scanner<'a> {
     /// A key is read as a string, checked against the object's earlier keys
     /// and followed by its colon. The caller is left at the member's value.
     fn object_key(&mut self, keys: &mut HashSet<Cow<'a, str>>) -> Result<(), JsonScanError> {
+        self.skip_ws();
         if self.peek() != Some(b'"') {
             return Err(self.malformed("expected an object key"));
         }
@@ -550,5 +551,17 @@ mod tests {
         let paired = "{\"\\ud83d\\ude00\":1}";
         let value: serde_json::Value = serde_json::from_str(paired).unwrap();
         assert_eq!(value["😀"], 1);
+    }
+
+    #[test]
+    fn accepts_rfc8259_whitespace_after_commas_in_objects() {
+        // Pretty-printed JSON and Python's default json.dumps() place spaces
+        // or newlines after ',' between object members.
+        assert_eq!(scan(r#"{"a": 1, "b": 2}"#), Ok(()));
+        assert_eq!(scan("{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2,\r\n\t\"d\": [1, 2]\n  }\n}"), Ok(()));
+        assert_eq!(
+            scan(r#"{"a": 1, "a": 2}"#),
+            Err(JsonScanError::DuplicateKey("a".into()))
+        );
     }
 }

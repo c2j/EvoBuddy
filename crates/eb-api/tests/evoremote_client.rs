@@ -937,7 +937,11 @@ fn pending_approvals_distinguish_empty_filtered_missing_and_malformed() {
         },
         Case {
             name: "another task",
-            body: queue_with(None, &["ap-1"]).replacen(r#""task_id":"task-1"}"#, r#""task_id":"task-9"}"#, 1),
+            body: {
+                let mut value: Value = serde_json::from_str(&queue_with(None, &["ap-1"])).unwrap();
+                value["task_id"] = json!("task-9");
+                value.to_string()
+            },
             expected: "not the requested",
         },
         Case {
@@ -1367,7 +1371,7 @@ fn batch_answer_malformed_results_are_errors_with_an_unknown_outcome() {
         },
         Case {
             name: "repeated key",
-            body: full_batch().replacen(r#""total":2}"#, r#""total":2,"total":2}"#, 1),
+            body: full_batch().replacen('{', r#"{"total":2,"#, 1),
             expected: "repeats the object key",
         },
     ];
