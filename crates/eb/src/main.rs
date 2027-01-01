@@ -73,6 +73,7 @@ mod preview_server;
 mod preview_session;
 mod preview_web;
 mod preview_web_server;
+mod remote;
 mod review_view;
 mod router;
 mod schedule;
@@ -185,6 +186,13 @@ fn main() {
     // run before GTK is initialized: the OS timer calls it with no display
     // session to spare, and it does not start an agent session.
     if let Some(code) = headless_schedule() {
+        std::process::exit(code);
+    }
+    // `evobuddy remote …` talks to the EvoRemote Controller and exits. Like
+    // the schedule tick it must run before GTK is initialized: it is a
+    // command-line entry for scripts and for checking a Controller endpoint,
+    // and it opens no window.
+    if let Some(code) = headless_remote() {
         std::process::exit(code);
     }
     // The schedule smoke writes scheduled.json and plans.json beside EB_STATE.
@@ -308,6 +316,18 @@ fn headless_schedule() -> Option<i32> {
         return Some(2);
     }
     Some(run_schedule_due())
+}
+
+/// `evobuddy remote …` reads the EvoRemote Controller's observability snapshot
+/// or pending approvals, or answers a batch of approvals, then exits. Returns
+/// `None` when the process was not invoked as that command; the exit status
+/// is documented on [`remote`].
+fn headless_remote() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("remote") {
+        return None;
+    }
+    Some(remote::run(args.collect()))
 }
 
 fn run_schedule_due() -> i32 {

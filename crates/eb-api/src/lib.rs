@@ -23,6 +23,7 @@
 
 pub mod contrib;
 pub mod delivery;
+pub mod evoremote;
 pub mod files;
 pub mod media;
 pub mod model;
