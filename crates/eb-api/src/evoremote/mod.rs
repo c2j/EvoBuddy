@@ -920,7 +920,9 @@ impl ControllerClient {
                 answers.len()
             )));
         }
-        if wire.total != wire.results.len() || wire.succeeded + wire.failed != wire.total {
+        if wire.total != wire.results.len()
+            || wire.succeeded.checked_add(wire.failed) != Some(wire.total)
+        {
             return Err(protocol(
                 "counts disagree with the number of results".into(),
             ));

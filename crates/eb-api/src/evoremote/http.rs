@@ -202,13 +202,10 @@ fn parse_authority(authority: &str) -> Result<(String, u16, Option<IpAddr>), Str
         None => 80,
         Some(text) => parse_port(Some(text))?,
     };
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
-        // A numeric host must be a strict dotted quad. `127.1`, `0x7f.0.0.1`
-        // and single-number forms are refused rather than left to the
-        // resolver, which accepts all of them.
+    if host.split('.').all(is_numeric_label) {
+        // A numeric host must be a strict dotted quad. `127.1`, `0177.0.0.1`,
+        // `0x7f.0.0.1`, `0x7f000001` and single-number forms are refused
+        // rather than left to the resolver, which accepts all of them.
         let address: Ipv4Addr = host.parse().map_err(|_| {
             format!(
                 "controller base_url host {:?} is not a strict IPv4 address",
@@ -219,6 +216,19 @@ fn parse_authority(authority: &str) -> Result<(String, u16, Option<IpAddr>), Str
     }
     validate_hostname(host)?;
     Ok((host.to_ascii_lowercase(), port, None))
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    label.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn validate_hostname(host: &str) -> Result<(), String> {
@@ -307,7 +317,10 @@ pub(crate) fn policy_allows(
     match class {
         AddressClass::Loopback => true,
         AddressClass::Private => policy == HostPolicy::LoopbackAndPrivate,
-        AddressClass::Public => allowed_public_hosts.iter().any(|allowed| allowed == host),
+        AddressClass::Public => {
+            policy == HostPolicy::LoopbackAndPrivate
+                && allowed_public_hosts.iter().any(|allowed| allowed == host)
+        }
     }
 }
 
@@ -708,6 +721,11 @@ mod tests {
             ("http://127.0.0.1:1/a\\b", "must not contain backslashes"),
             ("http://127.0.0.1:1 /x", "must not contain whitespace"),
             ("http://127.0.1:1", "is not a strict IPv4 address"),
+            ("http://0177.0.0.1:1", "is not a strict IPv4 address"),
+            ("http://0x7f.0.0.1:1", "is not a strict IPv4 address"),
+            ("http://0X7F.0.0.1:1", "is not a strict IPv4 address"),
+            ("http://0x7f000001:1", "is not a strict IPv4 address"),
+            ("http://127.0.0x0.1:1", "is not a strict IPv4 address"),
             ("http://2130706433:1", "is not a strict IPv4 address"),
             ("http://0.0.0.0:1 ", "must not contain whitespace"),
             ("http://:1", "lacks a host"),
@@ -807,7 +825,9 @@ mod tests {
         assert!(!policy_allows(Public, HostPolicy::LoopbackAndPrivate, "x.ctrl.example", &named));
         assert!(!policy_allows(Public, HostPolicy::LoopbackAndPrivate, "ctrl.example.evil", &named));
         assert!(policy_allows(Public, HostPolicy::LoopbackAndPrivate, "ctrl.example", &named));
-        assert!(policy_allows(Public, HostPolicy::LoopbackOnly, "8.8.8.8", &named));
+        // Fail-closed: LoopbackOnly refuses public hosts even when allowlisted.
+        assert!(!policy_allows(Public, HostPolicy::LoopbackOnly, "8.8.8.8", &named));
+        assert!(!policy_allows(Public, HostPolicy::LoopbackOnly, "ctrl.example", &named));
     }
 
     #[test]

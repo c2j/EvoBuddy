@@ -26,8 +26,8 @@
 //! | `EVOBUDDY_REMOTE_CONTROLLER_URL` | required; `http://host[:port]`, on loopback or a private address |
 //! | `EVOBUDDY_REMOTE_TOKEN` | the device bearer credential — or … |
 //! | `EVOBUDDY_REMOTE_TOKEN_FILE` | … a file holding it (one trailing newline allowed; on Unix readable by its owner only) |
-//! | `EVOBUDDY_REMOTE_LOOPBACK_ONLY` | `1` tightens the host policy to loopback |
-//! | `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST` | names one public host that may be reached over plain HTTP |
+//! | `EVOBUDDY_REMOTE_LOOPBACK_ONLY` | `1` tightens the host policy to loopback only (overrides `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST`, fail-closed) |
+//! | `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST` | names one public host that may be reached over plain HTTP (ignored when `EVOBUDDY_REMOTE_LOOPBACK_ONLY=1`) |
 //! | `EVOBUDDY_REMOTE_TIMEOUT_MS` | total budget per request (default 30000) |
 
 use std::fmt::Write as _;
@@ -175,19 +175,43 @@ fn token_from(lookup: &dyn Fn(&str) -> Option<String>) -> Result<DeviceToken, St
     }
 }
 
+/// Open a regular file without blocking on a FIFO. Checks the target metadata
+/// before opening (following symlinks so a symlink to a regular file keeps
+/// working) and re-checks the opened file descriptor afterwards to close the
+/// TOCTOU window. On Unix `O_NONBLOCK` ensures `open()` never hangs even if a
+/// FIFO is swapped in between the two checks.
+fn open_regular_file(path: &Path, label: &str) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    let named = |message: String| format!("{}: {message}", path.display());
+    let pre = std::fs::metadata(path)
+        .map_err(|error| named(format!("cannot open {label}: {error}")))?;
+    if !pre.is_file() {
+        return Err(named(format!("{label} must be a regular file")));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| named(format!("cannot open {label}: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| named(format!("cannot stat {label}: {error}")))?;
+    if !metadata.is_file() {
+        return Err(named(format!("{label} must be a regular file")));
+    }
+    Ok((file, metadata))
+}
+
 /// The credential is read from a regular file, no larger than a credential,
 /// readable by its owner alone. One trailing newline is tolerated — the way
 /// `echo` and editors leave a file.
 fn read_token_file(path: &Path) -> Result<String, String> {
     let named = |message: String| format!("{}: {message}", path.display());
-    let file = std::fs::File::open(path)
-        .map_err(|error| named(format!("cannot open token file: {error}")))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| named(format!("cannot stat token file: {error}")))?;
-    if !metadata.is_file() {
-        return Err(named("token file must be a regular file".into()));
-    }
+    let (file, metadata) = open_regular_file(path, "token file")?;
     let ceiling = DeviceToken::MAX_BYTES as u64 + 2;
     if metadata.len() > ceiling {
         return Err(named("token file is too large".into()));
@@ -308,8 +332,7 @@ impl Failure {
 /// `evobuddy remote approvals` output and add an `idempotency_key`.
 fn read_answers(path: &Path) -> Result<Vec<BatchAnswerItem>, String> {
     let named = |message: String| format!("{}: {message}", path.display());
-    let file = std::fs::File::open(path)
-        .map_err(|error| named(format!("cannot open answers file: {error}")))?;
+    let (file, _) = open_regular_file(path, "answers file")?;
     let mut bytes = Vec::new();
     file.take(MAX_ANSWERS_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -506,7 +529,8 @@ mod tests {
         assert_eq!(tight.config().host_policy(), HostPolicy::LoopbackOnly);
         assert_eq!(tight.config().total_timeout(), Duration::from_millis(2500));
 
-        // A public host needs its exact name, and then is admitted.
+        // A public host needs its exact name, and then is admitted — unless
+        // LOOPBACK_ONLY is set, which fails closed and still refuses it.
         let named = client_from_lookup(&env(&[
             ("EVOBUDDY_REMOTE_CONTROLLER_URL", "http://8.8.8.8:80"),
             ("EVOBUDDY_REMOTE_TOKEN", TOKEN),
@@ -514,6 +538,19 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(named.config().allowed_public_hosts(), &["8.8.8.8".to_string()]);
+
+        let loopback_wins = client_from_lookup(&env(&[
+            ("EVOBUDDY_REMOTE_CONTROLLER_URL", "http://8.8.8.8:80"),
+            ("EVOBUDDY_REMOTE_TOKEN", TOKEN),
+            ("EVOBUDDY_REMOTE_LOOPBACK_ONLY", "1"),
+            ("EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST", "8.8.8.8"),
+        ]))
+        .err()
+        .expect("LOOPBACK_ONLY=1 must refuse public host even when allowlisted");
+        assert!(
+            loopback_wins.contains("8.8.8.8") && loopback_wins.contains("policy"),
+            "{loopback_wins}"
+        );
 
         for (pairs, expected) in [
             (vec![], "EVOBUDDY_REMOTE_CONTROLLER_URL is required"),
@@ -693,6 +730,48 @@ mod tests {
         let huge = scratch.file("token.huge", &vec![b't'; 5000], 0o600);
         assert!(from_file(&huge).unwrap_err().contains("too large"));
         assert!(from_file(&scratch.0).unwrap_err().contains("regular file"));
+        assert!(read_answers(&scratch.0).unwrap_err().contains("regular file"));
+        #[cfg(unix)]
+        {
+            let fifo = scratch.0.join("pipe");
+            let status = std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed: {status}");
+            let token_fifo = fifo.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send((read_token_file(&token_fifo), read_answers(&token_fifo)));
+            });
+            let (token_err, answers_err) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("FIFO path must fail immediately without blocking");
+            assert!(
+                token_err.unwrap_err().contains("regular file"),
+                "token FIFO must be rejected as non-regular"
+            );
+            assert!(
+                answers_err.unwrap_err().contains("regular file"),
+                "answers FIFO must be rejected as non-regular"
+            );
+
+            // Symlink semantics: target 0600 regular file accepted, 0644 refused, dangling refused.
+            let link_ok = scratch.0.join("link.ok");
+            std::os::unix::fs::symlink(&plain, &link_ok).expect("symlink ok");
+            assert!(from_file(&link_ok).is_ok());
+
+            let shared = scratch.file("token.link_shared", TOKEN.as_bytes(), 0o644);
+            let link_bad = scratch.0.join("link.bad");
+            std::os::unix::fs::symlink(&shared, &link_bad).expect("symlink bad");
+            assert!(from_file(&link_bad).unwrap_err().contains("chmod 600"));
+
+            let link_dangling = scratch.0.join("link.dangling");
+            std::os::unix::fs::symlink(scratch.0.join("missing"), &link_dangling)
+                .expect("symlink dangling");
+            assert!(from_file(&link_dangling).is_err());
+        }
         let empty = scratch.file("token.empty", b"", 0o600);
         assert!(from_file(&empty).unwrap_err().contains("must not be empty"));
     }

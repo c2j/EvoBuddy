@@ -34,8 +34,8 @@ evobuddy remote batch-answer --task <id> --answers <file.json>
 | `EVOBUDDY_REMOTE_CONTROLLER_URL` | Required; `http://host[:port][/prefix]`, loopback or private by default |
 | `EVOBUDDY_REMOTE_TOKEN` | Inline device bearer token (mutually exclusive with `_FILE`) |
 | `EVOBUDDY_REMOTE_TOKEN_FILE` | Path to regular file holding token (≤ `MAX_BYTES + 2`; Unix mode must be owner-only, `mode & 0o077 == 0`) |
-| `EVOBUDDY_REMOTE_LOOPBACK_ONLY` | `1` tightens policy to `HostPolicy::LoopbackOnly` |
-| `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST` | Exact host name or IP literal permitted over plain HTTP |
+| `EVOBUDDY_REMOTE_LOOPBACK_ONLY` | `1` tightens policy to `HostPolicy::LoopbackOnly` (fail-closed: overrides `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST` and rejects all public hosts) |
+| `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST` | Exact host name or IP literal permitted over plain HTTP (ignored when `EVOBUDDY_REMOTE_LOOPBACK_ONLY=1`) |
 | `EVOBUDDY_REMOTE_TIMEOUT_MS` | Positive integer total timeout in milliseconds (default `30000`) |
 
 ### Exit Codes
@@ -62,6 +62,15 @@ evobuddy remote batch-answer --task <id> --answers <file.json>
 3. **`crates/eb/src/remote.rs`**: Removed a stray trailing quote in the `with_unknown_field` test fixture string (`"\"auto\":true\""` → `"\"auto\":true"`).
 4. **`crates/eb/src/remote.rs` (`Scratch::new`)**: Replaced the `pid + nanos` directory name (which collided under parallel tests and triggered `remove_dir_all` on another test's live scratch directory) with a process-wide `AtomicU64` sequence counter combined with `pid + nanos`, exclusive creation via `DirBuilder::new().mode(0o700)` (plus `set_permissions(0o700)` on Unix), and a retry loop (up to 128 attempts) that generates a fresh name on `AlreadyExists` without ever deleting an existing directory. Audited `crates/eb-api/tests/evoremote_client.rs` and confirmed it performs no filesystem or temp-directory operations.
 
+## PR#119 r1 Review Fixes
+
+Addressed all findings from `/tmp/review-m3-b2-r1-verdict.md` (with regression tests, no new dependencies, no boundary changes):
+
+1. **F1 (P2 blocking) — `decode_batch` count overflow** (`crates/eb-api/src/evoremote/mod.rs:923`): Replaced `wire.succeeded + wire.failed != wire.total` with `wire.succeeded.checked_add(wire.failed) != Some(wire.total)` so hostile counts return `ClientError::Protocol` with `outcome_unknown() == true` instead of panicking in debug builds or wrapping in release builds. Audited remaining arithmetic/indexing in `mod.rs` (only `answers.get(result.index)`-guarded `slots` access and `succeeded += 1` bounded by `answers.len() <= 64`). Added 4 regression cases to `batch_answer_malformed_results_are_errors_with_an_unknown_outcome` in `crates/eb-api/tests/evoremote_client.rs`.
+2. **F2 (P3) — FIFO hang in `read_token_file` / `read_answers`** (`crates/eb/src/remote.rs`): Added `open_regular_file` helper used by both readers. It checks `std::fs::metadata(path)` (`is_file()`) before opening (following symlinks so a symlink to a regular file keeps working), opens with `libc::O_NONBLOCK` on Unix (already a `[target.'cfg(unix)'.dependencies]` dep), and re-checks post-open `file.metadata().is_file()` to close the TOCTOU window. Added regression tests for a `0600` FIFO (run in a thread with a 2 s timeout), directory rejection on `read_answers`, and symlink semantics (`0600` target accepted, `0644` target rejected, dangling rejected).
+3. **F3 (P3) — `LoopbackOnly` vs `ALLOW_PUBLIC_HOST` precedence** (`crates/eb-api/src/evoremote/http.rs`, `crates/eb/src/remote.rs`): Tightened `policy_allows` to fail closed so `HostPolicy::LoopbackOnly` refuses all `Public` addresses even when allowlisted. Updated the unit test assertion in `http.rs` (`policy_admits_loopback_then_private_then_named_public_hosts`) and added an env-lookup regression in `remote.rs` verifying `EVOBUDDY_REMOTE_LOOPBACK_ONLY=1` + `EVOBUDDY_REMOTE_ALLOW_PUBLIC_HOST=8.8.8.8` is denied.
+4. **F4 (nit) — non-canonical numeric hostnames** (`crates/eb-api/src/evoremote/http.rs`): Replaced the ASCII-digit-only pre-check in endpoint parsing with `is_numeric_label` so hex/octal/shorthand numeric forms (`0x7f.0.0.1`, `0X7F.0.0.1`, `0x7f000001`, `127.0.0x0.1`, `0177.0.0.1`, `127.0.1`, `2130706433`) are all rejected before DNS resolution as non-strict IPv4. Added regression cases to `base_url_rejects_what_could_smuggle_a_token_elsewhere`.
+
 ## Test Results
 
 | Command | Result |
@@ -73,6 +82,9 @@ evobuddy remote batch-answer --task <id> --answers <file.json>
 | `cargo test -p evobuddy --bin evobuddy remote` (30 consecutive runs after `Scratch::new` fix) | 30/30 passed, 11 tests each, 0 failed |
 | `cargo test -p eb-api` (after `Scratch::new` fix) | 266 lib + 19 `adversarial_paths` + 19 `evoremote_client` + 4 `real_fs_reading` passed, 0 failed |
 | `cargo test --workspace --no-fail-fast` (after `Scratch::new` fix) | Exit 0, all crates and doc-tests passed (`evobuddy`: 357; `eb-api`: 266+19+19+4; `eb-handoff`: 51; `eb-kernel`: 53+10+5+46+10+31+12; `eb-kernel-cli`: 5+15+11; `eb-plugin-acp-agent`: 53; `eb-plugin-demo-agent`: 5; `eb-plugin-ext-loader`: 162+1; `eb-transfer`: 4+18+9) |
+| `cargo test -p eb-api` (after PR#119 r1 fixes) | 266 lib + 19 `adversarial_paths` + 19 `evoremote_client` + 4 `real_fs_reading` passed, 0 failed |
+| `cargo test -p evobuddy --bin evobuddy remote` (30 consecutive runs after PR#119 r1 fixes) | 30/30 passed, 11 tests each, 0 failed |
+| `cargo test --workspace --no-fail-fast` (after PR#119 r1 fixes) | Exit 0, all crates and doc-tests passed (`evobuddy`: 357; `eb-api`: 266+19+19+4; `eb-handoff`: 51; `eb-kernel`: 53+10+5+46+10+31+12; `eb-kernel-cli`: 5+15+11; `eb-plugin-acp-agent`: 53; `eb-plugin-demo-agent`: 5; `eb-plugin-ext-loader`: 162+1; `eb-transfer`: 4+18+9) |
 
 ## Real-Binary Smoke Tests (`target/debug/evobuddy`)
 

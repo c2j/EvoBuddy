@@ -1355,6 +1355,34 @@ fn batch_answer_malformed_results_are_errors_with_an_unknown_outcome() {
             expected: "counts disagree",
         },
         Case {
+            name: "succeeded count overflow",
+            body: full_batch()
+                .replacen(r#""succeeded":2"#, &format!(r#""succeeded":{}"#, usize::MAX), 1)
+                .replacen(r#""failed":0"#, r#""failed":1"#, 1),
+            expected: "counts disagree",
+        },
+        Case {
+            name: "failed count overflow",
+            body: full_batch()
+                .replacen(r#""succeeded":2"#, r#""succeeded":1"#, 1)
+                .replacen(r#""failed":0"#, &format!(r#""failed":{}"#, usize::MAX), 1),
+            expected: "counts disagree",
+        },
+        Case {
+            name: "total count wraps in release",
+            body: full_batch()
+                .replacen(r#""succeeded":2"#, &format!(r#""succeeded":{}"#, usize::MAX), 1)
+                .replacen(r#""failed":0"#, r#""failed":2"#, 1),
+            expected: "counts disagree",
+        },
+        Case {
+            name: "total count max",
+            body: full_batch()
+                .replacen(r#""total":2"#, &format!(r#""total":{}"#, usize::MAX), 1)
+                .replacen(r#""succeeded":2"#, &format!(r#""succeeded":{}"#, usize::MAX), 1),
+            expected: "counts disagree",
+        },
+        Case {
             name: "ok item carrying failure fields",
             body: full_batch().replacen(r#""ok":true,"#, r#""ok":true,"code":"x","#, 1),
             expected: "carries failure fields",
