@@ -593,29 +593,39 @@ mod tests {
 
     impl Scratch {
         fn new() -> Self {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|passed| passed.as_nanos())
-                .unwrap_or_default();
-            let path = std::env::temp_dir().join(format!(
-                "evobuddy-remote-{}-{nonce}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::fs::remove_dir_all(&path).expect("stale scratch");
-                    std::fs::create_dir(&path).expect("scratch");
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+            let pid = std::process::id();
+            let base = std::env::temp_dir();
+            for _ in 0..128 {
+                let seq = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|passed| passed.as_nanos())
+                    .unwrap_or_default();
+                let path = base.join(format!("evobuddy-remote-{pid}-{nonce}-{seq}"));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
                 }
-                Err(error) => panic!("scratch: {error}"),
+                match builder.create(&path) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                                .expect("private scratch");
+                        }
+                        return Self(path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("scratch: {error}"),
+                }
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                    .expect("private scratch");
-            }
-            Self(path)
+            panic!("scratch: could not create a unique directory after 128 attempts");
         }
 
         fn file(&self, name: &str, contents: &[u8], mode: u32) -> PathBuf {

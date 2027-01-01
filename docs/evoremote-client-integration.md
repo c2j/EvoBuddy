@@ -60,6 +60,7 @@ evobuddy remote batch-answer --task <id> --answers <file.json>
 1. **`crates/eb-api/src/evoremote/json.rs`**: `Scanner::object_key` did not call `self.skip_ws()` before reading the key after a comma, rejecting RFC 8259 whitespace inside JSON objects (such as pretty-printed JSON or Python `json.dumps()` default output). Fixed by calling `self.skip_ws()` at the top of `object_key`, with regression test `evoremote::json::tests::accepts_rfc8259_whitespace_after_commas_in_objects`.
 2. **`crates/eb-api/tests/evoremote_client.rs`**: Two negative test fixtures (`pending_approvals_distinguish_empty_filtered_missing_and_malformed` `"another task"` and `batch_answer_malformed_results_are_errors_with_an_unknown_outcome` `"repeated key"`) used `replacen` patterns that assumed `BTreeMap` key ordering from `serde_json::json!().to_string()`. Under `cargo test --workspace`, feature unification enabled `serde_json/preserve_order`, causing those fixtures to silently leave the JSON valid. Fixed to mutate `Value` directly and prepend `"total":2,` after `{`.
 3. **`crates/eb/src/remote.rs`**: Removed a stray trailing quote in the `with_unknown_field` test fixture string (`"\"auto\":true\""` → `"\"auto\":true"`).
+4. **`crates/eb/src/remote.rs` (`Scratch::new`)**: Replaced the `pid + nanos` directory name (which collided under parallel tests and triggered `remove_dir_all` on another test's live scratch directory) with a process-wide `AtomicU64` sequence counter combined with `pid + nanos`, exclusive creation via `DirBuilder::new().mode(0o700)` (plus `set_permissions(0o700)` on Unix), and a retry loop (up to 128 attempts) that generates a fresh name on `AlreadyExists` without ever deleting an existing directory. Audited `crates/eb-api/tests/evoremote_client.rs` and confirmed it performs no filesystem or temp-directory operations.
 
 ## Test Results
 
@@ -69,8 +70,9 @@ evobuddy remote batch-answer --task <id> --answers <file.json>
 | `cargo test -p eb-api` | 266 lib passed, 19 `adversarial_paths` passed, 19 `evoremote_client` passed, 4 `real_fs_reading` passed |
 | `cargo test -p evobuddy --bin evobuddy remote` | 11 passed, 0 failed |
 | `cargo test --workspace --no-fail-fast` (initial run before fixture fix) | All crates passed except `eb-api --test evoremote_client` (17/19, 2 failures due to `serde_json/preserve_order` fixture issue above). `evobuddy`: 357 passed; `eb-handoff`: 51; `eb-kernel`: 53 lib + 10 acp + 5 audit_regression_69 + 46 kernel + 10 legacy_grant + 31 phase2 + 12 worktree; `eb-kernel-cli`: 5 lib + 15 cli + 11 operator; `eb-plugin-acp-agent`: 53; `eb-plugin-demo-agent`: 5; `eb-plugin-ext-loader`: 162 lib + 1 manifest_keys; `eb-transfer`: 4 lib + 18 flow + 9 primitives; all doc-tests 0 failed. |
-| `cargo test -p eb-api --test evoremote_client` (after fixture fix) | 19 passed, 0 failed |
-| `cargo test --workspace --no-fail-fast -p eb-api --test evoremote_client` (after fixture fix) | 19 passed, 0 failed |
+| `cargo test -p evobuddy --bin evobuddy remote` (30 consecutive runs after `Scratch::new` fix) | 30/30 passed, 11 tests each, 0 failed |
+| `cargo test -p eb-api` (after `Scratch::new` fix) | 266 lib + 19 `adversarial_paths` + 19 `evoremote_client` + 4 `real_fs_reading` passed, 0 failed |
+| `cargo test --workspace --no-fail-fast` (after `Scratch::new` fix) | Exit 0, all crates and doc-tests passed (`evobuddy`: 357; `eb-api`: 266+19+19+4; `eb-handoff`: 51; `eb-kernel`: 53+10+5+46+10+31+12; `eb-kernel-cli`: 5+15+11; `eb-plugin-acp-agent`: 53; `eb-plugin-demo-agent`: 5; `eb-plugin-ext-loader`: 162+1; `eb-transfer`: 4+18+9) |
 
 ## Real-Binary Smoke Tests (`target/debug/evobuddy`)
 
